@@ -1,0 +1,17 @@
+*.iml
+.gradle
+.gradle_cache
+gradle_cache/
+android_sdk/
+/build
+/*/build
+.DS_Store
+/.idea
+.navigation/
+captures/
+.externalNativeBuild
+.cxx/
+local.properties
+*.apk
+*.ap_
+*.dex
