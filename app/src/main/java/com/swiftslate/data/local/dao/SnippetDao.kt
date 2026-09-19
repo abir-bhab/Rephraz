@@ -49,11 +49,23 @@ interface SnippetDao {
     suspend fun triggerExists(trigger: String): Boolean
 
     /**
+     * Total number of snippets/commands stored in database.
+     */
+    @Query("SELECT COUNT(*) FROM snippets")
+    suspend fun count(): Int
+
+    /**
      * Insert a new snippet. ABORT on conflict to let the UI handle
      * duplicate trigger errors gracefully rather than silently overwriting.
      */
     @Insert(onConflict = OnConflictStrategy.ABORT)
     suspend fun insert(snippet: SnippetEntity): Long
+
+    /**
+     * Bulk insert snippets/commands. IGNORE on conflict to preserve user customizations.
+     */
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertAll(snippets: List<SnippetEntity>)
 
     /**
      * Update an existing snippet (e.g., editing the body or label).

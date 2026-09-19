@@ -86,16 +86,22 @@ class AiProviderClient(private val keyManager: KeyManager) {
     // ──────────────────────────────────────────────
 
     /**
-     * Execute an AI text transformation.
+     * Execute an AI text transformation using a command's predefined instruction.
+     */
+    suspend fun transform(payloadText: String, command: AiCommand): AiResult =
+        transform(payloadText, command.instruction)
+
+    /**
+     * Execute an AI text transformation using a custom instruction / prompt.
      *
      * @param payloadText The user's text to transform (everything before the trigger)
-     * @param command The [AiCommand] defining the transformation instruction
+     * @param instruction The system/user instruction defining the transformation
      * @return [AiResult.Success] with the transformed text, or an error variant
      *
      * This function is safe to call from any coroutine context — it internally
      * dispatches network I/O to [Dispatchers.IO].
      */
-    suspend fun transform(payloadText: String, command: AiCommand): AiResult =
+    suspend fun transform(payloadText: String, instruction: String): AiResult =
         withContext(Dispatchers.IO) {
             val provider = keyManager.getActiveProvider()
 
@@ -114,7 +120,7 @@ class AiProviderClient(private val keyManager: KeyManager) {
 
                 Log.d(TAG, "Attempt ${attempt + 1}/$maxAttempts for provider=${provider.name}")
 
-                val result = executeSingleRequest(provider, apiKey, payloadText, command)
+                val result = executeSingleRequest(provider, apiKey, payloadText, instruction)
 
                 when (result) {
                     is AiResult.Success -> return@withContext result
@@ -158,13 +164,13 @@ class AiProviderClient(private val keyManager: KeyManager) {
         provider: Provider,
         apiKey: String,
         payloadText: String,
-        command: AiCommand
+        instruction: String
     ): AiResult {
         return try {
             val request = when (provider) {
-                Provider.GEMINI -> buildGeminiRequest(apiKey, payloadText, command)
-                Provider.GROQ -> buildGroqRequest(apiKey, payloadText, command)
-                Provider.OPENAI -> buildOpenAiRequest(apiKey, payloadText, command)
+                Provider.GEMINI -> buildGeminiRequest(apiKey, payloadText, instruction)
+                Provider.GROQ -> buildGroqRequest(apiKey, payloadText, instruction)
+                Provider.OPENAI -> buildOpenAiRequest(apiKey, payloadText, instruction)
             }
 
             val response = httpClient.executeAsync(request)
@@ -217,23 +223,16 @@ class AiProviderClient(private val keyManager: KeyManager) {
 
     /**
      * Build a Google Gemini generateContent request.
-     *
-     * Gemini uses a different payload format than OpenAI-compatible APIs:
-     * - System instruction is a top-level field
-     * - User content is nested under "contents" -> "parts"
-     * - API key is passed as a query parameter, not a Bearer header
-     *
-     * Endpoint: POST /v1beta/models/{model}:generateContent?key={apiKey}
      */
     private fun buildGeminiRequest(
         apiKey: String,
         payloadText: String,
-        command: AiCommand
+        instruction: String
     ): Request {
         val url = "$GEMINI_BASE_URL/$GEMINI_MODEL:generateContent?key=$apiKey"
 
         val payload = JSONObject().apply {
-            // System instruction (guardrail + command-specific instruction)
+            // System instruction (guardrail)
             put("system_instruction", JSONObject().apply {
                 put("parts", JSONArray().apply {
                     put(JSONObject().put("text", SYSTEM_GUARDRAIL))
@@ -247,7 +246,7 @@ class AiProviderClient(private val keyManager: KeyManager) {
                     put("parts", JSONArray().apply {
                         put(JSONObject().put(
                             "text",
-                            "${command.instruction}\n\n---\n\n$payloadText"
+                            "$instruction\n\n---\n\n$payloadText"
                         ))
                     })
                 })
@@ -271,21 +270,16 @@ class AiProviderClient(private val keyManager: KeyManager) {
 
     /**
      * Build a Groq Cloud chat completion request.
-     *
-     * Groq uses the standard OpenAI chat/completions format with Bearer auth.
-     * The Groq-specific model is specified in the payload.
-     *
-     * Endpoint: POST https://api.groq.com/openai/v1/chat/completions
      */
     private fun buildGroqRequest(
         apiKey: String,
         payloadText: String,
-        command: AiCommand
+        instruction: String
     ): Request {
         val payload = buildChatCompletionPayload(
             model = GROQ_MODEL,
             payloadText = payloadText,
-            command = command
+            instruction = instruction
         )
 
         return Request.Builder()
@@ -298,21 +292,11 @@ class AiProviderClient(private val keyManager: KeyManager) {
 
     /**
      * Build an OpenAI-compatible chat completion request.
-     *
-     * Supports any endpoint that implements the OpenAI chat/completions API:
-     * - OpenAI directly
-     * - Local Ollama (default: http://localhost:11434/v1)
-     * - LM Studio
-     * - Any other compatible proxy
-     *
-     * The base URL is configurable via [KeyManager.getOpenAiBaseUrl].
-     *
-     * Endpoint: POST {baseUrl}/chat/completions
      */
     private fun buildOpenAiRequest(
         apiKey: String,
         payloadText: String,
-        command: AiCommand
+        instruction: String
     ): Request {
         val baseUrl = keyManager.getOpenAiBaseUrl().trimEnd('/')
         val url = "$baseUrl/chat/completions"
@@ -320,7 +304,7 @@ class AiProviderClient(private val keyManager: KeyManager) {
         val payload = buildChatCompletionPayload(
             model = OPENAI_DEFAULT_MODEL,
             payloadText = payloadText,
-            command = command
+            instruction = instruction
         )
 
         return Request.Builder()
@@ -333,23 +317,11 @@ class AiProviderClient(private val keyManager: KeyManager) {
 
     /**
      * Build the standard OpenAI-format chat completion JSON payload.
-     * Shared by Groq and OpenAI-compatible request builders.
-     *
-     * Structure:
-     * {
-     *   "model": "...",
-     *   "messages": [
-     *     { "role": "system", "content": "<guardrail>" },
-     *     { "role": "user", "content": "<instruction>\n\n---\n\n<payload>" }
-     *   ],
-     *   "temperature": 0.3,
-     *   "max_tokens": 4096
-     * }
      */
     private fun buildChatCompletionPayload(
         model: String,
         payloadText: String,
-        command: AiCommand
+        instruction: String
     ): JSONObject {
         return JSONObject().apply {
             put("model", model)
@@ -362,7 +334,7 @@ class AiProviderClient(private val keyManager: KeyManager) {
                 // User message with instruction + payload
                 put(JSONObject().apply {
                     put("role", "user")
-                    put("content", "${command.instruction}\n\n---\n\n$payloadText")
+                    put("content", "$instruction\n\n---\n\n$payloadText")
                 })
             })
             put("temperature", 0.3)
@@ -374,27 +346,11 @@ class AiProviderClient(private val keyManager: KeyManager) {
     // Response Parsers
     // ──────────────────────────────────────────────
 
-    /**
-     * Parse the Gemini generateContent response.
-     *
-     * Expected structure:
-     * {
-     *   "candidates": [{
-     *     "content": {
-     *       "parts": [{ "text": "..." }]
-     *     }
-     *   }]
-     * }
-     *
-     * Returns null if the response structure is unexpected or the candidate
-     * was blocked by safety filters.
-     */
     private fun parseGeminiResponse(responseBody: String): String? {
         return try {
             val json = JSONObject(responseBody)
             val candidates = json.optJSONArray("candidates")
             if (candidates == null || candidates.length() == 0) {
-                // Check for prompt feedback (safety block)
                 val promptFeedback = json.optJSONObject("promptFeedback")
                 if (promptFeedback != null) {
                     val blockReason = promptFeedback.optString("blockReason", "")
@@ -406,8 +362,6 @@ class AiProviderClient(private val keyManager: KeyManager) {
             }
 
             val firstCandidate = candidates.getJSONObject(0)
-
-            // Check finish reason for safety blocks
             val finishReason = firstCandidate.optString("finishReason", "STOP")
             if (finishReason == "SAFETY") {
                 Log.w(TAG, "Gemini response blocked by safety filter")
@@ -418,7 +372,6 @@ class AiProviderClient(private val keyManager: KeyManager) {
             val parts = content.optJSONArray("parts") ?: return null
             if (parts.length() == 0) return null
 
-            // Concatenate all text parts (usually just one)
             buildString {
                 for (i in 0 until parts.length()) {
                     val part = parts.getJSONObject(i)
@@ -435,21 +388,6 @@ class AiProviderClient(private val keyManager: KeyManager) {
         }
     }
 
-    /**
-     * Parse a standard OpenAI-format chat completion response.
-     * Used by both Groq and OpenAI-compatible endpoints.
-     *
-     * Expected structure:
-     * {
-     *   "choices": [{
-     *     "message": {
-     *       "content": "..."
-     *     }
-     *   }]
-     * }
-     *
-     * Returns null if the response structure is unexpected.
-     */
     private fun parseChatCompletionResponse(responseBody: String): String? {
         return try {
             val json = JSONObject(responseBody)
@@ -467,14 +405,6 @@ class AiProviderClient(private val keyManager: KeyManager) {
         }
     }
 
-    /**
-     * Attempt to extract a human-readable error message from an API error response.
-     *
-     * Handles common error formats:
-     * - OpenAI/Groq: { "error": { "message": "..." } }
-     * - Gemini: { "error": { "message": "...", "status": "..." } }
-     * - Plain text error bodies
-     */
     private fun parseErrorMessage(responseBody: String?): String? {
         if (responseBody.isNullOrBlank()) return null
 
@@ -484,7 +414,6 @@ class AiProviderClient(private val keyManager: KeyManager) {
             errorObj?.optString("message", null)
                 ?: json.optString("error", null)
         } catch (e: Exception) {
-            // Not JSON — return raw body truncated to a reasonable length
             responseBody.take(200)
         }
     }
@@ -493,19 +422,10 @@ class AiProviderClient(private val keyManager: KeyManager) {
     // OkHttp Coroutine Bridge
     // ──────────────────────────────────────────────
 
-    /**
-     * Extension function that bridges OkHttp's callback-based [enqueue] to
-     * Kotlin's suspend coroutine model.
-     *
-     * - Uses [suspendCancellableCoroutine] for proper structured concurrency
-     * - Cancels the OkHttp [Call] if the coroutine is cancelled (e.g., service shutdown)
-     * - Resumes with the [Response] on success or throws [IOException] on failure
-     */
     private suspend fun OkHttpClient.executeAsync(request: Request): Response =
         suspendCancellableCoroutine { continuation ->
             val call = this.newCall(request)
 
-            // Cancel the HTTP call if the coroutine scope is cancelled
             continuation.invokeOnCancellation {
                 call.cancel()
             }
@@ -515,8 +435,6 @@ class AiProviderClient(private val keyManager: KeyManager) {
                     if (continuation.isActive) {
                         continuation.resume(response)
                     } else {
-                        // Coroutine was cancelled between enqueue and response —
-                        // close the response body to prevent resource leak
                         response.body?.close()
                     }
                 }
@@ -524,8 +442,6 @@ class AiProviderClient(private val keyManager: KeyManager) {
                 override fun onFailure(call: Call, e: IOException) {
                     if (continuation.isActive) {
                         continuation.resume(
-                            // Wrap IOException into a synthetic error response
-                            // so the retry loop can handle it uniformly
                             Response.Builder()
                                 .request(request)
                                 .protocol(okhttp3.Protocol.HTTP_1_1)

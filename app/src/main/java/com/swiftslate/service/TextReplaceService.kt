@@ -2,6 +2,7 @@
 package com.swiftslate.service
 
 import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.AccessibilityServiceInfo
 import android.animation.ObjectAnimator
 import android.animation.ValueAnimator
 import android.content.Intent
@@ -35,66 +36,26 @@ import java.util.regex.Pattern
 
 /**
  * Core AccessibilityService that monitors text input fields across all apps,
- * detects trigger commands (e.g., ?fix, ?sig), and replaces them in-place
- * with either offline snippets or AI-generated text.
- *
- * Lifecycle:
- * - [onServiceConnected]: Initialize dependencies, load blacklist into memory
- * - [onAccessibilityEvent]: Process text change/selection events
- * - [onUnbind] / [onDestroy]: Clean up coroutines, overlay, and resources
- *
- * Security:
- * - Ignores password input fields (TYPE_TEXT_VARIATION_PASSWORD, etc.)
- * - Ignores packages in the user's blacklist
- * - Never stores or transmits raw user input beyond the triggered command text
+ * detects trigger commands (e.g., ?fix, ?sig, ?undo, ?cut), and executes
+ * native clipboard/edit actions, offline snippets, or AI-powered transformations.
  */
 class TextReplaceService : AccessibilityService() {
 
     companion object {
         private const val TAG = "TextReplaceService"
 
-        /**
-         * Static reference to the running service instance.
-         * Used by the UI to call [refreshBlacklist] and check service status.
-         * This is the standard Android pattern for communicating with an
-         * AccessibilityService, since they cannot be bound to.
-         */
         @Volatile
         var instance: TextReplaceService? = null
             private set
 
         /**
-         * Regex pattern to detect trigger commands at the end of text.
-         *
-         * Matches: whitespace (or start of string) followed by ? or / prefix,
-         * then alphanumeric characters, underscores, colons, or hyphens.
-         * Must be at the absolute end of the string.
-         *
-         * Group 1 captures the full trigger including prefix (e.g., "?fix", "/email").
-         *
-         * Examples that match:
-         *   "Hello world ?fix"       → group(1) = "?fix"
-         *   "?sig"                   → group(1) = "?sig"
-         *   "Please review this /formal" → group(1) = "/formal"
-         *   "Dear team ?email"       → group(1) = "?email"
-         *
-         * Examples that do NOT match:
-         *   "What? is this"          → no match (not at end)
-         *   "test"                   → no match (no prefix)
+         * Regex pattern to detect trigger commands at the end of text (with optional trailing spaces).
          */
         private val TRIGGER_PATTERN: Pattern =
-            Pattern.compile("(?:\\s|^)([\\?/][a-zA-Z0-9_:\\-]+)$")
-
-        /**
-         * The undo trigger. Not part of AiCommand or snippets —
-         * handled as a special case before any other processing.
-         */
-        private const val UNDO_TRIGGER = "?undo"
+            Pattern.compile("(?:\\s|^)([\\?/][a-zA-Z0-9_:\\-]+)\\s*$")
 
         /**
          * Maximum number of undo states to cache across different packages.
-         * LRU eviction ensures memory stays bounded even if the user switches
-         * between many apps.
          */
         private const val UNDO_CACHE_SIZE = 20
 
@@ -110,7 +71,6 @@ class TextReplaceService : AccessibilityService() {
 
         /**
          * Input type masks for password fields.
-         * The service must never process text from these fields.
          */
         private val PASSWORD_INPUT_TYPES = setOf(
             InputType.TYPE_TEXT_VARIATION_PASSWORD,
@@ -119,50 +79,22 @@ class TextReplaceService : AccessibilityService() {
             InputType.TYPE_NUMBER_VARIATION_PASSWORD
         )
 
-        /**
-         * Input type mask to extract the variation bits.
-         */
         private const val INPUT_TYPE_VARIATION_MASK = 0x00000FF0
     }
 
     // ──────────────────────────────────────────────
-    // Dependencies (initialized in onServiceConnected)
+    // Dependencies & State
     // ──────────────────────────────────────────────
 
     private lateinit var serviceScope: CoroutineScope
-
-    /**
-     * In-memory set of blacklisted package names for O(1) hot-path checks.
-     * Loaded from Room on service start, refreshed when the user modifies
-     * the blacklist from the UI.
-     */
     private val blacklistedPackages = mutableSetOf<String>()
-
-    /**
-     * LRU cache storing the last replaced text per package name.
-     * Key = package name, Value = the full text before replacement.
-     * Enables the ?undo command to revert the last transformation.
-     */
     private val undoCache = LruCache<String, String>(UNDO_CACHE_SIZE)
 
-    /**
-     * Guard flag to prevent re-triggering when we set text via ACTION_SET_TEXT.
-     * When we replace text in a field, Android fires another TEXT_CHANGED event
-     * for our own change — this flag suppresses processing that echo event.
-     */
     @Volatile
     private var selfTriggeredChange = false
-
-    /**
-     * Tracks the currently active AI processing job per package name
-     * to prevent duplicate concurrent requests for the same field.
-     */
     private val activeAiJobs = mutableMapOf<String, Job>()
 
-    // ──────────────────────────────────────────────
     // Overlay State
-    // ──────────────────────────────────────────────
-
     private var windowManager: WindowManager? = null
     private var overlayDotView: View? = null
     private var overlayAnimator: ObjectAnimator? = null
@@ -175,6 +107,20 @@ class TextReplaceService : AccessibilityService() {
         super.onServiceConnected()
         instance = this
         Log.i(TAG, "Service connected")
+
+        // Configure runtime AccessibilityServiceInfo flags
+        try {
+            val info = serviceInfo ?: AccessibilityServiceInfo()
+            info.flags = info.flags or
+                AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS or
+                AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS or
+                AccessibilityServiceInfo.FLAG_REQUEST_FILTER_KEY_EVENTS
+            info.feedbackType = info.feedbackType or AccessibilityServiceInfo.FEEDBACK_GENERIC
+            info.eventTypes = AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED or AccessibilityEvent.TYPE_VIEW_TEXT_SELECTION_CHANGED
+            serviceInfo = info
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to configure serviceInfo flags", e)
+        }
 
         serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
@@ -224,7 +170,6 @@ class TextReplaceService : AccessibilityService() {
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
 
-        // Only process text change events
         val eventType = event.eventType
         if (eventType != AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED &&
             eventType != AccessibilityEvent.TYPE_VIEW_TEXT_SELECTION_CHANGED
@@ -232,7 +177,6 @@ class TextReplaceService : AccessibilityService() {
             return
         }
 
-        // Suppress echo from our own ACTION_SET_TEXT calls
         if (selfTriggeredChange) {
             selfTriggeredChange = false
             return
@@ -254,60 +198,32 @@ class TextReplaceService : AccessibilityService() {
 
     /**
      * Main processing pipeline for a text input node.
-     *
-     * Order of operations:
-     * 1. Security checks (password field, blacklist)
-     * 2. Extract text from the node
-     * 3. Run trigger regex
-     * 4. Route to undo / snippet / AI handler
      */
     private fun processNode(node: AccessibilityNodeInfo, event: AccessibilityEvent) {
-        // ── Security Check: Password fields ──
-        if (isPasswordField(node)) {
-            return
-        }
+        if (isPasswordField(node)) return
 
-        // ── Security Check: Blacklisted package ──
         val packageName = event.packageName?.toString() ?: return
-        if (isBlacklisted(packageName)) {
-            return
-        }
+        if (isBlacklisted(packageName)) return
+        if (packageName == applicationContext.packageName) return
 
-        // Ignore events from our own app
-        if (packageName == applicationContext.packageName) {
-            return
-        }
-
-        // ── Extract current text ──
         val currentText = node.text?.toString() ?: return
         if (currentText.isBlank()) return
 
-        // ── Regex: Detect trigger at end of text ──
         val matcher = TRIGGER_PATTERN.matcher(currentText)
         if (!matcher.find()) return
 
         val trigger = matcher.group(1) ?: return
         val triggerStart = matcher.start(1)
-
-        // Payload is everything before the trigger (excluding the whitespace separator)
-        // For "Hello world ?fix":
-        //   triggerStart points to '?' -> payload = "Hello world"
         val payloadText = currentText.substring(0, triggerStart).trimEnd()
 
         Log.d(TAG, "Trigger detected: '$trigger' in package: $packageName")
 
-        // ── Route: ?undo ──
-        if (trigger.equals(UNDO_TRIGGER, ignoreCase = true)) {
-            handleUndo(node, packageName)
+        // ── 1. Native Actions (Undo, Redo, Cut, Copy) ──
+        if (handleNativeAction(node, packageName, currentText, payloadText, trigger)) {
             return
         }
 
-        // ── Route: Offline Snippet ──
-        // Check Room DB for a user-defined snippet matching this trigger.
-        // This runs synchronously (blocking) because the AccessibilityService
-        // event callback must complete before the node is invalidated.
-        // Room internally dispatches to its IO executor, and snippet lookups
-        // are O(1) via the unique index, so this blocks for < 1ms typically.
+        // ── 2. Room Database Lookup (Snippets & Seeded AI Commands) ──
         val container = (application as SwiftSlateApp).container
         val snippet = runBlocking(Dispatchers.IO) {
             try {
@@ -319,62 +235,138 @@ class TextReplaceService : AccessibilityService() {
         }
 
         if (snippet != null) {
-            Log.d(TAG, "Snippet match: '${snippet.trigger}' -> replacing")
-            // For snippets: the replacement is the snippet body.
-            // The payload text is discarded — the snippet fully replaces
-            // the trigger (and only the trigger).
-            // But if the user typed "Hello ?sig", we want "Hello <snippet body>".
-            val replacementText = if (payloadText.isNotEmpty()) {
-                "$payloadText ${snippet.body}"
+            if (snippet.isAi) {
+                Log.d(TAG, "Database AI command match: '${snippet.trigger}' -> launching AI")
+                handleAiTransform(node, packageName, currentText, payloadText, snippet.body)
             } else {
-                snippet.body
+                Log.d(TAG, "Database static snippet match: '${snippet.trigger}' -> replacing")
+                val replacementText = if (payloadText.isNotEmpty()) {
+                    "$payloadText ${snippet.body}"
+                } else {
+                    snippet.body
+                }
+                cacheAndReplace(node, packageName, currentText, replacementText)
             }
-            cacheAndReplace(node, packageName, currentText, replacementText)
             return
         }
 
-        // ── Route: AI Command ──
+        // ── 3. Built-in AI Command Fallback ──
         val aiCommand = AiCommand.fromTrigger(trigger)
         if (aiCommand != null) {
-            Log.d(TAG, "AI command match: '${aiCommand.trigger}' -> launching")
-            handleAiCommand(node, packageName, currentText, payloadText, aiCommand)
+            Log.d(TAG, "Built-in AI command match: '${aiCommand.trigger}' -> launching AI")
+            handleAiTransform(node, packageName, currentText, payloadText, aiCommand.instruction)
             return
         }
 
-        // No match — trigger is neither a snippet nor an AI command.
-        // Silently ignore; the user may be typing a URL or code.
         Log.d(TAG, "Unknown trigger '$trigger' — ignoring")
     }
 
     // ──────────────────────────────────────────────
-    // Security Checks
+    // Native Actions (Undo / Redo / Cut / Copy)
     // ──────────────────────────────────────────────
 
     /**
-     * Check if the given node is a password input field.
-     *
-     * Checks both the node's inputType property and the isPassword flag.
-     * Covers standard password fields, visible password fields, web password
-     * fields, and numeric PIN fields.
+     * Intercepts native command triggers before routing to AI or snippet engines.
+     * Returns true if the trigger was handled as a native action.
      */
-    private fun isPasswordField(node: AccessibilityNodeInfo): Boolean {
-        // Check the isPassword flag (most reliable)
-        if (node.isPassword) return true
+    private fun handleNativeAction(
+        node: AccessibilityNodeInfo,
+        packageName: String,
+        currentText: String,
+        payloadText: String,
+        trigger: String
+    ): Boolean {
+        val lower = trigger.lowercase()
 
-        // Check input type variations as a fallback
-        val inputType = node.inputType
-        if (inputType != 0) {
-            val variation = inputType and INPUT_TYPE_VARIATION_MASK
-            if (variation in PASSWORD_INPUT_TYPES) return true
+        when (lower) {
+            "?undo", "/undo" -> {
+                Log.d(TAG, "Executing native/cached undo")
+                val nativeSuccess = try {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                        node.performAction(AccessibilityNodeInfo.ACTION_UNDO)
+                    } else false
+                } catch (e: Exception) {
+                    false
+                }
+
+                if (!nativeSuccess) {
+                    handleCachedUndo(node, packageName)
+                }
+                return true
+            }
+
+            "?redo", "/redo" -> {
+                Log.d(TAG, "Executing native redo")
+                try {
+                    if (node.isEditable) {
+                        replaceText(node, payloadText)
+                    }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                        node.performAction(AccessibilityNodeInfo.ACTION_REDO)
+                    }
+                } catch (e: Exception) {
+                    Log.e(TAG, "Redo action failed", e)
+                }
+                return true
+            }
+
+            "?cut", "/cut" -> {
+                Log.d(TAG, "Executing native cut")
+                try {
+                    if (node.isEditable) {
+                        replaceText(node, payloadText)
+                    }
+                    node.performAction(AccessibilityNodeInfo.ACTION_CUT)
+                } catch (e: Exception) {
+                    Log.e(TAG, "Cut action failed", e)
+                }
+                return true
+            }
+
+            "?copy", "/copy" -> {
+                Log.d(TAG, "Executing native copy")
+                try {
+                    if (node.isEditable) {
+                        replaceText(node, payloadText)
+                    }
+                    node.performAction(AccessibilityNodeInfo.ACTION_COPY)
+                } catch (e: Exception) {
+                    Log.e(TAG, "Copy action failed", e)
+                }
+                return true
+            }
         }
 
         return false
     }
 
-    /**
-     * Check if a package name is in the user's blacklist.
-     * Uses the in-memory set for O(1) lookups on the hot path.
-     */
+    private fun handleCachedUndo(node: AccessibilityNodeInfo, packageName: String) {
+        val cachedText = undoCache.get(packageName)
+        if (cachedText == null) {
+            Log.d(TAG, "No cached undo state for $packageName")
+            return
+        }
+
+        val currentText = node.text?.toString() ?: return
+        undoCache.put(packageName, currentText)
+        replaceText(node, cachedText)
+        Log.d(TAG, "Cached undo restored for $packageName")
+    }
+
+    // ──────────────────────────────────────────────
+    // Security & Validation
+    // ──────────────────────────────────────────────
+
+    private fun isPasswordField(node: AccessibilityNodeInfo): Boolean {
+        if (node.isPassword) return true
+        val inputType = node.inputType
+        if (inputType != 0) {
+            val variation = inputType and INPUT_TYPE_VARIATION_MASK
+            if (variation in PASSWORD_INPUT_TYPES) return true
+        }
+        return false
+    }
+
     private fun isBlacklisted(packageName: String): Boolean {
         return synchronized(blacklistedPackages) {
             packageName in blacklistedPackages
@@ -382,40 +374,28 @@ class TextReplaceService : AccessibilityService() {
     }
 
     // ──────────────────────────────────────────────
-    // Text Replacement
+    // Text Replacement Engine
     // ──────────────────────────────────────────────
 
-    /**
-     * Cache the current text for undo, then perform the in-place replacement.
-     *
-     * @param node The text field node to update
-     * @param packageName The source app's package (for undo cache key)
-     * @param originalText The full original text (cached for undo)
-     * @param replacementText The new text to set in the field
-     */
     private fun cacheAndReplace(
         node: AccessibilityNodeInfo,
         packageName: String,
         originalText: String,
         replacementText: String
     ) {
-        // Cache original text for ?undo
         undoCache.put(packageName, originalText)
-
-        // Perform the replacement
         replaceText(node, replacementText)
     }
 
     /**
-     * Execute ACTION_SET_TEXT on the given node.
-     *
-     * Sets the [selfTriggeredChange] flag before performing the action
-     * to suppress the echo TEXT_CHANGED event that Android will fire.
-     *
-     * @param node The accessibility node to update
-     * @param newText The replacement text
+     * Executes ACTION_SET_TEXT on the given node with validation.
      */
     private fun replaceText(node: AccessibilityNodeInfo, newText: String) {
+        if (!node.isEditable) {
+            Log.w(TAG, "Node is not editable — skipping replacement")
+            return
+        }
+
         try {
             selfTriggeredChange = true
 
@@ -434,7 +414,7 @@ class TextReplaceService : AccessibilityService() {
             if (success) {
                 Log.d(TAG, "Text replaced successfully (${newText.length} chars)")
             } else {
-                Log.w(TAG, "ACTION_SET_TEXT returned false — node may not be editable")
+                Log.w(TAG, "ACTION_SET_TEXT returned false")
                 selfTriggeredChange = false
             }
         } catch (e: Exception) {
@@ -444,97 +424,53 @@ class TextReplaceService : AccessibilityService() {
     }
 
     // ──────────────────────────────────────────────
-    // Undo Handler
+    // AI Transformation Handler
     // ──────────────────────────────────────────────
 
     /**
-     * Handle the ?undo command.
-     *
-     * Retrieves the last cached text for this package from the LRU cache
-     * and restores it. The undo itself is also cached, enabling redo
-     * (typing ?undo again swaps between the two states).
+     * Handles an AI transformation with custom or predefined instructions.
      */
-    private fun handleUndo(node: AccessibilityNodeInfo, packageName: String) {
-        val cachedText = undoCache.get(packageName)
-        if (cachedText == null) {
-            Log.d(TAG, "No undo state available for $packageName")
-            return
-        }
-
-        val currentText = node.text?.toString() ?: return
-
-        // Cache current text so ?undo can toggle back and forth
-        undoCache.put(packageName, currentText)
-
-        // Restore the cached state (removing the "?undo" trigger text)
-        replaceText(node, cachedText)
-        Log.d(TAG, "Undo performed for $packageName")
-    }
-
-    // ──────────────────────────────────────────────
-    // AI Command Handler
-    // ──────────────────────────────────────────────
-
-    /**
-     * Handle an AI transformation command.
-     *
-     * 1. Immediately replace the field text with just the payload (removing the trigger)
-     *    to give visual feedback that the command was recognized
-     * 2. Show the pulsing overlay dot to indicate processing
-     * 3. Launch a coroutine to call the AI provider
-     * 4. On response, replace the field text with the AI result
-     * 5. Remove the overlay
-     *
-     * If the payload is empty (user typed just "?fix" with no preceding text),
-     * the AI call is skipped — there's nothing to transform.
-     */
-    private fun handleAiCommand(
+    private fun handleAiTransform(
         node: AccessibilityNodeInfo,
         packageName: String,
         fullOriginalText: String,
         payloadText: String,
-        command: AiCommand
+        instruction: String
     ) {
         if (payloadText.isBlank()) {
-            Log.d(TAG, "Empty payload for AI command '${command.trigger}' — skipping")
-            // Remove the trigger text from the field to avoid confusion
-            replaceText(node, "")
+            Log.d(TAG, "Empty payload for AI transformation — clearing trigger")
+            if (node.isEditable) {
+                replaceText(node, "")
+            }
             return
         }
 
-        // Cancel any existing AI job for this package to prevent stacking
         activeAiJobs[packageName]?.cancel()
-
-        // Cache original text for undo before any modification
         undoCache.put(packageName, fullOriginalText)
 
-        // Immediately strip the trigger from the visible text
-        // so the user sees "Processing..." state with their payload only
-        replaceText(node, payloadText)
+        if (node.isEditable) {
+            replaceText(node, payloadText)
+        }
 
-        // Show processing overlay
         showOverlay()
 
-        // Launch the AI request in a coroutine
         val job = serviceScope.launch {
             try {
                 val container = (application as SwiftSlateApp).container
-                val result = container.aiProviderClient.transform(payloadText, command)
+                val result = container.aiProviderClient.transform(payloadText, instruction)
 
                 withContext(Dispatchers.Main) {
                     removeOverlay()
 
                     when (result) {
                         is AiResult.Success -> {
-                            // Find the currently focused editable node to set the result.
-                            // The original `node` reference may have been recycled or
-                            // invalidated during the async API call, so we must find
-                            // the active input field fresh.
                             val activeNode = findFocusedEditableNode()
                             if (activeNode != null) {
                                 try {
-                                    replaceText(activeNode, result.text)
-                                    Log.d(TAG, "AI result applied (${result.text.length} chars)")
+                                    if (activeNode.isEditable) {
+                                        replaceText(activeNode, result.text)
+                                        Log.d(TAG, "AI result applied (${result.text.length} chars)")
+                                    }
                                 } finally {
                                     activeNode.recycle()
                                 }
@@ -545,17 +481,15 @@ class TextReplaceService : AccessibilityService() {
 
                         is AiResult.Error -> {
                             Log.e(TAG, "AI error: ${result.message} (code=${result.code})")
-                            // Leave the payload text in place — don't disrupt the user
                         }
 
                         is AiResult.NoKeysConfigured -> {
                             Log.w(TAG, "No API keys configured for active provider")
-                            // Leave the payload text in place
                         }
                     }
                 }
             } catch (e: Exception) {
-                Log.e(TAG, "AI command coroutine failed", e)
+                Log.e(TAG, "AI transformation failed", e)
                 withContext(Dispatchers.Main) {
                     removeOverlay()
                 }
@@ -567,15 +501,6 @@ class TextReplaceService : AccessibilityService() {
         activeAiJobs[packageName] = job
     }
 
-    /**
-     * Find the currently focused editable text node in the active window.
-     *
-     * After an async AI call completes, the original node reference is stale.
-     * This method traverses the current window to find the input field that
-     * has focus, so we can inject the AI result.
-     *
-     * @return The focused editable node (caller must recycle), or null if not found
-     */
     private fun findFocusedEditableNode(): AccessibilityNodeInfo? {
         val rootNode = rootInActiveWindow ?: return null
         return try {
@@ -598,39 +523,24 @@ class TextReplaceService : AccessibilityService() {
     // WindowManager Overlay (Processing Indicator)
     // ──────────────────────────────────────────────
 
-    /**
-     * Show a small pulsing dot overlay in the top-right corner of the screen
-     * to indicate an AI request is in flight.
-     *
-     * The overlay is:
-     * - Non-intrusive: 24px dot, not blocking any input
-     * - Non-focusable and non-touchable: passes through all touch events
-     * - Pulsing animation: alpha oscillates 0.3 → 1.0 for visibility
-     *
-     * Fails gracefully if SYSTEM_ALERT_WINDOW permission is not granted.
-     */
     private fun showOverlay() {
-        // Check overlay permission
         if (!Settings.canDrawOverlays(this)) {
             Log.w(TAG, "Overlay permission not granted — skipping indicator")
             return
         }
 
-        // Remove existing overlay if present (shouldn't happen, but defensive)
         removeOverlay()
 
         try {
-            // Create the dot view
             val dotView = View(this).apply {
                 val dot = GradientDrawable().apply {
                     shape = GradientDrawable.OVAL
-                    setColor(Color.parseColor("#4FC3F7")) // Material Light Blue 300
+                    setColor(Color.parseColor("#4FC3F7"))
                     setSize(OVERLAY_DOT_SIZE_PX, OVERLAY_DOT_SIZE_PX)
                 }
                 background = dot
             }
 
-            // Configure window layout parameters
             val layoutParams = WindowManager.LayoutParams().apply {
                 width = OVERLAY_DOT_SIZE_PX
                 height = OVERLAY_DOT_SIZE_PX
@@ -646,14 +556,12 @@ class TextReplaceService : AccessibilityService() {
                 format = PixelFormat.TRANSLUCENT
                 gravity = Gravity.TOP or Gravity.END
                 x = OVERLAY_MARGIN_PX
-                y = OVERLAY_MARGIN_PX * 3 // Below status bar area
+                y = OVERLAY_MARGIN_PX * 3
             }
 
-            // Add the view to the window
             windowManager?.addView(dotView, layoutParams)
             overlayDotView = dotView
 
-            // Start pulsing animation
             val animator = ObjectAnimator.ofFloat(dotView, View.ALPHA, 0.3f, 1.0f).apply {
                 duration = 600
                 repeatCount = ValueAnimator.INFINITE
@@ -666,40 +574,33 @@ class TextReplaceService : AccessibilityService() {
             Log.d(TAG, "Overlay indicator shown")
         } catch (e: Exception) {
             Log.e(TAG, "Failed to show overlay", e)
-            // Non-fatal — the AI request still proceeds without visual indicator
         }
     }
 
-    /**
-     * Remove the pulsing dot overlay and clean up animation resources.
-     * Safe to call multiple times or when no overlay is shown.
-     */
     private fun removeOverlay() {
         try {
             overlayAnimator?.cancel()
             overlayAnimator = null
 
             overlayDotView?.let { view ->
-                windowManager?.removeView(view)
+                try {
+                    windowManager?.removeView(view)
+                } catch (e: Exception) {
+                    Log.w(TAG, "Error in windowManager.removeView", e)
+                }
             }
             overlayDotView = null
         } catch (e: Exception) {
-            // View might have already been removed or window manager invalidated
-            Log.w(TAG, "Error removing overlay (non-fatal)", e)
+            Log.w(TAG, "Error removing overlay", e)
             overlayDotView = null
             overlayAnimator = null
         }
     }
 
     // ──────────────────────────────────────────────
-    // Public API for UI ↔ Service Communication
+    // Public API
     // ──────────────────────────────────────────────
 
-    /**
-     * Refresh the in-memory blacklist from Room.
-     * Called by the UI (via a broadcast or direct reference) when the user
-     * modifies the blacklist settings.
-     */
     fun refreshBlacklist() {
         if (!::serviceScope.isInitialized) return
 

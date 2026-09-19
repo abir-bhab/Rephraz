@@ -41,11 +41,22 @@ class SnippetRepository(private val snippetDao: SnippetDao) {
         snippetDao.triggerExists(trigger)
 
     /**
+     * Total number of snippets/commands in database.
+     */
+    suspend fun count(): Int = snippetDao.count()
+
+    /**
      * Create a new snippet.
      * @return the generated row ID, or throws SQLiteConstraintException on duplicate trigger.
      */
     suspend fun insert(snippet: SnippetEntity): Long =
         snippetDao.insert(snippet)
+
+    /**
+     * Bulk insert snippets/commands.
+     */
+    suspend fun insertAll(snippets: List<SnippetEntity>) =
+        snippetDao.insertAll(snippets)
 
     /**
      * Update an existing snippet's body, label, or trigger.
