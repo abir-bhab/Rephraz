@@ -80,6 +80,12 @@ class TextReplaceService : AccessibilityService() {
         )
 
         private const val INPUT_TYPE_VARIATION_MASK = 0x00000FF0
+
+        /**
+         * Android Accessibility Action IDs for Undo and Redo.
+         */
+        private const val ACTION_UNDO_ID = 0x00100000
+        private const val ACTION_REDO_ID = 0x00200000
     }
 
     // ──────────────────────────────────────────────
@@ -282,9 +288,7 @@ class TextReplaceService : AccessibilityService() {
             "?undo", "/undo" -> {
                 Log.d(TAG, "Executing native/cached undo")
                 val nativeSuccess = try {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                        node.performAction(AccessibilityNodeInfo.ACTION_UNDO)
-                    } else false
+                    node.performAction(ACTION_UNDO_ID)
                 } catch (e: Exception) {
                     false
                 }
@@ -301,9 +305,7 @@ class TextReplaceService : AccessibilityService() {
                     if (node.isEditable) {
                         replaceText(node, payloadText)
                     }
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                        node.performAction(AccessibilityNodeInfo.ACTION_REDO)
-                    }
+                    node.performAction(ACTION_REDO_ID)
                 } catch (e: Exception) {
                     Log.e(TAG, "Redo action failed", e)
                 }
