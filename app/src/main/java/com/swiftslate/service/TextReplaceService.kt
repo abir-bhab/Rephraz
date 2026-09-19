@@ -21,6 +21,7 @@ import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.animation.AccelerateDecelerateInterpolator
+import android.widget.Toast
 import com.swiftslate.SwiftSlateApp
 import com.swiftslate.data.network.AiCommand
 import com.swiftslate.data.network.AiResult
@@ -456,6 +457,8 @@ class TextReplaceService : AccessibilityService() {
 
         showOverlay()
 
+        Toast.makeText(applicationContext, "TextFix: Sending request...", Toast.LENGTH_SHORT).show()
+
         val job = serviceScope.launch {
             try {
                 val container = (application as SwiftSlateApp).container
@@ -478,15 +481,32 @@ class TextReplaceService : AccessibilityService() {
                                 }
                             } else {
                                 Log.w(TAG, "No focused editable node found after AI response")
+                                Toast.makeText(
+                                    applicationContext,
+                                    "TextFix: Active input field lost focus",
+                                    Toast.LENGTH_SHORT
+                                ).show()
                             }
                         }
 
                         is AiResult.Error -> {
                             Log.e(TAG, "AI error: ${result.message} (code=${result.code})")
+                            val errorCode = result.code?.toString() ?: "Client/Network"
+                            val errorBody = result.message
+                            Toast.makeText(
+                                applicationContext,
+                                "TextFix API Error: $errorCode - $errorBody",
+                                Toast.LENGTH_LONG
+                            ).show()
                         }
 
                         is AiResult.NoKeysConfigured -> {
                             Log.w(TAG, "No API keys configured for active provider")
+                            Toast.makeText(
+                                applicationContext,
+                                "TextFix: No API keys configured. Open app to add keys.",
+                                Toast.LENGTH_LONG
+                            ).show()
                         }
                     }
                 }
@@ -494,6 +514,11 @@ class TextReplaceService : AccessibilityService() {
                 Log.e(TAG, "AI transformation failed", e)
                 withContext(Dispatchers.Main) {
                     removeOverlay()
+                    Toast.makeText(
+                        applicationContext,
+                        "TextFix Exception: ${e.message}",
+                        Toast.LENGTH_LONG
+                    ).show()
                 }
             } finally {
                 activeAiJobs.remove(packageName)
