@@ -40,7 +40,7 @@ class AiProviderClient(private val keyManager: KeyManager) {
         // Endpoint templates
         private const val GEMINI_BASE_URL =
             "https://generativelanguage.googleapis.com/v1beta/models"
-        private const val GEMINI_MODEL = "gemini-1.5-flash"
+        private const val GEMINI_MODEL = "gemini-3.5-flash"
         private const val GROQ_CHAT_URL =
             "https://api.groq.com/openai/v1/chat/completions"
         private const val GROQ_MODEL = "llama-3.1-8b-instant"
