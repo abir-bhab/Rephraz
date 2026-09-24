@@ -16,12 +16,16 @@ import com.swiftslate.SwiftSlateApp
 import com.swiftslate.data.local.entity.SnippetEntity
 import com.swiftslate.data.network.AiCommand
 import com.swiftslate.data.secure.KeyManager
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.concurrent.thread
 
 /**
@@ -38,11 +42,11 @@ class TextReplaceService : AccessibilityService() {
             private set
     }
 
-    // 1. Clean, safe volatile replacement flag to avoid frozen event loops
     @Volatile
     private var isReplacing: Boolean = false
 
-    private val registeredCommands: ConcurrentHashMap<String, String> = ConcurrentHashMap()
+    private val commandMap: ConcurrentHashMap<String, String> = ConcurrentHashMap()
+    private val registeredTriggers: CopyOnWriteArrayList<String> = CopyOnWriteArrayList()
     private val blacklistedPackages: MutableSet<String> = mutableSetOf()
 
     override fun onServiceConnected() {
@@ -53,25 +57,19 @@ class TextReplaceService : AccessibilityService() {
         Log.i(TAG, "TextReplaceService connected")
     }
 
+    // 3. Event Extraction & Trigger Matching
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        if (event == null) return
-
-        // 2. Listen to TYPE_VIEW_TEXT_CHANGED and TYPE_VIEW_TEXT_SELECTION_CHANGED
-        val eventType: Int = event.eventType
-        if (eventType != AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED &&
-            eventType != AccessibilityEvent.TYPE_VIEW_TEXT_SELECTION_CHANGED
+        if (event == null || isReplacing) return
+        if (event.eventType != AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED &&
+            event.eventType != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
         ) {
             return
         }
-
-        // Return early if currently replacing to prevent loop
-        if (isReplacing) return
 
         val packageName: String = event.packageName?.toString() ?: ""
         if (packageName.isNotEmpty() && isBlacklisted(packageName)) return
         if (packageName == applicationContext.packageName) return
 
-        // Obtain actual current text directly from active focused input node
         val node: AccessibilityNodeInfo = rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
             ?: event.source
             ?: return
@@ -81,157 +79,114 @@ class TextReplaceService : AccessibilityService() {
             return
         }
 
-        val currentText: String = (node.text ?: "").toString()
-        if (currentText.isBlank()) {
+        val textSequence = node.text ?: return
+        val text = textSequence.toString()
+        if (text.isEmpty()) {
             node.recycle()
             return
         }
 
-        val trimmedText: String = currentText.trimEnd()
-        if (trimmedText.isBlank()) {
-            node.recycle()
-            return
-        }
+        // Match trigger even if Gboard appends a trailing space (e.g., "?opt " or "?opt")
+        val trimmedEnd = text.trimEnd()
+        val matchedTrigger = registeredTriggers.firstOrNull { trigger ->
+            if (trimmedEnd.endsWith(trigger, ignoreCase = true)) {
+                val prefixLen = trimmedEnd.length - trigger.length
+                prefixLen == 0 || trimmedEnd[prefixLen - 1].isWhitespace()
+            } else {
+                false
+            }
+        } ?: return
 
-        // Match triggers against currentText / trimmedText (defaults & dynamic DB triggers)
-        val match: Pair<String, String>? = findRegisteredTrigger(trimmedText)
-        if (match == null) {
-            node.recycle()
-            return
-        }
-
-        val matchedTrigger: String = match.first
-        val commandPrompt: String = match.second
-
-        // Extract prompt by removing matched trigger from the end
-        val triggerStr: String = if (trimmedText.endsWith(matchedTrigger, ignoreCase = true)) {
-            matchedTrigger
-        } else {
-            "?$matchedTrigger"
-        }
-        val textToProcess: String = if (trimmedText.endsWith(triggerStr, ignoreCase = true)) {
-            trimmedText.substring(0, trimmedText.length - triggerStr.length).trim()
-        } else {
-            currentText.removeSuffix(matchedTrigger).trim()
-        }
-
-        if (textToProcess.isEmpty()) {
-            node.recycle()
-            return
-        }
-
-        // Set isReplacing = true immediately so typing more characters doesn't double-trigger
-        isReplacing = true
-
-        // Keep original text visible on screen and notify user
-        Handler(Looper.getMainLooper()).post {
-            Toast.makeText(applicationContext, "TextFix: Rewriting...", Toast.LENGTH_SHORT).show()
-        }
-
-        // 3 & 4. Execute resilient network call and atomic in-place replacement
-        executeAiTransformation(node, matchedTrigger, commandPrompt, textToProcess)
+        // Valid trigger detected -> execute immediately
+        executeReplacement(node, text, matchedTrigger)
     }
 
-    private fun executeAiTransformation(
-        node: AccessibilityNodeInfo,
-        trigger: String,
-        commandPrompt: String,
-        promptText: String
-    ) {
-        thread(start = true) {
+    // 5. Direct Network & Safe In-Place Update
+    private fun executeReplacement(node: AccessibilityNodeInfo, fullText: String, trigger: String) {
+        val trimmedEnd = fullText.trimEnd()
+        val promptText = if (trimmedEnd.endsWith(trigger, ignoreCase = true)) {
+            trimmedEnd.substring(0, trimmedEnd.length - trigger.length).trim()
+        } else {
+            trimmedEnd.removeSuffix(trigger).trim()
+        }
+
+        if (promptText.isEmpty()) {
+            node.recycle()
+            return
+        }
+
+        isReplacing = true
+
+        // Show immediate visual confirmation
+        Handler(Looper.getMainLooper()).post {
+            Toast.makeText(applicationContext, "TextFix: Running $trigger...", Toast.LENGTH_SHORT).show()
+        }
+
+        CoroutineScope(Dispatchers.IO).launch {
             try {
                 val apiKey: String = getApiKey()
                 val url = URL("https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash:generateContent?key=$apiKey")
-                val conn: HttpURLConnection = url.openConnection() as HttpURLConnection
-                conn.requestMethod = "POST"
-                conn.setRequestProperty("Content-Type", "application/json")
-                conn.doOutput = true
-                conn.connectTimeout = 30000
-                conn.readTimeout = 30000
-
-                val fullPrompt: String = if (commandPrompt.isNotBlank()) {
-                    "$commandPrompt:\n\n$promptText"
-                } else {
-                    promptText
+                val conn = (url.openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+                    connectTimeout = 25000
+                    readTimeout = 25000
+                    doOutput = true
                 }
 
-                val escapedPrompt: String = fullPrompt
+                val commandInstruction = getInstructionForTrigger(trigger)
+                val escaped = (commandInstruction + "\n\n" + promptText)
                     .replace("\\", "\\\\")
                     .replace("\"", "\\\"")
                     .replace("\n", "\\n")
-                    .replace("\r", "\\r")
+                    .replace("\r", "")
                     .replace("\t", "\\t")
 
-                val body: String = "{\"contents\":[{\"parts\":[{\"text\":\"$escapedPrompt\"}]}]}"
+                val jsonPayload = "{\"contents\":[{\"parts\":[{\"text\":\"$escaped\"}]}]}"
+                conn.outputStream.use { it.write(jsonPayload.toByteArray(Charsets.UTF_8)) }
 
-                conn.outputStream.use { os ->
-                    os.write(body.toByteArray(Charsets.UTF_8))
-                }
-
-                val responseCode: Int = conn.responseCode
+                val responseCode = conn.responseCode
                 if (responseCode == 200) {
-                    val responseText: String = conn.inputStream.bufferedReader().use { it.readText() }
-                    if (responseText.isNotBlank()) {
-                        val responseJson = JSONObject(responseText)
-                        val candidates = responseJson.optJSONArray("candidates")
-                        val candidate = candidates?.optJSONObject(0)
-                        val content = candidate?.optJSONObject("content")
-                        val parts = content?.optJSONArray("parts")
-                        val aiResultText: String = parts?.optJSONObject(0)?.optString("text")?.trim() ?: ""
+                    val respStr = conn.inputStream.bufferedReader().use { it.readText() }
+                    val json = JSONObject(respStr)
+                    val result = json.getJSONArray("candidates")
+                        .getJSONObject(0)
+                        .getJSONObject("content")
+                        .getJSONArray("parts")
+                        .getJSONObject(0)
+                        .getString("text")
 
-                        if (aiResultText.isNotEmpty()) {
-                            // 4. Atomic In-Place Swap on Looper.getMainLooper()
-                            Handler(Looper.getMainLooper()).post {
-                                val targetNode: AccessibilityNodeInfo? =
-                                    rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: node
-                                val args: Bundle = Bundle().apply {
-                                    putCharSequence(
-                                        AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
-                                        aiResultText.trim()
-                                    )
-                                }
-                                val replaced: Boolean =
-                                    targetNode?.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args) == true
+                    Handler(Looper.getMainLooper()).post {
+                        val target = rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: node
+                        val bundle = Bundle().apply {
+                            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, result.trim())
+                        }
+                        val replaced = target?.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, bundle) == true
 
-                                // Resilient clipboard fallback
-                                if (!replaced) {
-                                    try {
-                                        val clipboard: ClipboardManager =
-                                            getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                        clipboard.setPrimaryClip(ClipData.newPlainText("textfix", aiResultText.trim()))
-                                        targetNode?.performAction(AccessibilityNodeInfo.ACTION_PASTE)
-                                    } catch (e: Exception) {
-                                        Log.e(TAG, "Clipboard fallback failed", e)
-                                    }
-                                }
+                        if (!replaced) {
+                            try {
+                                val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                clipboard.setPrimaryClip(ClipData.newPlainText("textfix", result.trim()))
+                                target?.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+                            } catch (e: Exception) {
+                                Log.e(TAG, "Clipboard fallback failed", e)
                             }
                         }
                     }
                 } else {
-                    val errorText: String = conn.errorStream?.bufferedReader()?.use { it.readText() } ?: ""
-                    Log.e(TAG, "Gemini API error ($responseCode) for trigger '$trigger': $errorText")
+                    val err = conn.errorStream?.bufferedReader()?.use { it.readText() } ?: "HTTP $responseCode"
+                    Log.e(TAG, "Gemini API Error ($responseCode) for trigger '$trigger': $err")
                     Handler(Looper.getMainLooper()).post {
-                        Toast.makeText(
-                            applicationContext,
-                            "TextFix API Error: $responseCode",
-                            Toast.LENGTH_SHORT
-                        ).show()
+                        Toast.makeText(applicationContext, "API Error: $responseCode", Toast.LENGTH_LONG).show()
                     }
                 }
             } catch (e: Exception) {
-                Log.e(TAG, "Execution failed for trigger '$trigger'", e)
+                Log.e(TAG, "Execution error for trigger '$trigger'", e)
                 Handler(Looper.getMainLooper()).post {
-                    Toast.makeText(
-                        applicationContext,
-                        "TextFix: ${e.localizedMessage ?: "Failed"}",
-                        Toast.LENGTH_SHORT
-                    ).show()
+                    Toast.makeText(applicationContext, "Error: ${e.message}", Toast.LENGTH_SHORT).show()
                 }
             } finally {
-                // 1. Reset flag safely after 350ms so events are never permanently blocked
-                Handler(Looper.getMainLooper()).postDelayed({
-                    isReplacing = false
-                }, 350)
+                Handler(Looper.getMainLooper()).postDelayed({ isReplacing = false }, 500)
             }
         }
     }
@@ -246,33 +201,12 @@ class TextReplaceService : AccessibilityService() {
         Log.i(TAG, "TextReplaceService destroyed")
     }
 
-    /**
-     * Finds matching registered trigger against current text.
-     * Evaluates longer triggers first to prevent ambiguous prefix overlaps.
-     */
-    private fun findRegisteredTrigger(trimmedText: String): Pair<String, String>? {
-        val sortedCommands = registeredCommands.entries.sortedByDescending { it.key.length }
-
-        for (cmd in sortedCommands) {
-            val t: String = cmd.key.trim()
-            val prefixTrigger: String = if (t.startsWith("?")) t else "?$t"
-
-            val matchedTrigger = if (trimmedText.endsWith(prefixTrigger, ignoreCase = true)) {
-                prefixTrigger
-            } else if (trimmedText.endsWith(t, ignoreCase = true)) {
-                t
-            } else {
-                null
-            }
-
-            if (matchedTrigger != null) {
-                val prefixLen: Int = trimmedText.length - matchedTrigger.length
-                if (prefixLen == 0 || trimmedText[prefixLen - 1].isWhitespace()) {
-                    return Pair(matchedTrigger, cmd.value)
-                }
-            }
-        }
-        return null
+    private fun getInstructionForTrigger(trigger: String): String {
+        val clean = trigger.trim().lowercase()
+        return commandMap[clean]
+            ?: commandMap[clean.trimStart('?', '/')]
+            ?: commandMap["?" + clean.trimStart('?', '/')]
+            ?: "Improve and rewrite the provided text clearly and concisely. Output ONLY the final text without quotes, markdown, or explanations."
     }
 
     private fun getApiKey(): String {
@@ -285,28 +219,39 @@ class TextReplaceService : AccessibilityService() {
         }
     }
 
+    // 4. Trigger List & JSON Seed Support
     private fun loadRegisteredCommands() {
-        registeredCommands.clear()
+        commandMap.clear()
+        val triggerSet = mutableSetOf<String>()
 
-        // Hardcoded defaults
-        registeredCommands["?fix"] =
-            "Fix grammar, spelling, typos, and punctuation errors. Maintain the original sentence structure and tone as closely as possible without rewriting it completely. Output ONLY the final corrected text without quotes, introductions, or filler."
-        registeredCommands["?imp"] =
-            "Rewrite the text to significantly improve clarity, flow, coherence, and vocabulary. Elevate the writing to be smoother and more engaging while strictly preserving the original meaning and core tone. Output ONLY the final improved text without quotes, introductions, or filler."
-        registeredCommands["?opt"] =
-            "Rewrite the provided text into a clear, concise, and highly effective AI prompt. Improve directness and precision without adding unnecessary length, complex frameworks, or extra fluff. Ensure the original intent is preserved but optimized for the best possible AI response. Output ONLY the final text without quotes, introductions, or filler."
-        registeredCommands["?op"] = registeredCommands["?opt"]!!
-        registeredCommands["?hum"] =
-            "Rewrite the text to sound naturally human, casual, and authentic. Eliminate all robotic AI clichés, unnecessary filler phrases, and repetitive structures. Output ONLY the final humanized text without quotes, introductions, or filler."
+        fun register(rawTrigger: String, instruction: String) {
+            val clean = rawTrigger.trim()
+            if (clean.isEmpty()) return
+            val lower = clean.lowercase()
+            val noPrefix = lower.trimStart('?', '/')
+            val withQuestion = "?$noPrefix"
 
-        // 1. Built-in enum commands
-        for (cmd: AiCommand in AiCommand.entries) {
-            val trigger: String = cmd.trigger
-            val instruction: String = cmd.instruction
-            registeredCommands[trigger.lowercase()] = instruction
-            if (trigger.startsWith("?")) {
-                registeredCommands["/" + trigger.substring(1).lowercase()] = instruction
-            }
+            commandMap[lower] = instruction
+            commandMap[noPrefix] = instruction
+            commandMap[withQuestion] = instruction
+
+            // Strip leading question mark matching if user writes "?opt" vs "opt"
+            triggerSet.add(withQuestion)
+            triggerSet.add(noPrefix)
+        }
+
+        // Defaults
+        register("?fix", "Fix grammar, spelling, typos, and punctuation errors. Maintain the original sentence structure and tone as closely as possible without rewriting it completely. Output ONLY the final corrected text without quotes, introductions, or filler.")
+        register("?imp", "Rewrite the text to significantly improve clarity, flow, coherence, and vocabulary. Elevate the writing to be smoother and more engaging while strictly preserving the original meaning and core tone. Output ONLY the final improved text without quotes, introductions, or filler.")
+        register("?opt", "Rewrite the provided text into a clear, concise, and highly effective AI prompt. Improve directness and precision without adding unnecessary length, complex frameworks, or extra fluff. Ensure the original intent is preserved but optimized for the best possible AI response. Output ONLY the final text without quotes, introductions, or filler.")
+        register("?short", "Rewrite to be more concise while preserving all important information, tone, intent, and key details. Do not omit essential context. Output ONLY the final text. Do not include explanations, notes, introductions, markdown, quotation marks, or code fences unless explicitly requested.")
+        register("?formal", "Rewrite in a formal, professional tone while preserving the original meaning. Output ONLY the final text. Do not include explanations, notes, introductions, markdown, quotation marks, or code fences unless explicitly requested.")
+        register("?op", "Rewrite the provided text into a clear, concise, and highly effective AI prompt. Improve directness and precision without adding unnecessary length, complex frameworks, or extra fluff. Ensure the original intent is preserved but optimized for the best possible AI response. Output ONLY the final text without quotes, introductions, or filler.")
+        register("?hum", "Rewrite the text to sound naturally human, casual, and authentic. Eliminate all robotic AI clichés, unnecessary filler phrases, and repetitive structures. Output ONLY the final humanized text without quotes, introductions, or filler.")
+
+        // 1. Built-in AiCommand enum triggers
+        for (cmd in AiCommand.entries) {
+            register(cmd.trigger, cmd.instruction)
         }
 
         // 2. Direct load from TextFix_commands.json asset
@@ -315,17 +260,18 @@ class TextReplaceService : AccessibilityService() {
             val jsonArray = JSONArray(jsonString)
             for (i in 0 until jsonArray.length()) {
                 val obj = jsonArray.getJSONObject(i)
-                val trigger: String = obj.getString("trigger").trim()
-                val prompt: String = obj.getString("prompt").trim()
-                registeredCommands[trigger.lowercase()] = prompt
-                if (trigger.startsWith("?")) {
-                    registeredCommands["/" + trigger.substring(1).lowercase()] = prompt
-                }
+                val trigger = obj.getString("trigger").trim()
+                val prompt = obj.getString("prompt").trim()
+                register(trigger, prompt)
             }
-            Log.d(TAG, "Loaded commands from JSON asset: ${registeredCommands.size}")
+            Log.d(TAG, "Loaded commands from JSON asset: ${commandMap.size}")
         } catch (e: Exception) {
             Log.w(TAG, "Could not load TextFix_commands.json asset", e)
         }
+
+        // Update trigger list sorted by length descending so longer triggers match first
+        registeredTriggers.clear()
+        registeredTriggers.addAll(triggerSet.sortedByDescending { it.length })
 
         // 3. User-customized snippets/commands from Room DB
         thread(start = true) {
@@ -334,15 +280,12 @@ class TextReplaceService : AccessibilityService() {
                 val snippets: List<SnippetEntity>? = runBlocking {
                     app?.container?.snippetRepository?.getAllSnippets()
                 }
-                snippets?.forEach { snippet: SnippetEntity ->
-                    val trigger: String = snippet.trigger
-                    val body: String = snippet.body
-                    registeredCommands[trigger.lowercase()] = body
-                    if (trigger.startsWith("?")) {
-                        registeredCommands["/" + trigger.substring(1).lowercase()] = body
-                    }
+                snippets?.forEach { snippet ->
+                    register(snippet.trigger, snippet.body)
                 }
-                Log.d(TAG, "Total registered commands loaded: ${registeredCommands.size}")
+                registeredTriggers.clear()
+                registeredTriggers.addAll(triggerSet.sortedByDescending { it.length })
+                Log.d(TAG, "Total registered triggers: ${registeredTriggers.size}")
             } catch (e: Exception) {
                 Log.w(TAG, "Failed loading snippets from DB", e)
             }
