@@ -41,6 +41,11 @@
             </intent-filter>
         </activity>
 
+        <activity-alias
+            android:name=".MainActivity"
+            android:targetActivity=".ui.MainActivity"
+            android:exported="true" />
+
         <!-- Fallback PROCESS_TEXT Activity for text-selection popup -->
         <activity
             android:name=".ui.ProcessTextActivity"
