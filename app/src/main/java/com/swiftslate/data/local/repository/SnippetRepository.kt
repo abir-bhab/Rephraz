@@ -27,6 +27,11 @@ class SnippetRepository(private val snippetDao: SnippetDao) {
     suspend fun getAllOnce(): List<SnippetEntity> = snippetDao.getAll()
 
     /**
+     * Alias for getAllOnce to maintain consistency.
+     */
+    suspend fun getAllSnippets(): List<SnippetEntity> = snippetDao.getAll()
+
+    /**
      * Fast trigger lookup for the AccessibilityService hot path.
      * Returns null if no snippet is registered for this trigger.
      */
