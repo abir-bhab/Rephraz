@@ -12,7 +12,6 @@ import android.widget.Toast
 import com.swiftslate.SwiftSlateApp
 import com.swiftslate.data.network.AiCommand
 import kotlinx.coroutines.runBlocking
-import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
@@ -94,14 +93,13 @@ class TextReplaceService : AccessibilityService() {
                 conn.readTimeout = 20000
 
                 val contentText = "$commandPrompt:\n\n$promptText"
-                val payload = JSONObject().apply {
-                    val partsArray = JSONArray().put(JSONObject().put("text", contentText))
-                    val contentsArray = JSONArray().put(JSONObject().put("parts", partsArray))
-                    put("contents", contentsArray)
-                }.toString()
+                val escapedPrompt = JSONObject.quote(contentText).let {
+                    it.substring(1, it.length - 1)
+                }
+                val body = "{\"contents\":[{\"parts\":[{\"text\":\"$escapedPrompt\"}]}]}"
 
                 conn.outputStream.use { os ->
-                    os.write(payload.toByteArray(Charsets.UTF_8))
+                    os.write(body.toByteArray(Charsets.UTF_8))
                 }
 
                 val responseCode = conn.responseCode
@@ -140,7 +138,7 @@ class TextReplaceService : AccessibilityService() {
                     }
                 }
             } catch (e: Exception) {
-                Log.e(TAG, "Request failed", e)
+                Log.e(TAG, "Request failed for trigger '$trigger'", e)
                 Handler(Looper.getMainLooper()).post {
                     Toast.makeText(
                         applicationContext,
@@ -189,9 +187,11 @@ class TextReplaceService : AccessibilityService() {
     private fun loadRegisteredCommands() {
         registeredCommands.clear()
         for (cmd in AiCommand.entries) {
-            registeredCommands[cmd.trigger.lowercase()] = cmd.instruction
-            if (cmd.trigger.startsWith("?")) {
-                registeredCommands["/" + cmd.trigger.substring(1).lowercase()] = cmd.instruction
+            val trigger = cmd.trigger
+            val instruction = cmd.instruction
+            registeredCommands[trigger.lowercase()] = instruction
+            if (trigger.startsWith("?")) {
+                registeredCommands["/" + trigger.substring(1).lowercase()] = instruction
             }
         }
 
@@ -202,9 +202,11 @@ class TextReplaceService : AccessibilityService() {
                     app?.container?.snippetRepository?.getAllSnippets()
                 }
                 snippets?.forEach { snippet ->
-                    registeredCommands[snippet.trigger.lowercase()] = snippet.body
-                    if (snippet.trigger.startsWith("?")) {
-                        registeredCommands["/" + snippet.trigger.substring(1).lowercase()] = snippet.body
+                    val trigger = snippet.trigger
+                    val body = snippet.body
+                    registeredCommands[trigger.lowercase()] = body
+                    if (trigger.startsWith("?")) {
+                        registeredCommands["/" + trigger.substring(1).lowercase()] = body
                     }
                 }
                 Log.d(TAG, "Registered commands loaded: ${registeredCommands.size}")
