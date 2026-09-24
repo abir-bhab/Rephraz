@@ -74,11 +74,16 @@ class TextReplaceService : AccessibilityService() {
             return
         }
 
-        val rawText: String = node.text?.toString() ?: run {
-            node.recycle()
-            return
-        }
-        if (rawText.isBlank()) {
+        // 1. Robust Trigger Detection (Fix Trailing Space & Whitespace):
+        val rawText: String = node.text?.toString()
+            ?: event.text?.joinToString("")?.takeIf { it.isNotBlank() }
+            ?: run {
+                node.recycle()
+                return
+            }
+
+        val trimmedText: String = rawText.trimEnd()
+        if (trimmedText.isBlank()) {
             node.recycle()
             return
         }
@@ -88,9 +93,8 @@ class TextReplaceService : AccessibilityService() {
         typedBuffer.clear()
         typedBuffer.append(rawText)
 
-        // 2. Audit Command Execution & Dynamic Matching:
-        val trimmed: String = rawText.trimEnd()
-        val match: Pair<String, String>? = findRegisteredTrigger(trimmed)
+        // 1. Match triggers against trimmedText:
+        val match: Pair<String, String>? = findRegisteredTrigger(trimmedText)
         if (match == null) {
             node.recycle()
             return
@@ -99,22 +103,35 @@ class TextReplaceService : AccessibilityService() {
         val matchedTrigger: String = match.first
         val commandPrompt: String = match.second
 
-        // 2. Calculate the text to process by stripping ONLY the matched trigger from the end
-        val originalText: String = rawText
-        val cleanedText: String = originalText.removeSuffix(matchedTrigger).trim()
+        // 2. Safe Payload Extraction:
+        val triggerStr: String = if (trimmedText.endsWith(matchedTrigger, ignoreCase = true)) {
+            matchedTrigger
+        } else {
+            "?$matchedTrigger"
+        }
+        val promptBody: String = if (trimmedText.endsWith(triggerStr, ignoreCase = true)) {
+            trimmedText.substring(0, trimmedText.length - triggerStr.length).trim()
+        } else {
+            trimmedText.removeSuffix(triggerStr).trim()
+        }
 
-        // 4. Reset keystroke buffer immediately so edits do not re-fire old triggers
+        if (promptBody.isEmpty()) {
+            node.recycle()
+            return
+        }
+
+        // 5. Clear the Typed Buffer immediately:
         typedBuffer.clear()
         typedText = ""
 
-        // 1. Never Clear Text Ahead of Time: Keep original text visible on screen while API is in-flight
+        // 4. In-Place Replacement: Keep original text intact on screen while request runs
         isAiInFlight = true
         Handler(Looper.getMainLooper()).post {
             Toast.makeText(applicationContext, "TextFix: Rewriting...", Toast.LENGTH_SHORT).show()
         }
 
-        // Execute transformation in background and perform atomic in-place replacement
-        executeAiTransformation(node, matchedTrigger, commandPrompt, cleanedText)
+        // 3. Reliable Network Call with 30s Timeout & In-Place Replacement
+        executeAiTransformation(node, matchedTrigger, commandPrompt, promptBody)
     }
 
     private fun executeAiTransformation(
@@ -131,8 +148,8 @@ class TextReplaceService : AccessibilityService() {
                 conn.requestMethod = "POST"
                 conn.setRequestProperty("Content-Type", "application/json")
                 conn.doOutput = true
-                conn.connectTimeout = 15000
-                conn.readTimeout = 20000
+                conn.connectTimeout = 30000
+                conn.readTimeout = 30000
 
                 val fullPrompt: String = if (commandPrompt.isNotBlank()) {
                     "$commandPrompt:\n\n$promptText"
@@ -162,10 +179,10 @@ class TextReplaceService : AccessibilityService() {
                         val candidate = candidates?.optJSONObject(0)
                         val content = candidate?.optJSONObject("content")
                         val parts = content?.optJSONArray("parts")
-                        val aiResultText: String = parts?.optJSONObject(0)?.optString("text")?.trim() ?: ""
+                        val aiResult: String = parts?.optJSONObject(0)?.optString("text")?.trim() ?: ""
 
-                        if (aiResultText.isNotEmpty()) {
-                            // 2 & 3. Atomic One-Step In-Place Replacement on Main Thread
+                        if (aiResult.isNotEmpty()) {
+                            // 4. In-Place Replacement (No Pre-Clearing)
                             Handler(Looper.getMainLooper()).post {
                                 isSelfModifying = true
                                 val targetNode: AccessibilityNodeInfo? =
@@ -173,28 +190,27 @@ class TextReplaceService : AccessibilityService() {
                                 val args: Bundle = Bundle().apply {
                                     putCharSequence(
                                         AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
-                                        aiResultText.trim()
+                                        aiResult.trim()
                                     )
                                 }
                                 val replaced: Boolean =
                                     targetNode?.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args) == true
 
-                                // Resilient clipboard fallback if ACTION_SET_TEXT returned false or targetNode was null
+                                // Resilient clipboard fallback
                                 if (!replaced) {
                                     try {
                                         val clipboard: ClipboardManager =
                                             getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                        clipboard.setPrimaryClip(ClipData.newPlainText("textfix", aiResultText.trim()))
+                                        clipboard.setPrimaryClip(ClipData.newPlainText("textfix", aiResult.trim()))
                                         targetNode?.performAction(AccessibilityNodeInfo.ACTION_PASTE)
                                     } catch (e: Exception) {
                                         Log.e(TAG, "Clipboard fallback failed", e)
                                     }
                                 }
 
-                                // 3. Reset the flag after a brief delay so the event loop finishes processing the change
                                 Handler(Looper.getMainLooper()).postDelayed({
                                     isSelfModifying = false
-                                }, 300)
+                                }, 400)
                             }
                         }
                     }
@@ -234,19 +250,35 @@ class TextReplaceService : AccessibilityService() {
         Log.i(TAG, "TextReplaceService destroyed")
     }
 
-    private fun findRegisteredTrigger(text: String): Pair<String, String>? {
-        var longestMatch: Pair<String, String>? = null
-        for ((trigger: String, prompt: String) in registeredCommands) {
-            if (text.endsWith(trigger, ignoreCase = true)) {
-                val prefixLen: Int = text.length - trigger.length
-                if (prefixLen == 0 || text[prefixLen - 1].isWhitespace()) {
-                    if (longestMatch == null || trigger.length > longestMatch.first.length) {
-                        longestMatch = Pair(trigger, prompt)
-                    }
+    /**
+     * 1. Robust Trigger Detection against trimmed text:
+     * Iterates through all registered commands (sorted by length descending).
+     * Checks if trimmedText ends with prefixTrigger ("?$t") or $t.
+     */
+    private fun findRegisteredTrigger(trimmedText: String): Pair<String, String>? {
+        val sortedCommands = registeredCommands.entries.sortedByDescending { it.key.length }
+
+        for (cmd in sortedCommands) {
+            val t: String = cmd.key.trim()
+            val prefixTrigger: String = if (t.startsWith("?")) t else "?$t"
+
+            val matchedTrigger = if (trimmedText.endsWith(prefixTrigger, ignoreCase = true)) {
+                prefixTrigger
+            } else if (trimmedText.endsWith(t, ignoreCase = true)) {
+                t
+            } else {
+                null
+            }
+
+            if (matchedTrigger != null) {
+                // Ensure it is a distinct token (at start of text or preceded by whitespace)
+                val prefixLen: Int = trimmedText.length - matchedTrigger.length
+                if (prefixLen == 0 || trimmedText[prefixLen - 1].isWhitespace()) {
+                    return Pair(matchedTrigger, cmd.value)
                 }
             }
         }
-        return longestMatch
+        return null
     }
 
     private fun getApiKey(): String {
@@ -289,6 +321,10 @@ class TextReplaceService : AccessibilityService() {
         } catch (e: Exception) {
             Log.w(TAG, "Could not load TextFix_commands.json asset", e)
         }
+
+        // Helpful short aliases
+        registeredCommands["?op"] = registeredCommands["?opt"] ?: "Rewrite the provided text into a clear, concise, and highly effective AI prompt."
+        registeredCommands["?hum"] = registeredCommands["?human"] ?: "Rewrite the text to sound naturally human, casual, and authentic."
 
         // 3. User-customized snippets/commands from Room DB
         thread(start = true) {
