@@ -41,6 +41,9 @@ class TextReplaceService : AccessibilityService() {
     @Volatile
     private var isSelfModifying: Boolean = false
 
+    @Volatile
+    private var isAiInFlight: Boolean = false
+
     private val typedBuffer: StringBuilder = StringBuilder()
     private var typedText: String = ""
 
@@ -58,11 +61,8 @@ class TextReplaceService : AccessibilityService() {
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null || event.eventType != AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED) return
 
-        // 4. Prevent Typing Buffer Desync & Re-entrancy Loops:
-        if (isSelfModifying) {
-            isSelfModifying = false
-            return
-        }
+        // 3. Bulletproof Re-Entrancy Guard:
+        if (isSelfModifying || isAiInFlight) return
 
         val packageName: String = event.packageName?.toString() ?: ""
         if (packageName.isNotEmpty() && isBlacklisted(packageName)) return
@@ -96,25 +96,25 @@ class TextReplaceService : AccessibilityService() {
             return
         }
 
-        val trigger: String = match.first
+        val matchedTrigger: String = match.first
         val commandPrompt: String = match.second
 
-        // Strip ONLY the matched trigger string from the end of the text, preserving the full user message
-        val promptText: String = trimmed.removeSuffix(trigger).trim()
+        // 2. Calculate the text to process by stripping ONLY the matched trigger from the end
+        val originalText: String = rawText
+        val cleanedText: String = originalText.removeSuffix(matchedTrigger).trim()
 
-        // Clear the field immediately
-        val emptyArgs: Bundle = Bundle().apply {
-            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, "")
-        }
-        isSelfModifying = true
-        node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, emptyArgs)
-
-        // Clear keystroke buffer immediately after firing AI replacement
+        // 4. Reset keystroke buffer immediately so edits do not re-fire old triggers
         typedBuffer.clear()
         typedText = ""
 
-        // 1 & 3 & 5. Execute transformation with explicit types, gemini-3.5-flash, and resilient insertion
-        executeAiTransformation(node, trigger, commandPrompt, promptText)
+        // 1. Never Clear Text Ahead of Time: Keep original text visible on screen while API is in-flight
+        isAiInFlight = true
+        Handler(Looper.getMainLooper()).post {
+            Toast.makeText(applicationContext, "TextFix: Rewriting...", Toast.LENGTH_SHORT).show()
+        }
+
+        // Execute transformation in background and perform atomic in-place replacement
+        executeAiTransformation(node, matchedTrigger, commandPrompt, cleanedText)
     }
 
     private fun executeAiTransformation(
@@ -165,30 +165,36 @@ class TextReplaceService : AccessibilityService() {
                         val aiResultText: String = parts?.optJSONObject(0)?.optString("text")?.trim() ?: ""
 
                         if (aiResultText.isNotEmpty()) {
+                            // 2 & 3. Atomic One-Step In-Place Replacement on Main Thread
                             Handler(Looper.getMainLooper()).post {
                                 isSelfModifying = true
                                 val targetNode: AccessibilityNodeInfo? =
                                     rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: node
-                                val insertArgs = Bundle().apply {
+                                val args: Bundle = Bundle().apply {
                                     putCharSequence(
                                         AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
-                                        aiResultText
+                                        aiResultText.trim()
                                     )
                                 }
                                 val replaced: Boolean =
-                                    targetNode?.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, insertArgs) == true
+                                    targetNode?.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args) == true
 
-                                // Resilient clipboard fallback
+                                // Resilient clipboard fallback if ACTION_SET_TEXT returned false or targetNode was null
                                 if (!replaced) {
                                     try {
                                         val clipboard: ClipboardManager =
                                             getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                        clipboard.setPrimaryClip(ClipData.newPlainText("textfix", aiResultText))
+                                        clipboard.setPrimaryClip(ClipData.newPlainText("textfix", aiResultText.trim()))
                                         targetNode?.performAction(AccessibilityNodeInfo.ACTION_PASTE)
                                     } catch (e: Exception) {
                                         Log.e(TAG, "Clipboard fallback failed", e)
                                     }
                                 }
+
+                                // 3. Reset the flag after a brief delay so the event loop finishes processing the change
+                                Handler(Looper.getMainLooper()).postDelayed({
+                                    isSelfModifying = false
+                                }, 300)
                             }
                         }
                     }
@@ -212,6 +218,8 @@ class TextReplaceService : AccessibilityService() {
                         Toast.LENGTH_SHORT
                     ).show()
                 }
+            } finally {
+                isAiInFlight = false
             }
         }
     }
