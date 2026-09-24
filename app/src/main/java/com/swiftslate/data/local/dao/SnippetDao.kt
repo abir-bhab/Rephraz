@@ -42,6 +42,12 @@ interface SnippetDao {
     suspend fun findByTrigger(trigger: String): SnippetEntity?
 
     /**
+     * Look up a snippet matching any form of the trigger (case-insensitive, with/without prefix).
+     */
+    @Query("SELECT * FROM snippets WHERE LOWER(trigger) = LOWER(:t1) OR LOWER(trigger) = LOWER(:t2) OR LOWER(trigger) = LOWER(:t3) OR LOWER(trigger) = LOWER(:t4) LIMIT 1")
+    suspend fun findMatchingTrigger(t1: String, t2: String, t3: String, t4: String): SnippetEntity?
+
+    /**
      * Check if a trigger already exists. Used for validation before insert
      * to provide user-friendly duplicate warnings in the UI.
      */

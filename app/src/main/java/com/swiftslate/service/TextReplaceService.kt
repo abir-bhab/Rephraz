@@ -7,12 +7,15 @@ import android.animation.ObjectAnimator
 import android.animation.ValueAnimator
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import android.text.InputType
 import android.util.Log
@@ -34,7 +37,6 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.withContext
 import java.util.regex.Pattern
 
 /**
@@ -52,10 +54,11 @@ class TextReplaceService : AccessibilityService() {
             private set
 
         /**
-         * Regex pattern to detect trigger commands at the end of text (with optional trailing spaces).
+         * Regex pattern to detect trigger commands at the end of text (with optional prefix and optional trailing spaces).
+         * Supports both prefixed ("?fix", "/fix") and unprefixed ("fix", "opt", "imp") trigger formats.
          */
         private val TRIGGER_PATTERN: Pattern =
-            Pattern.compile("(?:\\s|^)([\\?/][a-zA-Z0-9_:\\-]+)\\s*$")
+            Pattern.compile("(?:\\s|^)([\\?/]?[a-zA-Z0-9_:\\-]+)\\s*$")
 
         /**
          * Maximum number of undo states to cache across different packages.
@@ -100,7 +103,9 @@ class TextReplaceService : AccessibilityService() {
     private val undoCache = LruCache<String, String>(UNDO_CACHE_SIZE)
 
     @Volatile
-    private var selfTriggeredChange = false
+    private var isSelfModifying = false
+    private val typedBuffer = StringBuilder()
+    private var typedText = ""
     private val activeAiJobs = mutableMapOf<String, Job>()
 
     // Overlay State
@@ -186,8 +191,9 @@ class TextReplaceService : AccessibilityService() {
             return
         }
 
-        if (selfTriggeredChange) {
-            selfTriggeredChange = false
+        // Re-entrancy guard: ignore self-triggered accessibility echo events
+        if (isSelfModifying) {
+            isSelfModifying = false
             return
         }
 
@@ -218,6 +224,10 @@ class TextReplaceService : AccessibilityService() {
         val currentText = node.text?.toString() ?: return
         if (currentText.isBlank()) return
 
+        typedText = currentText
+        typedBuffer.setLength(0)
+        typedBuffer.append(currentText)
+
         val matcher = TRIGGER_PATTERN.matcher(currentText)
         if (!matcher.find()) return
 
@@ -236,7 +246,7 @@ class TextReplaceService : AccessibilityService() {
         val container = (application as SwiftSlateApp).container
         val snippet = runBlocking(Dispatchers.IO) {
             try {
-                container.snippetRepository.findByTrigger(trigger)
+                container.snippetRepository.findMatchingTrigger(trigger)
             } catch (e: Exception) {
                 Log.e(TAG, "Snippet lookup failed", e)
                 null
@@ -246,7 +256,7 @@ class TextReplaceService : AccessibilityService() {
         if (snippet != null) {
             if (snippet.isAi) {
                 Log.d(TAG, "Database AI command match: '${snippet.trigger}' -> launching AI")
-                handleAiTransform(node, packageName, currentText, payloadText, snippet.body)
+                handleAiTransform(packageName, currentText, payloadText, snippet.body)
             } else {
                 Log.d(TAG, "Database static snippet match: '${snippet.trigger}' -> replacing")
                 val replacementText = if (payloadText.isNotEmpty()) {
@@ -254,7 +264,7 @@ class TextReplaceService : AccessibilityService() {
                 } else {
                     snippet.body
                 }
-                cacheAndReplace(node, packageName, currentText, replacementText)
+                cacheAndReplace(packageName, currentText, replacementText)
             }
             return
         }
@@ -263,7 +273,7 @@ class TextReplaceService : AccessibilityService() {
         val aiCommand = AiCommand.fromTrigger(trigger)
         if (aiCommand != null) {
             Log.d(TAG, "Built-in AI command match: '${aiCommand.trigger}' -> launching AI")
-            handleAiTransform(node, packageName, currentText, payloadText, aiCommand.instruction)
+            handleAiTransform(packageName, currentText, payloadText, aiCommand.instruction)
             return
         }
 
@@ -288,7 +298,7 @@ class TextReplaceService : AccessibilityService() {
         val lower = trigger.lowercase()
 
         when (lower) {
-            "?undo", "/undo" -> {
+            "?undo", "/undo", "undo" -> {
                 Log.d(TAG, "Executing native/cached undo")
                 val nativeSuccess = try {
                     node.performAction(ACTION_UNDO_ID)
@@ -297,17 +307,15 @@ class TextReplaceService : AccessibilityService() {
                 }
 
                 if (!nativeSuccess) {
-                    handleCachedUndo(node, packageName)
+                    handleCachedUndo(packageName)
                 }
                 return true
             }
 
-            "?redo", "/redo" -> {
+            "?redo", "/redo", "redo" -> {
                 Log.d(TAG, "Executing native redo")
                 try {
-                    if (node.isEditable) {
-                        replaceText(node, payloadText)
-                    }
+                    performReplacement(payloadText)
                     node.performAction(ACTION_REDO_ID)
                 } catch (e: Exception) {
                     Log.e(TAG, "Redo action failed", e)
@@ -318,9 +326,7 @@ class TextReplaceService : AccessibilityService() {
             "?cut", "/cut" -> {
                 Log.d(TAG, "Executing native cut")
                 try {
-                    if (node.isEditable) {
-                        replaceText(node, payloadText)
-                    }
+                    performReplacement(payloadText)
                     node.performAction(AccessibilityNodeInfo.ACTION_CUT)
                 } catch (e: Exception) {
                     Log.e(TAG, "Cut action failed", e)
@@ -331,9 +337,7 @@ class TextReplaceService : AccessibilityService() {
             "?copy", "/copy" -> {
                 Log.d(TAG, "Executing native copy")
                 try {
-                    if (node.isEditable) {
-                        replaceText(node, payloadText)
-                    }
+                    performReplacement(payloadText)
                     node.performAction(AccessibilityNodeInfo.ACTION_COPY)
                 } catch (e: Exception) {
                     Log.e(TAG, "Copy action failed", e)
@@ -345,16 +349,16 @@ class TextReplaceService : AccessibilityService() {
         return false
     }
 
-    private fun handleCachedUndo(node: AccessibilityNodeInfo, packageName: String) {
+    private fun handleCachedUndo(packageName: String) {
         val cachedText = undoCache.get(packageName)
         if (cachedText == null) {
             Log.d(TAG, "No cached undo state for $packageName")
             return
         }
 
-        val currentText = node.text?.toString() ?: return
+        val currentText = typedText
         undoCache.put(packageName, currentText)
-        replaceText(node, cachedText)
+        performReplacement(cachedText)
         Log.d(TAG, "Cached undo restored for $packageName")
     }
 
@@ -383,83 +387,57 @@ class TextReplaceService : AccessibilityService() {
     // ──────────────────────────────────────────────
 
     private fun cacheAndReplace(
-        node: AccessibilityNodeInfo,
         packageName: String,
         originalText: String,
         replacementText: String
     ) {
         undoCache.put(packageName, originalText)
-        replaceText(node, replacementText)
+        performReplacement(replacementText)
     }
 
     /**
-     * Executes ACTION_SET_TEXT on the given node with validation and fallback to clipboard paste.
+     * Re-fetches the currently focused input node fresh from the active window
+     * and performs replacement strictly on the main thread, with mandatory clipboard paste fallback.
      */
-    private fun replaceText(targetNode: AccessibilityNodeInfo?, newText: String) {
-        val node = if (targetNode != null && targetNode.isEditable) {
-            targetNode
-        } else {
-            findFocusedEditableNode()
+    private fun performReplacement(resultText: String): Boolean {
+        isSelfModifying = true
+        typedBuffer.clear()
+        typedText = ""
+
+        val targetNode = rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+            ?: findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+
+        val args = Bundle().apply {
+            putCharSequence(
+                AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
+                resultText
+            )
         }
 
-        if (node != null) {
-            try {
-                selfTriggeredChange = true
+        val replaced = targetNode?.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args) == true
 
-                val arguments = Bundle().apply {
-                    putCharSequence(
-                        AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
-                        newText
-                    )
-                }
-
-                val success = node.performAction(
-                    AccessibilityNodeInfo.ACTION_SET_TEXT,
-                    arguments
-                )
-
-                if (success) {
-                    Log.d(TAG, "ACTION_SET_TEXT succeeded (${newText.length} chars)")
-                } else {
-                    Log.w(TAG, "ACTION_SET_TEXT returned false — attempting clipboard paste fallback")
-                    fallbackClipboardPaste(node, newText)
-                }
-            } catch (e: Exception) {
-                Log.e(TAG, "ACTION_SET_TEXT exception — attempting clipboard paste fallback", e)
-                fallbackClipboardPaste(node, newText)
-            } finally {
-                if (node != targetNode) {
-                    node.recycle()
-                }
-            }
-        } else {
-            Log.w(TAG, "No focused editable node found — copying text to clipboard")
-            copyToClipboard(newText)
+        if (replaced) {
+            Log.d(TAG, "ACTION_SET_TEXT succeeded (${resultText.length} chars)")
+            targetNode?.recycle()
+            return true
         }
-    }
 
-    private fun fallbackClipboardPaste(node: AccessibilityNodeInfo, text: String) {
+        Log.w(TAG, "ACTION_SET_TEXT failed or targetNode null. Falling back to clipboard paste.")
         try {
-            copyToClipboard(text)
-            val pasted = node.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+            val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            clipboard.setPrimaryClip(ClipData.newPlainText("textfix", resultText))
+            val pasted = targetNode?.performAction(AccessibilityNodeInfo.ACTION_PASTE) == true
             if (pasted) {
                 Log.d(TAG, "ACTION_PASTE fallback succeeded")
             } else {
-                Log.w(TAG, "ACTION_PASTE fallback returned false")
+                Log.w(TAG, "ACTION_PASTE fallback returned false. Text remains on clipboard.")
             }
+            return pasted
         } catch (e: Exception) {
-            Log.e(TAG, "Fallback paste failed", e)
-        }
-    }
-
-    private fun copyToClipboard(text: String) {
-        try {
-            val clipboard = getSystemService(CLIPBOARD_SERVICE) as? ClipboardManager
-            val clip = ClipData.newPlainText("TextFix Output", text)
-            clipboard?.setPrimaryClip(clip)
-            Log.d(TAG, "Text copied to clipboard")
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to copy to clipboard", e)
+            Log.e(TAG, "Clipboard fallback failed", e)
+            return false
+        } finally {
+            targetNode?.recycle()
         }
     }
 
@@ -471,7 +449,6 @@ class TextReplaceService : AccessibilityService() {
      * Handles an AI transformation with custom or predefined instructions.
      */
     private fun handleAiTransform(
-        node: AccessibilityNodeInfo,
         packageName: String,
         fullOriginalText: String,
         payloadText: String,
@@ -479,55 +456,55 @@ class TextReplaceService : AccessibilityService() {
     ) {
         if (payloadText.isBlank()) {
             Log.d(TAG, "Empty payload for AI transformation — clearing trigger")
-            replaceText(node, "")
+            performReplacement("")
             return
         }
 
         activeAiJobs[packageName]?.cancel()
         undoCache.put(packageName, fullOriginalText)
 
-        // Retain strong reference to the target node
-        val targetNode = AccessibilityNodeInfo.obtain(node)
-
-        replaceText(targetNode, payloadText)
+        // Strip ONLY the matched trigger suffix from the end of the text, leaving the full sentence intact
+        performReplacement(payloadText)
 
         showOverlay()
 
-        Toast.makeText(applicationContext, "TextFix: Processing...", Toast.LENGTH_SHORT).show()
+        Handler(Looper.getMainLooper()).post {
+            Toast.makeText(applicationContext, "TextFix: Processing...", Toast.LENGTH_SHORT).show()
+        }
 
-        val job = serviceScope.launch {
+        val job = CoroutineScope(Dispatchers.IO + SupervisorJob()).launch {
             try {
                 val container = (application as SwiftSlateApp).container
                 val result = container.aiProviderClient.transform(payloadText, instruction)
 
-                withContext(Dispatchers.Main) {
-                    removeOverlay()
-
-                    when (result) {
-                        is AiResult.Success -> {
-                            val activeNode = findFocusedEditableNode()
-                            val nodeToUse = activeNode ?: targetNode
-                            replaceText(nodeToUse, result.text)
-                            if (activeNode != null && activeNode != targetNode) {
-                                activeNode.recycle()
-                            }
+                when (result) {
+                    is AiResult.Success -> {
+                        Handler(Looper.getMainLooper()).post {
+                            removeOverlay()
+                            performReplacement(result.text)
                             Log.d(TAG, "AI result applied (${result.text.length} chars)")
                         }
+                    }
 
-                        is AiResult.Error -> {
-                            Log.e(TAG, "AI error: ${result.message} (code=${result.code})")
+                    is AiResult.Error -> {
+                        Log.e(TAG, "AI error: ${result.message} (code=${result.code})")
+                        Handler(Looper.getMainLooper()).post {
+                            removeOverlay()
                             Toast.makeText(
                                 applicationContext,
-                                "TextFix API Error: ${result.message}",
+                                "TextFix Error: ${result.message}",
                                 Toast.LENGTH_LONG
                             ).show()
                         }
+                    }
 
-                        is AiResult.NoKeysConfigured -> {
-                            Log.w(TAG, "No API keys configured for active provider")
+                    is AiResult.NoKeysConfigured -> {
+                        Log.w(TAG, "No API keys configured for active provider")
+                        Handler(Looper.getMainLooper()).post {
+                            removeOverlay()
                             Toast.makeText(
                                 applicationContext,
-                                "TextFix API Error: No API keys configured",
+                                "TextFix Error: No API keys configured. Open app to add keys.",
                                 Toast.LENGTH_LONG
                             ).show()
                         }
@@ -535,39 +512,20 @@ class TextReplaceService : AccessibilityService() {
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "AI transformation failed", e)
-                withContext(Dispatchers.Main) {
+                Handler(Looper.getMainLooper()).post {
                     removeOverlay()
                     Toast.makeText(
                         applicationContext,
-                        "TextFix API Error: ${e.message}",
+                        "TextFix Error: ${e.message}",
                         Toast.LENGTH_LONG
                     ).show()
                 }
             } finally {
-                targetNode.recycle()
                 activeAiJobs.remove(packageName)
             }
         }
 
         activeAiJobs[packageName] = job
-    }
-
-    private fun findFocusedEditableNode(): AccessibilityNodeInfo? {
-        val rootNode = rootInActiveWindow ?: return null
-        return try {
-            val focusedNode = rootNode.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-            if (focusedNode != null && focusedNode.isEditable) {
-                focusedNode
-            } else {
-                focusedNode?.recycle()
-                null
-            }
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to find focused editable node", e)
-            null
-        } finally {
-            rootNode.recycle()
-        }
     }
 
     // ──────────────────────────────────────────────

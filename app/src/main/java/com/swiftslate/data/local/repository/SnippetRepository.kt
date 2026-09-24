@@ -34,6 +34,18 @@ class SnippetRepository(private val snippetDao: SnippetDao) {
         snippetDao.findByTrigger(trigger)
 
     /**
+     * Resolve trigger dynamically matching any case or prefix ("opt", "?opt", "/opt").
+     */
+    suspend fun findMatchingTrigger(rawTrigger: String): SnippetEntity? {
+        val clean = rawTrigger.trim()
+        val noPrefix = clean.trimStart('?', '/')
+        val withQuestion = "?$noPrefix"
+        val withSlash = "/$noPrefix"
+        return snippetDao.findMatchingTrigger(clean, withQuestion, withSlash, noPrefix)
+            ?: snippetDao.findByTrigger(clean)
+    }
+
+    /**
      * Check for duplicate trigger before insert.
      * Returns true if the trigger is already registered.
      */

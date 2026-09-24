@@ -219,20 +219,32 @@ enum class AiCommand(
 
     companion object {
         private val triggerMap: Map<String, AiCommand> by lazy {
-            entries.associateBy { it.trigger.lowercase() }
+            val map = mutableMapOf<String, AiCommand>()
+            for (entry in entries) {
+                val lower = entry.trigger.lowercase()
+                map[lower] = entry
+                val noPrefix = lower.trimStart('?', '/')
+                map[noPrefix] = entry
+                map["/$noPrefix"] = entry
+            }
+            map
         }
 
         /**
          * Look up an [AiCommand] by its trigger string.
-         * Case-insensitive. Returns null if the trigger is not a recognized AI command.
+         * Case-insensitive, supports triggers with or without '?' / '/' prefix.
          */
-        fun fromTrigger(trigger: String): AiCommand? =
-            triggerMap[trigger.lowercase()]
+        fun fromTrigger(trigger: String): AiCommand? {
+            val clean = trigger.trim().lowercase()
+            return triggerMap[clean]
+                ?: triggerMap[clean.trimStart('?', '/')]
+                ?: triggerMap["?" + clean.trimStart('?', '/')]
+        }
 
         /**
          * Check if a trigger string corresponds to a known AI command.
          */
         fun isAiCommand(trigger: String): Boolean =
-            triggerMap.containsKey(trigger.lowercase())
+            fromTrigger(trigger) != null
     }
 }

@@ -229,7 +229,7 @@ class AiProviderClient(private val keyManager: KeyManager) {
         payloadText: String,
         instruction: String
     ): Request {
-        val url = "$GEMINI_BASE_URL/$GEMINI_MODEL:generateContent?key=$apiKey"
+        val url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash:generateContent?key=$apiKey"
 
         val payload = JSONObject().apply {
             // System instruction (guardrail)
