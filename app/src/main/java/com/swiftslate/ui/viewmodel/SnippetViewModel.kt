@@ -5,6 +5,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.swiftslate.data.local.entity.SnippetEntity
 import com.swiftslate.data.local.repository.SnippetRepository
+import com.swiftslate.service.TextReplaceService
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -29,6 +30,7 @@ class SnippetViewModel(private val repository: SnippetRepository) : ViewModel() 
         val trigger: String = "",
         val body: String = "",
         val label: String = "",
+        val isAi: Boolean = false,
         val editingSnippetId: Long? = null,
         val triggerError: String? = null,
         val bodyError: String? = null,
@@ -90,6 +92,7 @@ class SnippetViewModel(private val repository: SnippetRepository) : ViewModel() 
             trigger = snippet.trigger,
             body = snippet.body,
             label = snippet.label,
+            isAi = snippet.isAi,
             editingSnippetId = snippet.id,
             isFormVisible = true
         )
@@ -166,9 +169,11 @@ class SnippetViewModel(private val repository: SnippetRepository) : ViewModel() 
                             id = current.editingSnippetId!!,
                             trigger = trigger,
                             body = body,
-                            label = current.label.trim()
+                            label = current.label.trim(),
+                            isAi = current.isAi
                         )
                     )
+                    TextReplaceService.instance?.refreshCommands()
                     _toastMessage.value = "Snippet updated"
                 } else {
                     // Check for duplicate trigger
@@ -185,9 +190,11 @@ class SnippetViewModel(private val repository: SnippetRepository) : ViewModel() 
                         SnippetEntity(
                             trigger = trigger,
                             body = body,
-                            label = current.label.trim()
+                            label = current.label.trim(),
+                            isAi = current.isAi
                         )
                     )
+                    TextReplaceService.instance?.refreshCommands()
                     _toastMessage.value = "Snippet created"
                 }
 
@@ -206,6 +213,7 @@ class SnippetViewModel(private val repository: SnippetRepository) : ViewModel() 
         viewModelScope.launch {
             try {
                 repository.delete(snippet)
+                TextReplaceService.instance?.refreshCommands()
                 _toastMessage.value = "Snippet '${snippet.trigger}' deleted"
             } catch (e: Exception) {
                 _toastMessage.value = "Error deleting snippet: ${e.message}"
