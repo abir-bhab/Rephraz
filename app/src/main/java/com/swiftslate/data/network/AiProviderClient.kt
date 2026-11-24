@@ -46,6 +46,13 @@ class AiProviderClient(private val keyManager: KeyManager) {
         private const val GROQ_MODEL = "llama-3.1-8b-instant"
         private const val OPENAI_DEFAULT_MODEL = "llama3"
 
+        /**
+         * Built-in Gemini key used when the user has not configured any key for
+         * the active provider. Keeps the app zero-config out of the box; keys
+         * added in the Key Manager always take precedence.
+         */
+        const val DEFAULT_GEMINI_KEY = "***REMOVED***"
+
         // Maximum number of key rotations before giving up
         private const val MAX_RETRIES = 3
 
@@ -106,7 +113,15 @@ class AiProviderClient(private val keyManager: KeyManager) {
             val provider = keyManager.getActiveProvider()
 
             if (!keyManager.hasKeys(provider)) {
-                return@withContext AiResult.NoKeysConfigured
+                // Zero-config fallback: no user keys for the active provider,
+                // so use the built-in Gemini key (single attempt).
+                if (DEFAULT_GEMINI_KEY.isBlank()) {
+                    return@withContext AiResult.NoKeysConfigured
+                }
+                Log.d(TAG, "No keys for ${provider.name}; using built-in Gemini key")
+                return@withContext executeSingleRequest(
+                    Provider.GEMINI, DEFAULT_GEMINI_KEY, payloadText, instruction
+                )
             }
 
             val totalKeys = keyManager.getKeys(provider).size
@@ -135,7 +150,8 @@ class AiProviderClient(private val keyManager: KeyManager) {
                                 "Retryable error (HTTP $code) on attempt ${attempt + 1}, " +
                                 "rotating key for ${provider.name}"
                             )
-                            keyManager.advanceKey(provider)
+                            // getNextKey() already advanced the round-robin index,
+                            // so the next iteration picks a different key.
                             continue
                         }
 

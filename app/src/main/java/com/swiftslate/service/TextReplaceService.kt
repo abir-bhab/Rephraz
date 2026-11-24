@@ -15,15 +15,16 @@ import android.widget.Toast
 import com.swiftslate.SwiftSlateApp
 import com.swiftslate.data.local.entity.SnippetEntity
 import com.swiftslate.data.network.AiCommand
-import com.swiftslate.data.secure.KeyManager
+import com.swiftslate.data.network.AiResult
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
-import org.json.JSONObject
-import java.net.HttpURLConnection
-import java.net.URL
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.concurrent.thread
@@ -35,7 +36,7 @@ class TextReplaceService : AccessibilityService() {
 
     companion object {
         private const val TAG = "TextReplaceService"
-        private const val DEFAULT_API_KEY = "***REMOVED***"
+        private const val MAX_UNDO_ENTRIES = 10
 
         @Volatile
         var instance: TextReplaceService? = null
@@ -44,6 +45,19 @@ class TextReplaceService : AccessibilityService() {
 
     @Volatile
     private var isReplacing: Boolean = false
+
+    // Text (including trigger) of the last request that failed. Prevents the same
+    // failing text from re-firing an API call on every subsequent content-change event.
+    @Volatile
+    private var lastFailedText: String? = null
+
+    // In-memory undo history for ?undo: (text before rewrite, AI result). Bounded.
+    private data class UndoEntry(val original: String, val result: String)
+    private val undoStack: java.util.ArrayDeque<UndoEntry> = java.util.ArrayDeque()
+
+    // Service-scoped coroutines: cancelled in onDestroy so no work outlives the service.
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     private val commandMap: ConcurrentHashMap<String, String> = ConcurrentHashMap()
     private val registeredTriggers: CopyOnWriteArrayList<String> = CopyOnWriteArrayList()
@@ -93,17 +107,20 @@ class TextReplaceService : AccessibilityService() {
             return
         }
 
+        // Same text already failed once: wait until the user edits it before retrying.
+        // Any different text clears the guard, so retyping the same command retries.
+        val failed = lastFailedText
+        if (failed != null) {
+            if (cleanString == failed) return
+            lastFailedText = null
+        }
+
         // 2. Robust Trigger Matching: find if cleanString ends with ANY registered trigger (case-insensitive)
         val matchedTrigger = registeredTriggers.firstOrNull { trigger ->
             cleanString.endsWith(trigger, ignoreCase = true)
         } ?: return
 
         isReplacing = true
-
-        // 3. Visual Toast on UI Thread: split-second confirmation
-        Handler(Looper.getMainLooper()).post {
-            Toast.makeText(applicationContext, "TextFix: Running $matchedTrigger...", Toast.LENGTH_SHORT).show()
-        }
 
         // 4. Extract content and execute API call & atomic swap
         val textToProcess = if (cleanString.endsWith(matchedTrigger, ignoreCase = true)) {
@@ -112,83 +129,151 @@ class TextReplaceService : AccessibilityService() {
             cleanString.removeSuffix(matchedTrigger).trim()
         }
 
+        // ?undo is handled locally: restore the text from before the last AI rewrite.
+        if (isUndoTrigger(matchedTrigger)) {
+            performUndo(focusedNode, textToProcess)
+            return
+        }
+
         if (textToProcess.isEmpty()) {
             isReplacing = false
             focusedNode.recycle()
             return
         }
 
-        executeReplacement(focusedNode, textToProcess, matchedTrigger)
+        // 3. Visual Toast on UI Thread: split-second confirmation
+        showToast("TextFix: Running $matchedTrigger...", Toast.LENGTH_SHORT)
+
+        executeReplacement(focusedNode, cleanString, textToProcess, matchedTrigger)
     }
 
-    // 4. Execute API & Atomic Swap
-    private fun executeReplacement(node: AccessibilityNodeInfo, textToProcess: String, trigger: String) {
-        CoroutineScope(Dispatchers.IO).launch {
-            try {
-                val apiKey: String = getApiKey()
-                val url = URL("https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash:generateContent?key=$apiKey")
-                val conn = (url.openConnection() as HttpURLConnection).apply {
-                    requestMethod = "POST"
-                    setRequestProperty("Content-Type", "application/json; charset=UTF-8")
-                    connectTimeout = 30000
-                    readTimeout = 30000
-                    doOutput = true
-                }
+    private fun isUndoTrigger(trigger: String): Boolean =
+        trigger.trim().trimStart('?', '/').equals("undo", ignoreCase = true)
 
-                val commandInstruction = getInstructionForTrigger(trigger)
-                val escaped = (commandInstruction + "\n\n" + textToProcess)
-                    .replace("\\", "\\\\")
-                    .replace("\"", "\\\"")
-                    .replace("\n", "\\n")
-                    .replace("\r", "")
-                    .replace("\t", "\\t")
-
-                val jsonPayload = "{\"contents\":[{\"parts\":[{\"text\":\"$escaped\"}]}]}"
-                conn.outputStream.use { it.write(jsonPayload.toByteArray(Charsets.UTF_8)) }
-
-                val responseCode = conn.responseCode
-                if (responseCode == 200) {
-                    val respStr = conn.inputStream.bufferedReader().use { it.readText() }
-                    val json = JSONObject(respStr)
-                    val resultText = json.getJSONArray("candidates")
-                        .getJSONObject(0)
-                        .getJSONObject("content")
-                        .getJSONArray("parts")
-                        .getJSONObject(0)
-                        .getString("text")
-
-                    Handler(Looper.getMainLooper()).post {
-                        val target = rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: node
-                        val args = Bundle().apply {
-                            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, resultText.trim())
-                        }
-                        val replaced = target?.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args) == true
-
-                        if (!replaced) {
-                            try {
-                                val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                clipboard.setPrimaryClip(ClipData.newPlainText("textfix", resultText.trim()))
-                                target?.performAction(AccessibilityNodeInfo.ACTION_PASTE)
-                            } catch (e: Exception) {
-                                Log.e(TAG, "Clipboard fallback failed", e)
-                            }
-                        }
-                    }
-                } else {
-                    val err = conn.errorStream?.bufferedReader()?.use { it.readText() } ?: "HTTP $responseCode"
-                    Log.e(TAG, "Gemini API Error ($responseCode) for trigger '$trigger': $err")
-                    Handler(Looper.getMainLooper()).post {
-                        Toast.makeText(applicationContext, "API Error: $responseCode", Toast.LENGTH_LONG).show()
+    /**
+     * Restore the text that was in the field before the most recent AI rewrite
+     * of that same text. Only fires if the field still holds the AI result
+     * (minus the "?undo" suffix), so it never clobbers unrelated text or another
+     * app's field. Repeated ?undo walks back through chained rewrites.
+     * Runs on the main thread (called from onAccessibilityEvent).
+     */
+    private fun performUndo(node: AccessibilityNodeInfo, currentText: String) {
+        try {
+            val current = normalizeForCompare(currentText)
+            val entry: UndoEntry? = synchronized(undoStack) {
+                val iter = undoStack.descendingIterator()
+                var found: UndoEntry? = null
+                while (iter.hasNext()) {
+                    val candidate = iter.next()
+                    if (normalizeForCompare(candidate.result) == current) {
+                        found = candidate
+                        iter.remove()
+                        break
                     }
                 }
-            } catch (e: Exception) {
-                Log.e(TAG, "Execution error for trigger '$trigger'", e)
-                Handler(Looper.getMainLooper()).post {
-                    Toast.makeText(applicationContext, "Error: ${e.message}", Toast.LENGTH_SHORT).show()
-                }
-            } finally {
-                Handler(Looper.getMainLooper()).postDelayed({ isReplacing = false }, 500)
+                found
             }
+
+            if (entry != null) {
+                replaceFocusedText(node, entry.original)
+                showToast("TextFix: Undone", Toast.LENGTH_SHORT)
+            } else {
+                // Nothing to restore for this text: just drop the "?undo" suffix.
+                replaceFocusedText(node, currentText)
+                showToast("TextFix: Nothing to undo", Toast.LENGTH_SHORT)
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Undo failed", e)
+        } finally {
+            mainHandler.postDelayed({ isReplacing = false }, 500)
+        }
+    }
+
+    private fun recordUndo(original: String, result: String) {
+        synchronized(undoStack) {
+            undoStack.addLast(UndoEntry(original = original, result = result))
+            while (undoStack.size > MAX_UNDO_ENTRIES) undoStack.removeFirst()
+        }
+    }
+
+    private fun normalizeForCompare(text: String): String =
+        text.replace("\u200B", "").replace("\u00A0", " ").trim()
+
+    // 4. Execute API & Atomic Swap
+    // All LLM traffic goes through the shared AiProviderClient so the service gets the
+    // system guardrail, generationConfig, the user's selected provider/keys, and
+    // round-robin failover. With no user keys it falls back to the built-in Gemini key.
+    private fun executeReplacement(
+        node: AccessibilityNodeInfo,
+        sourceText: String,
+        textToProcess: String,
+        trigger: String
+    ) {
+        serviceScope.launch {
+            try {
+                val client = (application as? SwiftSlateApp)?.container?.aiProviderClient
+                    ?: throw IllegalStateException("App container unavailable")
+                val instruction = getInstructionForTrigger(trigger)
+
+                when (val result = client.transform(textToProcess, instruction)) {
+                    is AiResult.Success -> {
+                        lastFailedText = null
+                        val newText = result.text.trim()
+                        withContext(Dispatchers.Main) {
+                            replaceFocusedText(node, newText)
+                        }
+                        recordUndo(original = textToProcess, result = newText)
+                    }
+                    is AiResult.Error -> {
+                        lastFailedText = sourceText
+                        Log.e(TAG, "AI error for trigger '$trigger': ${result.message}")
+                        showToast("TextFix: ${result.message}", Toast.LENGTH_LONG)
+                    }
+                    is AiResult.NoKeysConfigured -> {
+                        lastFailedText = sourceText
+                        showToast("TextFix: No API key configured", Toast.LENGTH_LONG)
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                lastFailedText = sourceText
+                Log.e(TAG, "Execution error for trigger '$trigger'", e)
+                showToast("TextFix: ${e.message ?: "Failed"}", Toast.LENGTH_SHORT)
+            } finally {
+                mainHandler.postDelayed({ isReplacing = false }, 500)
+            }
+        }
+    }
+
+    /**
+     * Replace the whole content of the currently focused field in one action.
+     * Re-fetches the focused node because the original reference may be stale
+     * after the network round-trip. Falls back to clipboard + paste.
+     * Must be called on the main thread.
+     */
+    private fun replaceFocusedText(originalNode: AccessibilityNodeInfo, newText: String) {
+        val target: AccessibilityNodeInfo =
+            rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: originalNode
+        val args = Bundle().apply {
+            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, newText)
+        }
+        val replaced = target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+
+        if (!replaced) {
+            try {
+                val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                clipboard.setPrimaryClip(ClipData.newPlainText("textfix", newText))
+                target.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+            } catch (e: Exception) {
+                Log.e(TAG, "Clipboard fallback failed", e)
+            }
+        }
+    }
+
+    private fun showToast(message: String, duration: Int) {
+        mainHandler.post {
+            Toast.makeText(applicationContext, message, duration).show()
         }
     }
 
@@ -198,6 +283,7 @@ class TextReplaceService : AccessibilityService() {
 
     override fun onDestroy() {
         super.onDestroy()
+        serviceScope.cancel()
         instance = null
         Log.i(TAG, "TextReplaceService destroyed")
     }
@@ -210,16 +296,6 @@ class TextReplaceService : AccessibilityService() {
             ?: "Improve and rewrite the provided text clearly and concisely. Output ONLY the final text without quotes, markdown, or explanations."
     }
 
-    private fun getApiKey(): String {
-        return try {
-            val app: SwiftSlateApp? = application as? SwiftSlateApp
-            app?.container?.keyManager?.getNextKey(KeyManager.Provider.GEMINI)?.takeIf { it.isNotBlank() }
-                ?: DEFAULT_API_KEY
-        } catch (e: Exception) {
-            DEFAULT_API_KEY
-        }
-    }
-
     // 2. Robust Trigger Matching: Load standard triggers + dynamic database & JSON triggers
     private fun loadRegisteredCommands() {
         commandMap.clear()
@@ -230,14 +306,19 @@ class TextReplaceService : AccessibilityService() {
             if (clean.isEmpty()) return
             val lower = clean.lowercase()
             val noPrefix = lower.trimStart('?', '/')
+            if (noPrefix.isEmpty()) return
             val withQuestion = "?$noPrefix"
 
+            // Lookup map stays lenient so "fix", "?fix" and "/fix" all resolve the instruction.
             commandMap[lower] = instruction
             commandMap[noPrefix] = instruction
             commandMap[withQuestion] = instruction
 
+            // Matchable triggers MUST carry a prefix. Registering the bare word
+            // (e.g. "en", "ft", "red", "fix") made ordinary words like "seen",
+            // "left", "covered", "prefix" fire AI rewrites while typing.
             triggerSet.add(withQuestion)
-            triggerSet.add(noPrefix)
+            if (lower != noPrefix) triggerSet.add(lower) // keep custom prefixes like "/sig"
         }
 
         // Standard defaults
