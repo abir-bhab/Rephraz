@@ -119,4 +119,29 @@ class TriggerEngineTest {
         assertEquals(AiCommand.FORMAL, AiCommand.fromTrigger("?formal"))
         assertNull(AiCommand.fromTrigger("?nonexistent_trigger_xyz"))
     }
+
+    @Test
+    fun matchBestCandidate_fallsBackToSecondCandidateWhenFirstIsStaleOrHint() {
+        val triggers = TriggerEngine.sortTriggers(listOf("?fix", "?imp"))
+        val result = TriggerEngine.matchBestCandidate(
+            rawCandidates = listOf("Message", "hello wrld ?fix \u200B"),
+            sortedTriggers = triggers
+        )
+        assertEquals("hello wrld ?fix" to "?fix", result)
+    }
+
+    @Test
+    fun serviceDiagnostics_recordsAndClearsEntriesNewestFirst() {
+        ServiceDiagnostics.clear()
+        ServiceDiagnostics.log("FIRST")
+        ServiceDiagnostics.log("SECOND")
+
+        val snap = ServiceDiagnostics.snapshot()
+        assertEquals(2, snap.size)
+        assertTrue(snap[0].endsWith("SECOND"))
+        assertTrue(snap[1].endsWith("FIRST"))
+
+        ServiceDiagnostics.clear()
+        assertTrue(ServiceDiagnostics.snapshot().isEmpty())
+    }
 }

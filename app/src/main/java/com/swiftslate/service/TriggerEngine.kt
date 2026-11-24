@@ -65,6 +65,26 @@ object TriggerEngine {
     }
 
     /**
+     * Evaluate multiple normalized text candidates (e.g. from event.text and focusedNode.text)
+     * and return the first (cleanString, matchedTrigger) pair that matches a registered trigger.
+     */
+    fun matchBestCandidate(
+        rawCandidates: List<CharSequence?>,
+        sortedTriggers: List<String>
+    ): Pair<String, String>? {
+        for (raw in rawCandidates) {
+            if (raw.isNullOrEmpty()) continue
+            val clean = normalizeInput(raw)
+            if (clean.isEmpty()) continue
+            val matched = matchSuffixTrigger(clean, sortedTriggers)
+            if (matched != null) {
+                return clean to matched
+            }
+        }
+        return null
+    }
+
+    /**
      * Strip [matchedTrigger] from the end of [cleanString] and trim the remaining payload.
      */
     fun extractPayload(cleanString: String, matchedTrigger: String): String =
@@ -133,6 +153,39 @@ class UndoHistory(private val maxEntries: Int = 10) {
                 }
             }
             found?.original
+        }
+    }
+}
+
+/**
+ * Lightweight, thread-safe ring buffer of recent accessibility/trigger events
+ * for on-device debugging (especially when OEM ROMs suppress background Toasts).
+ * Kept in memory only; never persisted or transmitted.
+ */
+object ServiceDiagnostics {
+    private const val MAX_ENTRIES = 40
+    private val entries: java.util.ArrayDeque<String> = java.util.ArrayDeque()
+    private val timeFormat = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US)
+
+    fun log(message: String) {
+        val timestamp = synchronized(timeFormat) {
+            timeFormat.format(java.util.Date())
+        }
+        synchronized(entries) {
+            entries.addLast("[$timestamp] $message")
+            while (entries.size > MAX_ENTRIES) {
+                entries.removeFirst()
+            }
+        }
+    }
+
+    fun snapshot(): List<String> = synchronized(entries) {
+        entries.toList().asReversed()
+    }
+
+    fun clear() {
+        synchronized(entries) {
+            entries.clear()
         }
     }
 }
