@@ -86,19 +86,25 @@ class TextReplaceService : AccessibilityService() {
             return
         }
 
-        val packageName: String = event.packageName?.toString() ?: ""
-        if (packageName == applicationContext.packageName) return
-        if (packageName.isNotEmpty() && isBlacklisted(packageName)) return
+        val eventPackageName: String = event.packageName?.toString() ?: ""
+        if (eventPackageName == applicationContext.packageName) return
 
         // On Xiaomi/MIUI/HyperOS + Gboard with flagRetrieveInteractiveWindows,
         // rootInActiveWindow can point to the IME window instead of the app's EditText.
         // Prefer event.source for text/selection events, then search across application windows.
         val focusedNode: AccessibilityNodeInfo = resolveTargetNode(event) ?: run {
             if (eventType == AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED) {
-                ServiceDiagnostics.log("SKIP no-node pkg=$packageName")
+                ServiceDiagnostics.log("SKIP no-node pkg=$eventPackageName")
             }
             return
         }
+
+        // Attribute and blacklist-check against the focused input node's actual package
+        // (not the event's package, which may be the keyboard or systemui on content-changed events).
+        val packageName: String = focusedNode.packageName?.toString()?.takeIf { it.isNotEmpty() }
+            ?: eventPackageName
+        if (packageName == applicationContext.packageName) return
+        if (packageName.isNotEmpty() && isBlacklisted(packageName)) return
 
         if (focusedNode.isPassword) {
             return
@@ -279,6 +285,7 @@ class TextReplaceService : AccessibilityService() {
         trigger: String
     ) {
         serviceScope.launch {
+            val startMs = android.os.SystemClock.elapsedRealtime()
             try {
                 val client = (application as? SwiftSlateApp)?.container?.aiProviderClient
                     ?: throw IllegalStateException("App container unavailable")
@@ -288,7 +295,8 @@ class TextReplaceService : AccessibilityService() {
                     is AiResult.Success -> {
                         lastFailedText = null
                         val newText = result.text.trim()
-                        ServiceDiagnostics.log("API_OK $trigger len=${newText.length}")
+                        val elapsedMs = android.os.SystemClock.elapsedRealtime() - startMs
+                        ServiceDiagnostics.log("API_OK $trigger ${elapsedMs}ms len=${newText.length}")
                         withContext(Dispatchers.Main) {
                             replaceFocusedText(node, newText)
                         }
@@ -296,7 +304,8 @@ class TextReplaceService : AccessibilityService() {
                     }
                     is AiResult.Error -> {
                         lastFailedText = sourceText
-                        ServiceDiagnostics.log("API_ERR $trigger: ${result.message.take(60)}")
+                        val elapsedMs = android.os.SystemClock.elapsedRealtime() - startMs
+                        ServiceDiagnostics.log("API_ERR $trigger ${elapsedMs}ms (code=${result.code}): ${result.message}")
                         Log.e(TAG, "AI error for trigger '$trigger': ${result.message}")
                         showToast("TextFix: ${result.message}", Toast.LENGTH_LONG)
                     }
@@ -310,7 +319,8 @@ class TextReplaceService : AccessibilityService() {
                 throw e
             } catch (e: Exception) {
                 lastFailedText = sourceText
-                ServiceDiagnostics.log("EXEC_ERR $trigger: ${e.message?.take(60)}")
+                val elapsedMs = android.os.SystemClock.elapsedRealtime() - startMs
+                ServiceDiagnostics.log("EXEC_ERR $trigger ${elapsedMs}ms: ${e.javaClass.simpleName}: ${e.message}")
                 Log.e(TAG, "Execution error for trigger '$trigger'", e)
                 showToast("TextFix: ${e.message ?: "Failed"}", Toast.LENGTH_SHORT)
             } finally {
@@ -341,7 +351,7 @@ class TextReplaceService : AccessibilityService() {
                 val pasted = target.performAction(AccessibilityNodeInfo.ACTION_PASTE)
                 ServiceDiagnostics.log("SET_TEXT fail -> PASTE=$pasted")
             } catch (e: Exception) {
-                ServiceDiagnostics.log("PASTE_ERR: ${e.message?.take(40)}")
+                ServiceDiagnostics.log("PASTE_ERR: ${e.javaClass.simpleName}: ${e.message}")
                 Log.e(TAG, "Clipboard fallback failed", e)
             }
         }

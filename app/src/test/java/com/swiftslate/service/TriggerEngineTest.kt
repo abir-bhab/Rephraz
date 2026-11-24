@@ -131,14 +131,15 @@ class TriggerEngineTest {
     }
 
     @Test
-    fun serviceDiagnostics_recordsAndClearsEntriesNewestFirst() {
+    fun serviceDiagnostics_recordsFullUntruncatedMessagesNewestFirst() {
         ServiceDiagnostics.clear()
+        val longError = "API_ERR ?fix 30012ms (code=0): Network error (SocketTimeoutException): Read timed out waiting for generativelanguage.googleapis.com"
         ServiceDiagnostics.log("FIRST")
-        ServiceDiagnostics.log("SECOND")
+        ServiceDiagnostics.log(longError)
 
         val snap = ServiceDiagnostics.snapshot()
         assertEquals(2, snap.size)
-        assertTrue(snap[0].endsWith("SECOND"))
+        assertTrue(snap[0].endsWith(longError))
         assertTrue(snap[1].endsWith("FIRST"))
 
         ServiceDiagnostics.clear()

@@ -19,6 +19,7 @@ import org.json.JSONObject
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 /**
  * Generic OkHttp-based LLM client supporting Google Gemini, Groq, and
@@ -57,9 +58,9 @@ class AiProviderClient(private val keyManager: KeyManager) {
         private const val MAX_RETRIES = 3
 
         // Timeout configuration (seconds)
-        private const val CONNECT_TIMEOUT = 10L
-        private const val READ_TIMEOUT = 30L
-        private const val WRITE_TIMEOUT = 10L
+        private const val CONNECT_TIMEOUT = 15L
+        private const val READ_TIMEOUT = 60L
+        private const val WRITE_TIMEOUT = 15L
 
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
@@ -221,13 +222,13 @@ class AiProviderClient(private val keyManager: KeyManager) {
         } catch (e: IOException) {
             Log.e(TAG, "Network error for ${provider.name}", e)
             AiResult.Error(
-                message = "Network error: ${e.message ?: "Connection failed"}",
-                code = null
+                message = "Network error (${e.javaClass.simpleName}): ${e.message ?: "Connection failed"}",
+                code = 0
             )
         } catch (e: Exception) {
             Log.e(TAG, "Unexpected error for ${provider.name}", e)
             AiResult.Error(
-                message = "Unexpected error: ${e.message ?: "Unknown"}",
+                message = "Unexpected error (${e.javaClass.simpleName}): ${e.message ?: "Unknown"}",
                 code = null
             )
         }
@@ -457,15 +458,7 @@ class AiProviderClient(private val keyManager: KeyManager) {
 
                 override fun onFailure(call: Call, e: IOException) {
                     if (continuation.isActive) {
-                        continuation.resume(
-                            Response.Builder()
-                                .request(request)
-                                .protocol(okhttp3.Protocol.HTTP_1_1)
-                                .code(0)
-                                .message(e.message ?: "Network failure")
-                                .body(null)
-                                .build()
-                        )
+                        continuation.resumeWithException(e)
                     }
                 }
             })
