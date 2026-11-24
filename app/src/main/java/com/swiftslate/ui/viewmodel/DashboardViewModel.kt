@@ -7,6 +7,7 @@ import android.content.Context
 import android.provider.Settings
 import android.view.accessibility.AccessibilityManager
 import androidx.lifecycle.ViewModel
+import com.swiftslate.service.ServiceDiagnostics
 import com.swiftslate.service.TextReplaceService
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -24,12 +25,16 @@ class DashboardViewModel(private val appContext: Context) : ViewModel() {
     data class DashboardState(
         /** Whether the TextReplaceService is currently enabled in Accessibility Settings */
         val isAccessibilityEnabled: Boolean = false,
+        /** Whether TextReplaceService.onServiceConnected() is actively bound in this process */
+        val isServiceConnected: Boolean = false,
         /** Whether SYSTEM_ALERT_WINDOW permission is granted for the overlay indicator */
         val isOverlayPermissionGranted: Boolean = false,
         /** Whether the app was sideloaded (not from Play Store) — relevant for Android 13+ restricted settings */
         val isSideloaded: Boolean = false,
         /** Android SDK version for conditional UI guidance */
-        val sdkVersion: Int = android.os.Build.VERSION.SDK_INT
+        val sdkVersion: Int = android.os.Build.VERSION.SDK_INT,
+        /** Recent in-memory diagnostic trace from TextReplaceService */
+        val diagnosticLogs: List<String> = emptyList()
     )
 
     private val _state = MutableStateFlow(DashboardState())
@@ -46,10 +51,17 @@ class DashboardViewModel(private val appContext: Context) : ViewModel() {
     fun refreshState() {
         _state.value = DashboardState(
             isAccessibilityEnabled = checkAccessibilityServiceEnabled(),
+            isServiceConnected = TextReplaceService.instance != null,
             isOverlayPermissionGranted = Settings.canDrawOverlays(appContext),
             isSideloaded = checkSideloaded(),
-            sdkVersion = android.os.Build.VERSION.SDK_INT
+            sdkVersion = android.os.Build.VERSION.SDK_INT,
+            diagnosticLogs = ServiceDiagnostics.snapshot()
         )
+    }
+
+    fun clearDiagnostics() {
+        ServiceDiagnostics.clear()
+        refreshState()
     }
 
     /**
