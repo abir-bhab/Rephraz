@@ -60,6 +60,7 @@ class TextReplaceService : AccessibilityService() {
     private val mainHandler = Handler(Looper.getMainLooper())
 
     private val commandMap: ConcurrentHashMap<String, String> = ConcurrentHashMap()
+    private val staticSnippetMap: ConcurrentHashMap<String, String> = ConcurrentHashMap()
     private val registeredTriggers: CopyOnWriteArrayList<String> = CopyOnWriteArrayList()
     private val blacklistedPackages: MutableSet<String> = mutableSetOf()
 
@@ -135,6 +136,13 @@ class TextReplaceService : AccessibilityService() {
             return
         }
 
+        // Non-AI static snippets expand literally in-place with no API call.
+        val literalBody = getStaticSnippetForTrigger(matchedTrigger)
+        if (literalBody != null) {
+            performStaticReplacement(focusedNode, cleanString, matchedTrigger, literalBody)
+            return
+        }
+
         if (textToProcess.isEmpty()) {
             isReplacing = false
             focusedNode.recycle()
@@ -198,6 +206,28 @@ class TextReplaceService : AccessibilityService() {
 
     private fun normalizeForCompare(text: String): String =
         text.replace("\u200B", "").replace("\u00A0", " ").trim()
+
+    /**
+     * Expand a non-AI static snippet literally in-place without calling any LLM.
+     * Preserves any text typed before the trigger and records an undo entry.
+     */
+    private fun performStaticReplacement(
+        node: AccessibilityNodeInfo,
+        cleanString: String,
+        matchedTrigger: String,
+        literalBody: String
+    ) {
+        try {
+            val prefix = cleanString.substring(0, cleanString.length - matchedTrigger.length)
+            val expanded = prefix + literalBody
+            replaceFocusedText(node, expanded)
+            recordUndo(original = prefix.trimEnd(), result = expanded)
+        } catch (e: Exception) {
+            Log.e(TAG, "Static snippet replacement failed for '$matchedTrigger'", e)
+        } finally {
+            mainHandler.postDelayed({ isReplacing = false }, 500)
+        }
+    }
 
     // 4. Execute API & Atomic Swap
     // All LLM traffic goes through the shared AiProviderClient so the service gets the
@@ -296,12 +326,20 @@ class TextReplaceService : AccessibilityService() {
             ?: "Improve and rewrite the provided text clearly and concisely. Output ONLY the final text without quotes, markdown, or explanations."
     }
 
+    private fun getStaticSnippetForTrigger(trigger: String): String? {
+        val clean = trigger.trim().lowercase()
+        return staticSnippetMap[clean]
+            ?: staticSnippetMap[clean.trimStart('?', '/')]
+            ?: staticSnippetMap["?" + clean.trimStart('?', '/')]
+    }
+
     // 2. Robust Trigger Matching: Load standard triggers + dynamic database & JSON triggers
     private fun loadRegisteredCommands() {
         commandMap.clear()
+        staticSnippetMap.clear()
         val triggerSet = mutableSetOf<String>()
 
-        fun register(rawTrigger: String, instruction: String) {
+        fun register(rawTrigger: String, bodyOrInstruction: String, isAi: Boolean = true) {
             val clean = rawTrigger.trim()
             if (clean.isEmpty()) return
             val lower = clean.lowercase()
@@ -309,10 +347,18 @@ class TextReplaceService : AccessibilityService() {
             if (noPrefix.isEmpty()) return
             val withQuestion = "?$noPrefix"
 
-            // Lookup map stays lenient so "fix", "?fix" and "/fix" all resolve the instruction.
-            commandMap[lower] = instruction
-            commandMap[noPrefix] = instruction
-            commandMap[withQuestion] = instruction
+            val targetMap = if (isAi) commandMap else staticSnippetMap
+            val otherMap = if (isAi) staticSnippetMap else commandMap
+
+            // Lookup map stays lenient so "fix", "?fix" and "/fix" all resolve cleanly.
+            targetMap[lower] = bodyOrInstruction
+            targetMap[noPrefix] = bodyOrInstruction
+            targetMap[withQuestion] = bodyOrInstruction
+
+            // Prevent stale entries if a trigger switched between AI and literal snippet.
+            otherMap.remove(lower)
+            otherMap.remove(noPrefix)
+            otherMap.remove(withQuestion)
 
             // Matchable triggers MUST carry a prefix. Registering the bare word
             // (e.g. "en", "ft", "red", "fix") made ordinary words like "seen",
@@ -347,7 +393,8 @@ class TextReplaceService : AccessibilityService() {
                 val obj = jsonArray.getJSONObject(i)
                 val trigger = obj.getString("trigger").trim()
                 val prompt = obj.getString("prompt").trim()
-                register(trigger, prompt)
+                val isAi = obj.optString("type", "AI").equals("AI", ignoreCase = true)
+                register(trigger, prompt, isAi = isAi)
             }
             Log.d(TAG, "Loaded commands from JSON asset: ${commandMap.size}")
         } catch (e: Exception) {
@@ -366,7 +413,7 @@ class TextReplaceService : AccessibilityService() {
                     app?.container?.snippetRepository?.getAllSnippets()
                 }
                 snippets?.forEach { snippet ->
-                    register(snippet.trigger, snippet.body)
+                    register(snippet.trigger, snippet.body, isAi = snippet.isAi)
                 }
                 registeredTriggers.clear()
                 registeredTriggers.addAll((standardTriggers + triggerSet).distinct().sortedByDescending { it.length })
@@ -400,6 +447,10 @@ class TextReplaceService : AccessibilityService() {
         return synchronized(blacklistedPackages) {
             packageName in blacklistedPackages
         }
+    }
+
+    fun refreshCommands() {
+        loadRegisteredCommands()
     }
 
     fun refreshBlacklist() {
