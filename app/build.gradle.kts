@@ -89,4 +89,7 @@ dependencies {
 
     // Coroutines
     implementation(libs.kotlinx.coroutines.android)
+
+    // Unit Tests
+    testImplementation(libs.junit)
 }

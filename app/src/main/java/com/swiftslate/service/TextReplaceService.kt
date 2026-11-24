@@ -52,8 +52,7 @@ class TextReplaceService : AccessibilityService() {
     private var lastFailedText: String? = null
 
     // In-memory undo history for ?undo: (text before rewrite, AI result). Bounded.
-    private data class UndoEntry(val original: String, val result: String)
-    private val undoStack: java.util.ArrayDeque<UndoEntry> = java.util.ArrayDeque()
+    private val undoHistory = UndoHistory(maxEntries = MAX_UNDO_ENTRIES)
 
     // Service-scoped coroutines: cancelled in onDestroy so no work outlives the service.
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -98,10 +97,7 @@ class TextReplaceService : AccessibilityService() {
         val rawCharSequence = focusedNode.text?.takeIf { it.isNotEmpty() } ?: event.text.joinToString("")
 
         // Strip all IME composing spans, invisible zero-width spaces (\u200B), and trailing whitespace
-        val cleanString = rawCharSequence.toString()
-            .replace("\u200B", "")
-            .replace("\u00A0", " ")
-            .trimEnd()
+        val cleanString = TriggerEngine.normalizeInput(rawCharSequence)
 
         if (cleanString.isEmpty()) {
             focusedNode.recycle()
@@ -117,21 +113,15 @@ class TextReplaceService : AccessibilityService() {
         }
 
         // 2. Robust Trigger Matching: find if cleanString ends with ANY registered trigger (case-insensitive)
-        val matchedTrigger = registeredTriggers.firstOrNull { trigger ->
-            cleanString.endsWith(trigger, ignoreCase = true)
-        } ?: return
+        val matchedTrigger = TriggerEngine.matchSuffixTrigger(cleanString, registeredTriggers) ?: return
 
         isReplacing = true
 
         // 4. Extract content and execute API call & atomic swap
-        val textToProcess = if (cleanString.endsWith(matchedTrigger, ignoreCase = true)) {
-            cleanString.substring(0, cleanString.length - matchedTrigger.length).trim()
-        } else {
-            cleanString.removeSuffix(matchedTrigger).trim()
-        }
+        val textToProcess = TriggerEngine.extractPayload(cleanString, matchedTrigger)
 
         // ?undo is handled locally: restore the text from before the last AI rewrite.
-        if (isUndoTrigger(matchedTrigger)) {
+        if (TriggerEngine.isUndoTrigger(matchedTrigger)) {
             performUndo(focusedNode, textToProcess)
             return
         }
@@ -155,9 +145,6 @@ class TextReplaceService : AccessibilityService() {
         executeReplacement(focusedNode, cleanString, textToProcess, matchedTrigger)
     }
 
-    private fun isUndoTrigger(trigger: String): Boolean =
-        trigger.trim().trimStart('?', '/').equals("undo", ignoreCase = true)
-
     /**
      * Restore the text that was in the field before the most recent AI rewrite
      * of that same text. Only fires if the field still holds the AI result
@@ -167,23 +154,9 @@ class TextReplaceService : AccessibilityService() {
      */
     private fun performUndo(node: AccessibilityNodeInfo, currentText: String) {
         try {
-            val current = normalizeForCompare(currentText)
-            val entry: UndoEntry? = synchronized(undoStack) {
-                val iter = undoStack.descendingIterator()
-                var found: UndoEntry? = null
-                while (iter.hasNext()) {
-                    val candidate = iter.next()
-                    if (normalizeForCompare(candidate.result) == current) {
-                        found = candidate
-                        iter.remove()
-                        break
-                    }
-                }
-                found
-            }
-
-            if (entry != null) {
-                replaceFocusedText(node, entry.original)
+            val original = undoHistory.popMatching(currentText)
+            if (original != null) {
+                replaceFocusedText(node, original)
                 showToast("TextFix: Undone", Toast.LENGTH_SHORT)
             } else {
                 // Nothing to restore for this text: just drop the "?undo" suffix.
@@ -197,16 +170,6 @@ class TextReplaceService : AccessibilityService() {
         }
     }
 
-    private fun recordUndo(original: String, result: String) {
-        synchronized(undoStack) {
-            undoStack.addLast(UndoEntry(original = original, result = result))
-            while (undoStack.size > MAX_UNDO_ENTRIES) undoStack.removeFirst()
-        }
-    }
-
-    private fun normalizeForCompare(text: String): String =
-        text.replace("\u200B", "").replace("\u00A0", " ").trim()
-
     /**
      * Expand a non-AI static snippet literally in-place without calling any LLM.
      * Preserves any text typed before the trigger and records an undo entry.
@@ -218,10 +181,9 @@ class TextReplaceService : AccessibilityService() {
         literalBody: String
     ) {
         try {
-            val prefix = cleanString.substring(0, cleanString.length - matchedTrigger.length)
-            val expanded = prefix + literalBody
+            val (original, expanded) = TriggerEngine.expandStaticSnippet(cleanString, matchedTrigger, literalBody)
             replaceFocusedText(node, expanded)
-            recordUndo(original = prefix.trimEnd(), result = expanded)
+            undoHistory.record(original = original, result = expanded)
         } catch (e: Exception) {
             Log.e(TAG, "Static snippet replacement failed for '$matchedTrigger'", e)
         } finally {
@@ -252,7 +214,7 @@ class TextReplaceService : AccessibilityService() {
                         withContext(Dispatchers.Main) {
                             replaceFocusedText(node, newText)
                         }
-                        recordUndo(original = textToProcess, result = newText)
+                        undoHistory.record(original = textToProcess, result = newText)
                     }
                     is AiResult.Error -> {
                         lastFailedText = sourceText
@@ -363,8 +325,7 @@ class TextReplaceService : AccessibilityService() {
             // Matchable triggers MUST carry a prefix. Registering the bare word
             // (e.g. "en", "ft", "red", "fix") made ordinary words like "seen",
             // "left", "covered", "prefix" fire AI rewrites while typing.
-            triggerSet.add(withQuestion)
-            if (lower != noPrefix) triggerSet.add(lower) // keep custom prefixes like "/sig"
+            triggerSet.addAll(TriggerEngine.prefixedForms(clean))
         }
 
         // Standard defaults
