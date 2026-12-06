@@ -176,6 +176,20 @@ jobs:
           disable-animations: false
           script: echo "Generated AVD snapshot for caching."
 
+      - name: Prepare Android Instrumentation Test Runner Script
+        run: |
+          cat <<'EOF' > /tmp/run-android-tests.sh
+          #!/usr/bin/env bash
+          set -o pipefail
+          ./gradlew assembleDebug connectedDebugAndroidTest --no-daemon 2>&1 | tee /tmp/android-test-gradle.log
+          status=$?
+          if [ $status -ne 0 ]; then
+            adb logcat -d -t 80 > /tmp/android-logcat.log 2>&1 || true
+          fi
+          exit $status
+          EOF
+          chmod +x /tmp/run-android-tests.sh
+
       - name: Run Instrumentation Tests on Android Emulator
         uses: reactivecircus/android-emulator-runner@v2
         with:
@@ -186,16 +200,7 @@ jobs:
           force-avd-creation: false
           emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
           disable-animations: true
-          script: |
-            bash -c '
-              set -o pipefail
-              ./gradlew assembleDebug connectedDebugAndroidTest --no-daemon 2>&1 | tee /tmp/android-test-gradle.log
-              status=$?
-              if [ $status -ne 0 ]; then
-                adb logcat -d -t 80 > /tmp/android-logcat.log 2>&1 || true
-              fi
-              exit $status
-            '
+          script: /tmp/run-android-tests.sh
 
       - name: Upload Instrumentation Test Report
         if: always()
@@ -211,7 +216,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           JOB_NAME: emulator-instrumentation-test
           JOB_STATUS: ${{ job.status }}
-          XML_GLOB: app/build/outputs/androidTest-results/connected/**/TEST-*.xml
+          XML_GLOB: app/build/outputs/androidTest-results/**/*.xml
           GRADLE_LOG: /tmp/android-test-gradle.log
           LOGCAT_LOG: /tmp/android-logcat.log
           RUN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
@@ -279,6 +284,9 @@ jobs:
                   lines.extend(failure_blocks)
           else:
               lines.append(f"No JUnit XML files matched `{os.environ['XML_GLOB']}` (build or test runner exited before producing XML).")
+              found_xml = sorted(glob.glob("app/build/**/*TEST*.xml", recursive=True))[:10]
+              if found_xml:
+                  lines.append("Other TEST XMLs found: " + ", ".join(f"`{p}`" for p in found_xml))
               for label, lpath in [("Gradle tail", os.environ.get("GRADLE_LOG", "")), ("Logcat tail", os.environ.get("LOGCAT_LOG", ""))]:
                   if lpath and os.path.exists(lpath):
                       with open(lpath, "r", errors="replace") as fh:
