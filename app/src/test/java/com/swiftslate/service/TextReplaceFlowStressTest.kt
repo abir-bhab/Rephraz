@@ -9,6 +9,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.json.JSONArray
 import org.junit.Assert.assertEquals
@@ -268,6 +269,8 @@ class TextReplaceFlowStressTest {
         port.type("stuck text ?fix ")
         assertTrue(coordinator.onTextCandidates(listOf(port.text), port))
         assertTrue(coordinator.isReplacing)
+        runCurrent()
+        assertEquals(1, client.callCount.get())
 
         // Advance wall clock beyond watchdogTimeoutMs -> next event triggers WATCHDOG_RESET and runs!
         nowMs += 3_000L
