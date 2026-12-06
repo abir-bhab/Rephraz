@@ -68,16 +68,21 @@ class ProcessTextActivity : Activity() {
         Toast.makeText(this, "Transforming text…", Toast.LENGTH_SHORT).show()
 
         // Determine the AI command from the text itself or default to ?fix
-        // If the selected text ends with a trigger, use that command
-        val command = detectTrailingCommand(selectedText)
+        val trimmedSelected = selectedText.trimEnd()
+        val command = detectTrailingCommand(trimmedSelected)
         val payloadText = if (command != null) {
-            // Strip the trigger from the end of the selection
-            selectedText.substring(
+            trimmedSelected.substring(
                 0,
-                selectedText.length - command.trigger.length
+                trimmedSelected.length - command.trigger.length
             ).trimEnd()
         } else {
-            selectedText
+            trimmedSelected
+        }
+
+        if (payloadText.isBlank()) {
+            Toast.makeText(this, "No text to transform", Toast.LENGTH_SHORT).show()
+            finish()
+            return
         }
 
         val effectiveCommand = command ?: AiCommand.FIX

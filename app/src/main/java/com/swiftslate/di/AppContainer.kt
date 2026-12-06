@@ -67,6 +67,11 @@ class AppContainer(val appContext: Context) {
      * Depends on [keyManager] for API key retrieval and rotation.
      */
     val aiProviderClient: AiProviderClient by lazy {
-        AiProviderClient(keyManager)
+        AiProviderClient(
+            keyManager = keyManager,
+            onDiagnostic = { tag, detail ->
+                com.swiftslate.service.ServiceDiagnostics.log(tag, detail)
+            }
+        )
     }
 }

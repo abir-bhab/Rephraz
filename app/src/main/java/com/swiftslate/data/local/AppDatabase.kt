@@ -67,20 +67,9 @@ abstract class AppDatabase : RoomDatabase() {
                         super.onCreate(db)
                         CoroutineScope(Dispatchers.IO).launch {
                             try {
-                                DatabaseSeeder.seedCommandsIfEmpty(appContext, getInstance(appContext).snippetDao())
+                                DatabaseSeeder.seedCommandsIfNeeded(appContext, getInstance(appContext).snippetDao())
                             } catch (e: Exception) {
                                 Log.e(TAG, "Error seeding on database create", e)
-                            }
-                        }
-                    }
-
-                    override fun onOpen(db: SupportSQLiteDatabase) {
-                        super.onOpen(db)
-                        CoroutineScope(Dispatchers.IO).launch {
-                            try {
-                                DatabaseSeeder.seedCommandsIfEmpty(appContext, getInstance(appContext).snippetDao())
-                            } catch (e: Exception) {
-                                Log.e(TAG, "Error seeding on database open", e)
                             }
                         }
                     }
