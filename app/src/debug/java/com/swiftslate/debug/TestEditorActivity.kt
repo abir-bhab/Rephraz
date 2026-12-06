@@ -2,6 +2,7 @@
 package com.swiftslate.debug
 
 import android.app.Activity
+import android.app.KeyguardManager
 import android.os.Build
 import android.os.Bundle
 import android.text.Editable
@@ -35,6 +36,7 @@ class TestEditorActivity : Activity() {
             setShowWhenLocked(true)
             setTurnScreenOn(true)
         }
+        getSystemService(KeyguardManager::class.java)?.requestDismissKeyguard(this, null)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
         val container = LinearLayout(this).apply {
