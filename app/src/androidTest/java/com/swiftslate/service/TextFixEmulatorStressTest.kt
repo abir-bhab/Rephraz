@@ -14,6 +14,7 @@ import com.swiftslate.debug.TestEditorActivity
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.SocketPolicy
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.After
@@ -59,7 +60,9 @@ class TextFixEmulatorStressTest {
         val targetContext = instrumentation.targetContext
         val serviceComponent = "${targetContext.packageName}/${TextReplaceService::class.java.name}"
 
+        runShell("input keyevent KEYCODE_WAKEUP")
         runShell("wm dismiss-keyguard")
+        runShell("appops set ${targetContext.packageName} ACCESS_RESTRICTED_SETTINGS allow")
 
         previousEnabledServices = runShell("settings get secure enabled_accessibility_services").trim()
         previousAccessibilityEnabled = runShell("settings get secure accessibility_enabled").trim()
@@ -99,9 +102,9 @@ class TextFixEmulatorStressTest {
             clientFactory = {
                 OkHttpClient.Builder()
                     .connectTimeout(2, TimeUnit.SECONDS)
-                    .readTimeout(1500, TimeUnit.MILLISECONDS)
+                    .readTimeout(1200, TimeUnit.MILLISECONDS)
                     .writeTimeout(2, TimeUnit.SECONDS)
-                    .callTimeout(1800, TimeUnit.MILLISECONDS)
+                    .callTimeout(3000, TimeUnit.MILLISECONDS)
                     .retryOnConnectionFailure(true)
                     .build()
             },
@@ -137,11 +140,17 @@ class TextFixEmulatorStressTest {
     @Test
     fun twentyPlusConsecutiveReplacements_includingTimeoutRecoveryAndAllKeyCommands() {
         ActivityScenario.launch(TestEditorActivity::class.java).use { scenario ->
-            // Ensure EditText is focused and ready
-            scenario.onActivity { activity ->
-                activity.editText.requestFocus()
+            // Wait until TestEditorActivity has window focus and EditText holds input focus
+            waitUntil(timeoutMs = 10_000L, description = "TestEditorActivity window & EditText focus") {
+                var ready = false
+                scenario.onActivity { activity ->
+                    if (!activity.editText.hasFocus()) {
+                        activity.editText.requestFocus()
+                    }
+                    ready = activity.hasWindowFocus() && activity.editText.hasFocus()
+                }
+                ready
             }
-            Thread.sleep(400L)
 
             // ── 1. Verify NO premature firing before Space (?hum must not hijack ?human!) ──
             setEditorText(scenario, "hello wrld ?human")
@@ -202,8 +211,7 @@ class TextFixEmulatorStressTest {
             // ── 6. Cycle 12: Server timeout across all 3 attempts -> NET_RESET + releases lock ──
             repeat(3) {
                 mockWebServer.enqueue(
-                    geminiSuccessResponse("too slow")
-                        .setBodyDelay(4, TimeUnit.SECONDS)
+                    MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE)
                 )
             }
             setEditorText(scenario, "will time out ?fix ")

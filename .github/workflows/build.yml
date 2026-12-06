@@ -5,6 +5,10 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: write
+  actions: read
+
 jobs:
   unit-test-and-build:
     runs-on: ubuntu-latest
@@ -23,7 +27,9 @@ jobs:
         run: chmod +x gradlew
 
       - name: Run Unit Tests & Build Debug APK
-        run: ./gradlew testDebugUnitTest assembleDebug --no-daemon
+        run: |
+          set -o pipefail
+          ./gradlew testDebugUnitTest assembleDebug --no-daemon 2>&1 | tee /tmp/unit-test-gradle.log
 
       - name: Upload Unit Test Report
         if: always()
@@ -32,6 +38,97 @@ jobs:
           name: Unit-Test-Report
           path: app/build/reports/tests/testDebugUnitTest/
           if-no-files-found: ignore
+
+      - name: Post Unit Test Summary to Commit
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          JOB_NAME: unit-test-and-build
+          JOB_STATUS: ${{ job.status }}
+          XML_GLOB: app/build/test-results/testDebugUnitTest/TEST-*.xml
+          GRADLE_LOG: /tmp/unit-test-gradle.log
+          LOGCAT_LOG: ""
+          RUN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python3 - <<'PY'
+          import glob, os, re, xml.etree.ElementTree as ET
+
+          MAX_LEN = 4000
+          job_name = os.environ["JOB_NAME"]
+          job_status = os.environ["JOB_STATUS"]
+          run_url = os.environ["RUN_URL"]
+          xml_files = sorted(glob.glob(os.environ["XML_GLOB"], recursive=True))
+
+          def redact(text: str) -> str:
+              text = re.sub(r'AIza[0-9A-Za-z_\-]{20,}', '<REDACTED_KEY>', text)
+              text = re.sub(r'gh[pousr]_[0-9A-Za-z_]{20,}', '<REDACTED_TOKEN>', text)
+              return text
+
+          lines = [
+              f"### CI Summary: `{job_name}` ({job_status})",
+              f"Run: {run_url}",
+              ""
+          ]
+
+          if xml_files:
+              tot_t = tot_f = tot_e = tot_s = 0
+              failure_blocks = []
+              for path in xml_files:
+                  try:
+                      root = ET.parse(path).getroot()
+                  except Exception as exc:
+                      lines.append(f"- `{os.path.basename(path)}`: XML parse error: {exc}")
+                      continue
+                  suites = [root] if root.tag == "testsuite" else list(root.findall("testsuite"))
+                  for suite in suites:
+                      sname = suite.attrib.get("name", os.path.basename(path))
+                      t = int(suite.attrib.get("tests", 0))
+                      f = int(suite.attrib.get("failures", 0))
+                      e = int(suite.attrib.get("errors", 0))
+                      s = int(suite.attrib.get("skipped", 0))
+                      tm = suite.attrib.get("time", "?")
+                      tot_t += t; tot_f += f; tot_e += e; tot_s += s
+                      lines.append(f"**{sname}** — tests={t}, failures={f}, errors={e}, skipped={s}, time={tm}s")
+                      for tc in suite.findall("testcase"):
+                          cname = tc.attrib.get("name", "?")
+                          ctm = tc.attrib.get("time", "?")
+                          fail = tc.find("failure")
+                          err = tc.find("error")
+                          skip = tc.find("skipped")
+                          if fail is not None or err is not None:
+                              node = fail if fail is not None else err
+                              kind = "FAIL" if fail is not None else "ERROR"
+                              lines.append(f"  - [{kind}] `{cname}` ({ctm}s)")
+                              msg = (node.attrib.get("message") or "").strip()
+                              body = (node.text or "").strip()
+                              detail = (msg + "\n" + body).strip() if msg and body and msg not in body else (body or msg)
+                              failure_blocks.append(f"#### {kind}: `{sname}.{cname}`\n```\n{detail[:1800]}\n```")
+                          elif skip is not None:
+                              lines.append(f"  - [SKIP] `{cname}` ({ctm}s)")
+                          else:
+                              lines.append(f"  - [PASS] `{cname}` ({ctm}s)")
+              lines.insert(3, f"**Totals:** tests={tot_t}, failures={tot_f}, errors={tot_e}, skipped={tot_s}\n")
+              if failure_blocks:
+                  lines.append("")
+                  lines.extend(failure_blocks)
+          else:
+              lines.append(f"No JUnit XML files matched `{os.environ['XML_GLOB']}` (build or test runner exited before producing XML).")
+              for label, lpath in [("Gradle tail", os.environ.get("GRADLE_LOG", "")), ("Logcat tail", os.environ.get("LOGCAT_LOG", ""))]:
+                  if lpath and os.path.exists(lpath):
+                      with open(lpath, "r", errors="replace") as fh:
+                          tail = "".join(fh.readlines()[-40:]).strip()
+                      if tail:
+                          lines.append(f"\n**{label}:**\n```\n{tail[-1600:]}\n```")
+
+          summary = redact("\n".join(lines))
+          if len(summary) > MAX_LEN:
+              summary = summary[:MAX_LEN - 20] + "\n... (truncated)\n```" if summary[:MAX_LEN - 20].count("```") % 2 == 1 else summary[:MAX_LEN - 16] + "\n... (truncated)"
+
+          with open("/tmp/ci-summary.md", "w") as out:
+              out.write(summary)
+          print(summary)
+          PY
+          gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/comments" -F body=@/tmp/ci-summary.md || echo "Warning: could not post commit comment"
 
   emulator-instrumentation-test:
     needs: unit-test-and-build
@@ -89,7 +186,16 @@ jobs:
           force-avd-creation: false
           emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
           disable-animations: true
-          script: ./gradlew assembleDebug connectedDebugAndroidTest --no-daemon
+          script: |
+            bash -c '
+              set -o pipefail
+              ./gradlew assembleDebug connectedDebugAndroidTest --no-daemon 2>&1 | tee /tmp/android-test-gradle.log
+              status=$?
+              if [ $status -ne 0 ]; then
+                adb logcat -d -t 80 > /tmp/android-logcat.log 2>&1 || true
+              fi
+              exit $status
+            '
 
       - name: Upload Instrumentation Test Report
         if: always()
@@ -98,6 +204,97 @@ jobs:
           name: Instrumentation-Test-Report
           path: app/build/reports/androidTests/connected/
           if-no-files-found: ignore
+
+      - name: Post Instrumentation Test Summary to Commit
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          JOB_NAME: emulator-instrumentation-test
+          JOB_STATUS: ${{ job.status }}
+          XML_GLOB: app/build/outputs/androidTest-results/connected/**/TEST-*.xml
+          GRADLE_LOG: /tmp/android-test-gradle.log
+          LOGCAT_LOG: /tmp/android-logcat.log
+          RUN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python3 - <<'PY'
+          import glob, os, re, xml.etree.ElementTree as ET
+
+          MAX_LEN = 4000
+          job_name = os.environ["JOB_NAME"]
+          job_status = os.environ["JOB_STATUS"]
+          run_url = os.environ["RUN_URL"]
+          xml_files = sorted(glob.glob(os.environ["XML_GLOB"], recursive=True))
+
+          def redact(text: str) -> str:
+              text = re.sub(r'AIza[0-9A-Za-z_\-]{20,}', '<REDACTED_KEY>', text)
+              text = re.sub(r'gh[pousr]_[0-9A-Za-z_]{20,}', '<REDACTED_TOKEN>', text)
+              return text
+
+          lines = [
+              f"### CI Summary: `{job_name}` ({job_status})",
+              f"Run: {run_url}",
+              ""
+          ]
+
+          if xml_files:
+              tot_t = tot_f = tot_e = tot_s = 0
+              failure_blocks = []
+              for path in xml_files:
+                  try:
+                      root = ET.parse(path).getroot()
+                  except Exception as exc:
+                      lines.append(f"- `{os.path.basename(path)}`: XML parse error: {exc}")
+                      continue
+                  suites = [root] if root.tag == "testsuite" else list(root.findall("testsuite"))
+                  for suite in suites:
+                      sname = suite.attrib.get("name", os.path.basename(path))
+                      t = int(suite.attrib.get("tests", 0))
+                      f = int(suite.attrib.get("failures", 0))
+                      e = int(suite.attrib.get("errors", 0))
+                      s = int(suite.attrib.get("skipped", 0))
+                      tm = suite.attrib.get("time", "?")
+                      tot_t += t; tot_f += f; tot_e += e; tot_s += s
+                      lines.append(f"**{sname}** — tests={t}, failures={f}, errors={e}, skipped={s}, time={tm}s")
+                      for tc in suite.findall("testcase"):
+                          cname = tc.attrib.get("name", "?")
+                          ctm = tc.attrib.get("time", "?")
+                          fail = tc.find("failure")
+                          err = tc.find("error")
+                          skip = tc.find("skipped")
+                          if fail is not None or err is not None:
+                              node = fail if fail is not None else err
+                              kind = "FAIL" if fail is not None else "ERROR"
+                              lines.append(f"  - [{kind}] `{cname}` ({ctm}s)")
+                              msg = (node.attrib.get("message") or "").strip()
+                              body = (node.text or "").strip()
+                              detail = (msg + "\n" + body).strip() if msg and body and msg not in body else (body or msg)
+                              failure_blocks.append(f"#### {kind}: `{sname}.{cname}`\n```\n{detail[:1800]}\n```")
+                          elif skip is not None:
+                              lines.append(f"  - [SKIP] `{cname}` ({ctm}s)")
+                          else:
+                              lines.append(f"  - [PASS] `{cname}` ({ctm}s)")
+              lines.insert(3, f"**Totals:** tests={tot_t}, failures={tot_f}, errors={tot_e}, skipped={tot_s}\n")
+              if failure_blocks:
+                  lines.append("")
+                  lines.extend(failure_blocks)
+          else:
+              lines.append(f"No JUnit XML files matched `{os.environ['XML_GLOB']}` (build or test runner exited before producing XML).")
+              for label, lpath in [("Gradle tail", os.environ.get("GRADLE_LOG", "")), ("Logcat tail", os.environ.get("LOGCAT_LOG", ""))]:
+                  if lpath and os.path.exists(lpath):
+                      with open(lpath, "r", errors="replace") as fh:
+                          tail = "".join(fh.readlines()[-40:]).strip()
+                      if tail:
+                          lines.append(f"\n**{label}:**\n```\n{tail[-1600:]}\n```")
+
+          summary = redact("\n".join(lines))
+          if len(summary) > MAX_LEN:
+              summary = summary[:MAX_LEN - 20] + "\n... (truncated)\n```" if summary[:MAX_LEN - 20].count("```") % 2 == 1 else summary[:MAX_LEN - 16] + "\n... (truncated)"
+
+          with open("/tmp/ci-summary.md", "w") as out:
+              out.write(summary)
+          print(summary)
+          PY
+          gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/comments" -F body=@/tmp/ci-summary.md || echo "Warning: could not post commit comment"
 
       - name: Upload Final Debug APK
         uses: actions/upload-artifact@v4

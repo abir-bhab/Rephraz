@@ -66,4 +66,18 @@ class TestEditorActivity : Activity() {
         setContentView(container)
         editText.requestFocus()
     }
+
+    override fun onResume() {
+        super.onResume()
+        if (::editText.isInitialized && !editText.hasFocus()) {
+            editText.requestFocus()
+        }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus && ::editText.isInitialized && !editText.hasFocus()) {
+            editText.requestFocus()
+        }
+    }
 }
