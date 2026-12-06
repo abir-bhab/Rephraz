@@ -35,7 +35,7 @@ import kotlin.coroutines.resumeWithException
  * - Bounded timeouts + HTTP/2 keepalive pings + automatic connection pool reset on
  *   stale sockets / timeouts (critical on mobile NAT & Xiaomi MIUI/HyperOS)
  * - Retries transient network errors, HTTP 429, and 5xx with exponential backoff
- *   (including single-key and zero-config built-in key paths) and rotates keys on failover
+ *   (including single-key paths) and rotates keys on failover
  * - Enforces strict output-only system prompts and strips Gemini `thought` parts
  * - Never swallows [CancellationException] or leaks OkHttp responses on cancellation
  *
@@ -66,13 +66,6 @@ class AiProviderClient(
             "https://api.groq.com/openai/v1/chat/completions"
         private const val GROQ_MODEL = "llama-3.1-8b-instant"
         private const val OPENAI_DEFAULT_MODEL = "llama3"
-
-        /**
-         * Built-in Gemini key used when the user has not configured any key for
-         * the active provider. Keeps the app zero-config out of the box; keys
-         * added in the Key Manager always take precedence.
-         */
-        const val DEFAULT_GEMINI_KEY = "***REMOVED***"
 
         // Maximum number of attempts before giving up
         private const val MAX_RETRIES = 3
@@ -164,39 +157,25 @@ class AiProviderClient(
      */
     override suspend fun transform(text: String, instruction: String): AiResult =
         withContext(Dispatchers.IO) {
-            val configuredProvider = keyManager.getActiveProvider()
-            val hasUserKeys = keyManager.hasKeys(configuredProvider)
-
-            val effectiveProvider: Provider
-            val totalKeys: Int
-            if (!hasUserKeys) {
-                if (DEFAULT_GEMINI_KEY.isBlank()) {
-                    return@withContext AiResult.NoKeysConfigured
-                }
-                Log.d(TAG, "No keys for ${configuredProvider.name}; using built-in Gemini key")
-                effectiveProvider = Provider.GEMINI
-                totalKeys = 1
-            } else {
-                effectiveProvider = configuredProvider
-                totalKeys = keyManager.getKeys(configuredProvider).size.coerceAtLeast(1)
+            val provider = keyManager.getActiveProvider()
+            val keys = keyManager.getKeys(provider)
+            if (keys.isEmpty()) {
+                return@withContext AiResult.NoKeysConfigured
             }
 
+            val totalKeys = keys.size
             val maxAttempts = MAX_RETRIES
             val triedKeys = mutableSetOf<String>()
             var lastError: AiResult.Error? = null
 
             for (attempt in 1..maxAttempts) {
-                val apiKey = if (hasUserKeys) {
-                    keyManager.getNextKey(effectiveProvider)
-                        ?: return@withContext AiResult.NoKeysConfigured
-                } else {
-                    DEFAULT_GEMINI_KEY
-                }
+                val apiKey = keyManager.getNextKey(provider)
+                    ?: return@withContext AiResult.NoKeysConfigured
                 triedKeys.add(apiKey)
 
-                Log.d(TAG, "Attempt $attempt/$maxAttempts for provider=${effectiveProvider.name}")
+                Log.d(TAG, "Attempt $attempt/$maxAttempts for provider=${provider.name}")
 
-                val result = executeSingleRequest(effectiveProvider, apiKey, text, instruction)
+                val result = executeSingleRequest(provider, apiKey, text, instruction)
 
                 when (result) {
                     is AiResult.Success -> return@withContext result
@@ -209,7 +188,7 @@ class AiProviderClient(
                         val isTransientHttp = code != null && (code == 408 || code == 429 || code in 500..599)
                         val canRotateAuthKey =
                             code != null && (code == 401 || code == 403) &&
-                                hasUserKeys && triedKeys.size < totalKeys
+                                triedKeys.size < totalKeys
 
                         if (isConnectionOrTimeout) {
                             val reason = if (result.isTimeout) "timeout" else "io_error"
@@ -222,11 +201,11 @@ class AiProviderClient(
                         if (shouldRetry) {
                             onDiagnostic?.invoke(
                                 "NET_RETRY",
-                                "attempt=$attempt/$maxAttempts provider=${effectiveProvider.name} code=$code timeout=${result.isTimeout}"
+                                "attempt=$attempt/$maxAttempts provider=${provider.name} code=$code timeout=${result.isTimeout}"
                             )
                             Log.w(
                                 TAG,
-                                "Retryable error (HTTP $code, timeout=${result.isTimeout}) on attempt $attempt/$maxAttempts for ${effectiveProvider.name}"
+                                "Retryable error (HTTP $code, timeout=${result.isTimeout}) on attempt $attempt/$maxAttempts for ${provider.name}"
                             )
                             val backoffMs = retryDelayMs(attempt)
                             if (backoffMs > 0L) {
@@ -243,7 +222,7 @@ class AiProviderClient(
                 }
             }
 
-            Log.e(TAG, "All $maxAttempts attempts failed for ${effectiveProvider.name}")
+            Log.e(TAG, "All $maxAttempts attempts failed for ${provider.name}")
             lastError ?: AiResult.Error("All retry attempts exhausted", code = null)
         }
 

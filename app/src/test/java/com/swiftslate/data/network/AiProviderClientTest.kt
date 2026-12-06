@@ -63,7 +63,9 @@ class AiProviderClientTest {
 
     @Test
     fun twentyConsecutiveCalls_allSucceed_andSendApiKeyInHeader() = runBlocking {
-        val keyManager = KeyManager.createForTesting() // uses DEFAULT_GEMINI_KEY fallback
+        val keyManager = KeyManager.createForTesting(
+            keys = mapOf(Provider.GEMINI to listOf("test-gemini-key"))
+        )
         val client = AiProviderClient(
             keyManager = keyManager,
             geminiUrlBuilder = { testUrl() },
@@ -80,7 +82,7 @@ class AiProviderClientTest {
             assertEquals("fixed message $i", (result as AiResult.Success).text)
 
             val recorded = server.takeRequest(2, TimeUnit.SECONDS)
-            assertEquals(AiProviderClient.DEFAULT_GEMINI_KEY, recorded?.getHeader("x-goog-api-key"))
+            assertEquals("test-gemini-key", recorded?.getHeader("x-goog-api-key"))
             assertNull("API key must not be in URL query string", recorded?.requestUrl?.queryParameter("key"))
         }
     }
@@ -89,7 +91,9 @@ class AiProviderClientTest {
     fun staleConnectionDisconnectAtStart_triggersResetAndSucceedsOnRetry() = runBlocking {
         val factoryCalls = AtomicInteger(0)
         val diagnostics = CopyOnWriteArrayList<Pair<String, String>>()
-        val keyManager = KeyManager.createForTesting()
+        val keyManager = KeyManager.createForTesting(
+            keys = mapOf(Provider.GEMINI to listOf("test-gemini-key"))
+        )
 
         val client = AiProviderClient(
             keyManager = keyManager,
@@ -123,10 +127,12 @@ class AiProviderClientTest {
     }
 
     @Test
-    fun rateLimit429AndServer503_retriesWithBackoffAndSucceeds_onDefaultKey() = runBlocking {
+    fun rateLimit429AndServer503_retriesWithBackoffAndSucceeds_onSingleKey() = runBlocking {
         val backoffAttempts = CopyOnWriteArrayList<Int>()
         val diagnostics = CopyOnWriteArrayList<Pair<String, String>>()
-        val keyManager = KeyManager.createForTesting() // zero user keys -> built-in fallback
+        val keyManager = KeyManager.createForTesting(
+            keys = mapOf(Provider.GEMINI to listOf("test-gemini-key"))
+        )
 
         val client = AiProviderClient(
             keyManager = keyManager,
@@ -163,7 +169,9 @@ class AiProviderClientTest {
     fun timeout_returnsIsTimeoutTrue_logsDiagnostic_andSubsequentCallSucceedsOnFreshClient() = runBlocking {
         val factoryCalls = AtomicInteger(0)
         val diagnostics = CopyOnWriteArrayList<Pair<String, String>>()
-        val keyManager = KeyManager.createForTesting()
+        val keyManager = KeyManager.createForTesting(
+            keys = mapOf(Provider.GEMINI to listOf("test-gemini-key"))
+        )
 
         val client = AiProviderClient(
             keyManager = keyManager,
@@ -211,7 +219,9 @@ class AiProviderClientTest {
 
     @Test
     fun cancellationException_propagatesCleanlyAndIsNotSwallowed() = runBlocking {
-        val keyManager = KeyManager.createForTesting()
+        val keyManager = KeyManager.createForTesting(
+            keys = mapOf(Provider.GEMINI to listOf("test-gemini-key"))
+        )
         val client = AiProviderClient(
             keyManager = keyManager,
             clientFactory = {
@@ -240,7 +250,9 @@ class AiProviderClientTest {
 
     @Test
     fun geminiThoughtParts_areStrippedLeavingOnlyFinalAnswer() = runBlocking {
-        val keyManager = KeyManager.createForTesting()
+        val keyManager = KeyManager.createForTesting(
+            keys = mapOf(Provider.GEMINI to listOf("test-gemini-key"))
+        )
         val client = AiProviderClient(
             keyManager = keyManager,
             geminiUrlBuilder = { testUrl() },
@@ -270,7 +282,9 @@ class AiProviderClientTest {
 
     @Test
     fun permanent400Error_doesNotRetry() = runBlocking {
-        val keyManager = KeyManager.createForTesting()
+        val keyManager = KeyManager.createForTesting(
+            keys = mapOf(Provider.GEMINI to listOf("test-gemini-key"))
+        )
         val client = AiProviderClient(
             keyManager = keyManager,
             geminiUrlBuilder = { testUrl() },
@@ -318,5 +332,50 @@ class AiProviderClientTest {
         val req2 = server.takeRequest(2, TimeUnit.SECONDS)
         assertEquals("bad-key-1", req1?.getHeader("x-goog-api-key"))
         assertEquals("good-key-2", req2?.getHeader("x-goog-api-key"))
+    }
+
+    @Test
+    fun noKeysConfigured_returnsNoKeysConfiguredWithoutHttpRequests_forAllProviders() = runBlocking {
+        for (provider in listOf(Provider.GEMINI, Provider.GROQ, Provider.OPENAI)) {
+            val keyManager = KeyManager.createForTesting(
+                keys = emptyMap(),
+                activeProvider = provider,
+                openAiBaseUrl = server.url("/v1").toString()
+            )
+            val client = AiProviderClient(
+                keyManager = keyManager,
+                geminiUrlBuilder = { testUrl() },
+                groqChatUrl = server.url("/openai/v1/chat/completions").toString(),
+                retryDelayMs = { 0L }
+            )
+
+            val result = client.transform("hello world", "Fix grammar")
+            assertEquals(
+                "Expected NoKeysConfigured for ${provider.name}, got $result",
+                AiResult.NoKeysConfigured,
+                result
+            )
+        }
+
+        assertEquals("No HTTP requests should be made when no keys are configured", 0, server.requestCount)
+    }
+
+    @Test
+    fun activeProviderWithNoKeys_doesNotFallbackToOtherProviderKeys() = runBlocking {
+        val keyManager = KeyManager.createForTesting(
+            keys = mapOf(Provider.GEMINI to listOf("test-gemini-key")),
+            activeProvider = Provider.GROQ,
+            openAiBaseUrl = server.url("/v1").toString()
+        )
+        val client = AiProviderClient(
+            keyManager = keyManager,
+            geminiUrlBuilder = { testUrl() },
+            groqChatUrl = server.url("/openai/v1/chat/completions").toString(),
+            retryDelayMs = { 0L }
+        )
+
+        val result = client.transform("hello world", "Fix grammar")
+        assertEquals(AiResult.NoKeysConfigured, result)
+        assertEquals(0, server.requestCount)
     }
 }

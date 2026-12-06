@@ -272,7 +272,7 @@ class TextReplaceService : AccessibilityService() {
         val container = (application as? SwiftSlateApp)?.container ?: return
         val provider = container.keyManager.getActiveProvider()
         val keyCount = container.keyManager.getKeys(provider).size
-        val summary = if (keyCount == 0) "${provider.name}(built-in)" else "${provider.name}($keyCount keys)"
+        val summary = if (keyCount == 0) "${provider.name}(no keys)" else "${provider.name}($keyCount keys)"
         ServiceDiagnostics.updateHealth { it.copy(providerSummary = summary) }
     }
 
