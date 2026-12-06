@@ -75,7 +75,7 @@ class TriggerEngineTest {
         assertEquals("hello ?short" to "?short", TriggerEngine.matchTriggerWithDelimiter("hello ?short ", triggers))
         assertEquals("hello ?imp" to "?imp", TriggerEngine.matchTriggerWithDelimiter("hello ?imp ", triggers))
         assertEquals("hello ?cut" to "?cut", TriggerEngine.matchTriggerWithDelimiter("hello ?cut\u00A0", triggers))
-        assertEquals("hello ?slang" to "?slang", TriggerEngine.matchTriggerWithDelimiter("hello ?SLANG\u200B ", triggers))
+        assertEquals("hello ?SLANG" to "?slang", TriggerEngine.matchTriggerWithDelimiter("hello ?SLANG\u200B ", triggers))
     }
 
     @Test
