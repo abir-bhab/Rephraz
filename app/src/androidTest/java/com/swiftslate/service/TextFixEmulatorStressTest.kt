@@ -60,8 +60,11 @@ class TextFixEmulatorStressTest {
         val targetContext = instrumentation.targetContext
         val serviceComponent = "${targetContext.packageName}/${TextReplaceService::class.java.name}"
 
+        runShell("settings put global hide_error_dialogs 1")
         runShell("input keyevent KEYCODE_WAKEUP")
         runShell("wm dismiss-keyguard")
+        runShell("cmd statusbar collapse")
+        runShell("am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS")
         runShell("appops set ${targetContext.packageName} ACCESS_RESTRICTED_SETTINGS allow")
 
         previousEnabledServices = runShell("settings get secure enabled_accessibility_services").trim()
@@ -139,17 +142,38 @@ class TextFixEmulatorStressTest {
 
     @Test
     fun twentyPlusConsecutiveReplacements_includingTimeoutRecoveryAndAllKeyCommands() {
+        val targetPackage = InstrumentationRegistry.getInstrumentation().targetContext.packageName
         ActivityScenario.launch(TestEditorActivity::class.java).use { scenario ->
-            // Wait until TestEditorActivity has window focus and EditText holds input focus
-            waitUntil(timeoutMs = 10_000L, description = "TestEditorActivity window & EditText focus") {
-                var ready = false
+            // Wait until TestEditorActivity has window focus and EditText holds input focus.
+            // If a headless-emulator system dialog/keyguard steals focus, dismiss it via shell
+            // (preserving FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES) and re-focus the activity.
+            var lastNudgeMs = System.currentTimeMillis()
+            waitUntil(timeoutMs = 15_000L, description = "TestEditorActivity window & EditText focus") {
+                var hasWinFocus = false
+                var hasEditFocus = false
                 scenario.onActivity { activity ->
                     if (!activity.editText.hasFocus()) {
                         activity.editText.requestFocus()
                     }
-                    ready = activity.hasWindowFocus() && activity.editText.hasFocus()
+                    hasWinFocus = activity.hasWindowFocus()
+                    hasEditFocus = activity.editText.hasFocus()
                 }
-                ready
+                if (hasWinFocus && hasEditFocus) {
+                    return@waitUntil true
+                }
+                val now = System.currentTimeMillis()
+                if (!hasWinFocus && now - lastNudgeMs >= 2_000L) {
+                    lastNudgeMs = now
+                    runShell("input keyevent KEYCODE_WAKEUP")
+                    runShell("wm dismiss-keyguard")
+                    runShell("cmd statusbar collapse")
+                    val focusInfo = queryWindowFocusSummary()
+                    if (!focusInfo.contains(TestEditorActivity::class.java.simpleName)) {
+                        runShell("input keyevent KEYCODE_BACK")
+                        runShell("am start -n $targetPackage/${TestEditorActivity::class.java.name} --activity-single-top")
+                    }
+                }
+                false
             }
 
             // ── 1. Verify NO premature firing before Space (?hum must not hijack ?human!) ──
@@ -347,8 +371,18 @@ class TextFixEmulatorStressTest {
             Thread.sleep(75L)
         }
         val diagnostics = ServiceDiagnostics.exportReport()
-        throw AssertionError("Timed out after ${timeoutMs}ms waiting for: $description\n$diagnostics")
+        val windowFocus = queryWindowFocusSummary()
+        val focusSuffix = if (windowFocus.isNotEmpty()) "\n--- Window Focus ---\n$windowFocus" else ""
+        throw AssertionError("Timed out after ${timeoutMs}ms waiting for: $description\n$diagnostics$focusSuffix")
     }
+
+    private fun queryWindowFocusSummary(): String = runCatching {
+        runShell("dumpsys window")
+            .lineSequence()
+            .filter { it.contains("mCurrentFocus") || it.contains("mFocusedApp") }
+            .map { it.trim() }
+            .joinToString("\n")
+    }.getOrDefault("")
 
     private fun runShell(command: String): String {
         val pfd: ParcelFileDescriptor = InstrumentationRegistry.getInstrumentation()
