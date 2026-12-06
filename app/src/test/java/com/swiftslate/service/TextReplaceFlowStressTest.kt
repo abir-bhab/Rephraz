@@ -478,4 +478,92 @@ class TextReplaceFlowStressTest {
         assertTrue("?fix must be in JSON", "?fix" in testedTriggers)
         assertEquals(arr.length(), client.callCount.get())
     }
+
+    @Test
+    fun staleDuplicateEventsAfterLocalReplacements_areIgnoredAndNeverClobberField() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        var nowMs = 1_000L
+        val client = ScriptedTransformClient { _, _, _ ->
+            AiResult.Success("Concise sentence.")
+        }
+        val coordinator = ReplacementCoordinator(
+            scope = this,
+            clientProvider = { client },
+            clockMs = { nowMs },
+            mainDispatcher = dispatcher
+        )
+        coordinator.updateRegistry(loadFullProductionRegistry())
+
+        val port = FakeTextFieldPort()
+
+        // 1. AI replacement: 40-char sentence -> "Concise sentence."
+        port.type("this is a very long sentence with filler ?shorten ")
+        assertTrue(coordinator.onTextCandidates(listOf(port.text), port))
+        advanceUntilIdle()
+        assertEquals("Concise sentence.", port.text)
+
+        // 2. ?undo restores original 40-char sentence
+        nowMs += 500L
+        port.type("Concise sentence. ?undo ")
+        assertTrue(coordinator.onTextCandidates(listOf(port.text), port))
+        assertEquals("this is a very long sentence with filler", port.text)
+
+        // Stale queued SEL/content events carrying "Concise sentence. ?undo " arrive 25ms AND 1000ms later!
+        nowMs += 25L
+        assertFalse(
+            "Stale ?undo within settle window must be ignored",
+            coordinator.onTextCandidates(listOf(port.text, "Concise sentence. ?undo "), port)
+        )
+        assertEquals("this is a very long sentence with filler", port.text)
+
+        nowMs += 1_000L
+        assertFalse(
+            "Stale ?undo after settle window must be rejected by live-field check",
+            coordinator.onTextCandidates(listOf("Concise sentence. ?undo "), port)
+        )
+        assertEquals("this is a very long sentence with filler", port.text)
+
+        // 3. ?redo restores "Concise sentence.", stale duplicate ?redo must not clobber
+        nowMs += 500L
+        port.type("this is a very long sentence with filler ?redo ")
+        assertTrue(coordinator.onTextCandidates(listOf(port.text), port))
+        assertEquals("Concise sentence.", port.text)
+
+        nowMs += 25L
+        assertFalse(
+            "Stale ?redo within settle window must be ignored",
+            coordinator.onTextCandidates(listOf("this is a very long sentence with filler ?redo "), port)
+        )
+        assertEquals("Concise sentence.", port.text)
+
+        nowMs += 1_000L
+        assertFalse(
+            "Stale ?redo after settle window must be rejected by live-field check",
+            coordinator.onTextCandidates(listOf("this is a very long sentence with filler ?redo "), port)
+        )
+        assertEquals("Concise sentence.", port.text)
+
+        // 4. ?cut clears field and copies to clipboard; stale duplicate ?cut must not overwrite clipboard or history
+        nowMs += 500L
+        port.type("cut this exact text ?cut ")
+        assertTrue(coordinator.onTextCandidates(listOf(port.text), port))
+        assertEquals("", port.text)
+        assertEquals("cut this exact text", port.clipboard)
+
+        nowMs += 25L
+        assertFalse(
+            "Stale ?cut within settle window must be ignored",
+            coordinator.onTextCandidates(listOf("cut this exact text ?cut "), port)
+        )
+        assertEquals("", port.text)
+        assertEquals("cut this exact text", port.clipboard)
+
+        nowMs += 1_000L
+        assertFalse(
+            "Stale ?cut after settle window must be rejected by live-field check",
+            coordinator.onTextCandidates(listOf("cut this exact text ?cut "), port)
+        )
+        assertEquals("", port.text)
+        assertEquals("cut this exact text", port.clipboard)
+    }
 }

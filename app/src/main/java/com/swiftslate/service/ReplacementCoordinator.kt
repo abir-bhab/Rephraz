@@ -76,7 +76,7 @@ class ReplacementCoordinator(
         const val DEFAULT_AI_TIMEOUT_MS = 25_000L
         const val DEFAULT_WATCHDOG_MS = 28_000L
         const val DEFAULT_FAILURE_COOLDOWN_MS = 2_500L
-        const val DEFAULT_POST_SETTLE_MS = 350L
+        const val DEFAULT_POST_SETTLE_MS = 450L
     }
 
     @Volatile
@@ -117,6 +117,9 @@ class ReplacementCoordinator(
     private var lastAppliedNormalized: String? = null
 
     @Volatile
+    private var lastConsumedSourceNormalized: String? = null
+
+    @Volatile
     private var lastReplacingDropLogMs: Long = 0L
 
     fun updateRegistry(registry: CommandRegistry) {
@@ -144,6 +147,7 @@ class ReplacementCoordinator(
         cooldownLoggedForText = null
         settleUntilMs = 0L
         lastAppliedNormalized = null
+        lastConsumedSourceNormalized = null
         jobToCancel?.cancel()
         if (clearHistory) {
             undoHistory.clear()
@@ -191,12 +195,17 @@ class ReplacementCoordinator(
         val match = TriggerEngine.matchBestCandidate(rawCandidates, registry.sortedTriggers) ?: return false
         val (cleanString, matchedTrigger) = match
 
-        // Short post-settle echo filter so our own ACTION_SET_TEXT doesn't immediately re-trigger.
-        val settledText = lastAppliedNormalized
-        if (settledText != null && now < settleUntilMs &&
-            TriggerEngine.normalizeForCompare(cleanString) == settledText
-        ) {
-            return false
+        // Post-settle echo filter: ignore echoes of our own ACTION_SET_TEXT AND stale queued
+        // events (e.g. TYPE_VIEW_TEXT_SELECTION_CHANGED) still carrying the just-consumed trigger.
+        if (now < settleUntilMs) {
+            val normClean = TriggerEngine.normalizeForCompare(cleanString)
+            val settledText = lastAppliedNormalized
+            val consumedSource = lastConsumedSourceNormalized
+            if ((settledText != null && normClean == settledText) ||
+                (consumedSource != null && normClean.equals(consumedSource, ignoreCase = true))
+            ) {
+                return false
+            }
         }
 
         // Time-bounded failure cooldown (replaces permanent lastFailedText poison pill).
@@ -217,6 +226,14 @@ class ReplacementCoordinator(
         }
 
         val textToProcess = TriggerEngine.extractPayload(cleanString, matchedTrigger)
+
+        val isLocalOrStatic = TriggerEngine.isLocalTrigger(matchedTrigger) ||
+            registry.getStaticSnippet(matchedTrigger) != null
+        if (isLocalOrStatic && !isTriggerStillInLiveField(port, cleanString)) {
+            ServiceDiagnostics.log("SKIP_STALE", "$matchedTrigger live field changed")
+            return false
+        }
+
         ServiceDiagnostics.updateHealth {
             it.copy(
                 lastTrigger = matchedTrigger,
@@ -232,7 +249,7 @@ class ReplacementCoordinator(
         // 1. Local ?undo
         if (TriggerEngine.isUndoTrigger(matchedTrigger)) {
             executeLocalAction(now, port) {
-                performUndo(port, textToProcess)
+                performUndo(port, cleanString, textToProcess)
             }
             return true
         }
@@ -240,7 +257,7 @@ class ReplacementCoordinator(
         // 2. Local ?redo
         if (TriggerEngine.isRedoTrigger(matchedTrigger)) {
             executeLocalAction(now, port) {
-                performRedo(port, textToProcess)
+                performRedo(port, cleanString, textToProcess)
             }
             return true
         }
@@ -248,7 +265,7 @@ class ReplacementCoordinator(
         // 3. Local ?cut
         if (TriggerEngine.isCutTrigger(matchedTrigger)) {
             executeLocalAction(now, port) {
-                performCut(port, textToProcess)
+                performCut(port, cleanString, textToProcess)
             }
             return true
         }
@@ -303,10 +320,10 @@ class ReplacementCoordinator(
         }
     }
 
-    private fun performUndo(port: TextFieldPort, currentText: String) {
+    private fun performUndo(port: TextFieldPort, cleanSource: String, currentText: String) {
         val original = undoHistory.popMatching(currentText)
         if (original != null) {
-            val applied = applyReplacement(port, original)
+            val applied = applyReplacement(port, original, consumedSource = cleanSource)
             if (applied) {
                 ServiceDiagnostics.log("UNDO", "ok len=${original.length}")
                 port.showToast("TextFix: Undone")
@@ -316,16 +333,18 @@ class ReplacementCoordinator(
                 ServiceDiagnostics.log("UNDO", "set_text_failed")
             }
         } else {
-            applyReplacement(port, currentText)
+            if (isTriggerStillInLiveField(port, cleanSource)) {
+                applyReplacement(port, currentText, consumedSource = cleanSource)
+            }
             ServiceDiagnostics.log("UNDO", "miss (no matching entry)")
             port.showToast("TextFix: Nothing to undo")
         }
     }
 
-    private fun performRedo(port: TextFieldPort, currentText: String) {
+    private fun performRedo(port: TextFieldPort, cleanSource: String, currentText: String) {
         val redone = undoHistory.popRedoMatching(currentText)
         if (redone != null) {
-            val applied = applyReplacement(port, redone)
+            val applied = applyReplacement(port, redone, consumedSource = cleanSource)
             if (applied) {
                 ServiceDiagnostics.log("REDO", "ok len=${redone.length}")
                 port.showToast("TextFix: Redone")
@@ -335,21 +354,23 @@ class ReplacementCoordinator(
                 ServiceDiagnostics.log("REDO", "set_text_failed")
             }
         } else {
-            applyReplacement(port, currentText)
+            if (isTriggerStillInLiveField(port, cleanSource)) {
+                applyReplacement(port, currentText, consumedSource = cleanSource)
+            }
             ServiceDiagnostics.log("REDO", "miss (no matching entry)")
             port.showToast("TextFix: Nothing to redo")
         }
     }
 
-    private fun performCut(port: TextFieldPort, payloadText: String) {
+    private fun performCut(port: TextFieldPort, cleanSource: String, payloadText: String) {
         if (payloadText.isEmpty()) {
-            applyReplacement(port, "")
+            applyReplacement(port, "", consumedSource = cleanSource)
             ServiceDiagnostics.log("CUT", "empty")
             port.showToast("TextFix: Nothing to cut")
             return
         }
         val copied = port.copyToClipboard("TextFix Cut", payloadText)
-        val cleared = applyReplacement(port, "")
+        val cleared = applyReplacement(port, "", consumedSource = cleanSource)
         if (cleared) {
             undoHistory.record(original = payloadText, result = "")
             ServiceDiagnostics.log("CUT", "ok len=${payloadText.length} clip=$copied")
@@ -371,7 +392,7 @@ class ReplacementCoordinator(
             matchedTrigger = matchedTrigger,
             literalBody = literalBody
         )
-        val applied = applyReplacement(port, expanded)
+        val applied = applyReplacement(port, expanded, consumedSource = cleanString)
         if (applied) {
             undoHistory.record(original = original, result = expanded)
             ServiceDiagnostics.log("STATIC", "$matchedTrigger ok len=${expanded.length}")
@@ -414,7 +435,7 @@ class ReplacementCoordinator(
                             ServiceDiagnostics.log("SKIP_CHANGED", "$trigger field modified/switched during ${elapsedMs}ms")
                             return@withContext false
                         }
-                        applyReplacement(port, newText)
+                        applyReplacement(port, newText, consumedSource = sourceText)
                     }
 
                     if (applied) {
@@ -477,6 +498,19 @@ class ReplacementCoordinator(
     }
 
     /**
+     * Verify that the live focused field still contains [expectedCleanSource] before executing a
+     * synchronous local command or writing on an undo/redo miss, preventing stale queued events
+     * from clobbering already-completed replacements.
+     */
+    private fun isTriggerStillInLiveField(port: TextFieldPort, expectedCleanSource: String): Boolean {
+        val currentRaw = port.readCurrentTextIfSameTarget() ?: return false
+        val currentClean = TriggerEngine.normalizeInput(currentRaw)
+        if (currentClean.isEmpty()) return false
+        return TriggerEngine.normalizeForCompare(currentClean)
+            .equals(TriggerEngine.normalizeForCompare(expectedCleanSource), ignoreCase = true)
+    }
+
+    /**
      * Pre-write guard: verify that after an async API call, the target field still belongs to the
      * same app and has not been cleared or replaced with unrelated text by the user.
      */
@@ -497,23 +531,28 @@ class ReplacementCoordinator(
         return normPayload.isNotEmpty() && normCurrent.startsWith(normPayload, ignoreCase = true)
     }
 
-    private fun applyReplacement(port: TextFieldPort, newText: String): Boolean {
+    private fun applyReplacement(
+        port: TextFieldPort,
+        newText: String,
+        consumedSource: String? = null
+    ): Boolean {
         val directOk = port.setTextAndMoveCursorToEnd(newText)
         if (directOk) {
-            markPostSettle(newText)
+            markPostSettle(newText, consumedSource)
             ServiceDiagnostics.log("SET_TEXT", "ok len=${newText.length}")
             return true
         }
         val pastedOk = port.replaceViaClipboardFallback(newText)
         if (pastedOk) {
-            markPostSettle(newText)
+            markPostSettle(newText, consumedSource)
         }
         ServiceDiagnostics.log("SET_TEXT", "fail -> PASTE=$pastedOk len=${newText.length}")
         return pastedOk
     }
 
-    private fun markPostSettle(newText: String) {
+    private fun markPostSettle(newText: String, consumedSource: String? = null) {
         lastAppliedNormalized = TriggerEngine.normalizeForCompare(newText)
+        lastConsumedSourceNormalized = consumedSource?.let { TriggerEngine.normalizeForCompare(it) }
         settleUntilMs = clockMs() + postSettleDelayMs
     }
 
