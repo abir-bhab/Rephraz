@@ -4,6 +4,8 @@ package com.swiftslate.ui.viewmodel
 import android.accessibilityservice.AccessibilityServiceInfo
 import android.content.ComponentName
 import android.content.Context
+import android.os.Build
+import android.os.PowerManager
 import android.provider.Settings
 import android.view.accessibility.AccessibilityManager
 import androidx.lifecycle.ViewModel
@@ -16,9 +18,8 @@ import kotlinx.coroutines.flow.asStateFlow
 /**
  * ViewModel for the Dashboard screen.
  *
- * Manages the state of service permissions and status indicators.
- * State is refreshed on every screen resume (not just on composition)
- * to reflect changes made in external Settings screens.
+ * Manages service permissions, OS-kill detection (MIUI/HyperOS), battery optimization state,
+ * and live diagnostic snapshots refreshed on screen resume.
  */
 class DashboardViewModel(private val appContext: Context) : ViewModel() {
 
@@ -27,35 +28,63 @@ class DashboardViewModel(private val appContext: Context) : ViewModel() {
         val isAccessibilityEnabled: Boolean = false,
         /** Whether TextReplaceService.onServiceConnected() is actively bound in this process */
         val isServiceConnected: Boolean = false,
-        /** Whether SYSTEM_ALERT_WINDOW permission is granted for the overlay indicator */
+        /** Whether SYSTEM_ALERT_WINDOW permission is granted */
         val isOverlayPermissionGranted: Boolean = false,
+        /** Whether TextFix is exempt from Android/MIUI battery optimizations */
+        val isBatteryOptimizationIgnored: Boolean = false,
         /** Whether the app was sideloaded (not from Play Store) — relevant for Android 13+ restricted settings */
         val isSideloaded: Boolean = false,
         /** Android SDK version for conditional UI guidance */
-        val sdkVersion: Int = android.os.Build.VERSION.SDK_INT,
-        /** Recent in-memory diagnostic trace from TextReplaceService */
-        val diagnosticLogs: List<String> = emptyList()
+        val sdkVersion: Int = Build.VERSION.SDK_INT,
+        /** Compact live health header for one-screenshot troubleshooting */
+        val diagnosticsHealthSummary: String = "",
+        /** Recent in-memory milestone/error trace from TextReplaceService */
+        val diagnosticLogs: List<String> = emptyList(),
+        /** Recent keystroke traces kept separate from milestones */
+        val recentTraces: List<String> = emptyList()
     )
 
     private val _state = MutableStateFlow(DashboardState())
     val state: StateFlow<DashboardState> = _state.asStateFlow()
+
+    private var lastLoggedOsKilled: Boolean = false
 
     init {
         refreshState()
     }
 
     /**
-     * Refresh all permission and service states.
-     * Called on screen resume and after returning from Settings intents.
+     * Refresh all permission, battery, and service states.
+     * Detects when Android Settings shows the service enabled but the OS (e.g. MIUI/HyperOS)
+     * killed or unbound the service instance, logging `OS_KILLED_DETECTED` once per occurrence.
      */
     fun refreshState() {
+        val isEnabled = checkAccessibilityServiceEnabled()
+        val isConnected = TextReplaceService.instance != null
+
+        if (isEnabled && !isConnected) {
+            if (!lastLoggedOsKilled) {
+                lastLoggedOsKilled = true
+                ServiceDiagnostics.log(
+                    "OS_KILLED_DETECTED",
+                    "enabled_in_settings=true instance=null (MIUI/HyperOS background stop)"
+                )
+            }
+        } else {
+            lastLoggedOsKilled = false
+        }
+
+        val health = ServiceDiagnostics.healthSnapshot()
         _state.value = DashboardState(
-            isAccessibilityEnabled = checkAccessibilityServiceEnabled(),
-            isServiceConnected = TextReplaceService.instance != null,
+            isAccessibilityEnabled = isEnabled,
+            isServiceConnected = isConnected,
             isOverlayPermissionGranted = Settings.canDrawOverlays(appContext),
+            isBatteryOptimizationIgnored = checkBatteryOptimizationIgnored(),
             isSideloaded = checkSideloaded(),
-            sdkVersion = android.os.Build.VERSION.SDK_INT,
-            diagnosticLogs = ServiceDiagnostics.snapshot()
+            sdkVersion = Build.VERSION.SDK_INT,
+            diagnosticsHealthSummary = health.formatOneLine(),
+            diagnosticLogs = ServiceDiagnostics.snapshot(),
+            recentTraces = ServiceDiagnostics.traceSnapshot()
         )
     }
 
@@ -64,14 +93,8 @@ class DashboardViewModel(private val appContext: Context) : ViewModel() {
         refreshState()
     }
 
-    /**
-     * Check if TextReplaceService is currently enabled in the system's
-     * Accessibility Settings.
-     *
-     * Uses AccessibilityManager.getEnabledAccessibilityServiceList() which
-     * is the reliable way to check — parsing the Settings.Secure string
-     * directly is fragile across OEMs.
-     */
+    fun exportDiagnosticsReport(): String = ServiceDiagnostics.exportReport()
+
     private fun checkAccessibilityServiceEnabled(): Boolean {
         val am = appContext.getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager
             ?: return false
@@ -90,16 +113,18 @@ class DashboardViewModel(private val appContext: Context) : ViewModel() {
         }
     }
 
-    /**
-     * Check if the app was installed from a source other than the Play Store.
-     *
-     * On Android 13+ (API 33), sideloaded apps have their Accessibility Services
-     * blocked by default under "Restricted Settings". Users must manually
-     * navigate to App Info → "Allow restricted settings" to enable the service.
-     */
+    private fun checkBatteryOptimizationIgnored(): Boolean {
+        return try {
+            val pm = appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
+            pm?.isIgnoringBatteryOptimizations(appContext.packageName) == true
+        } catch (e: Exception) {
+            false
+        }
+    }
+
     private fun checkSideloaded(): Boolean {
         return try {
-            val installer = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+            val installer = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 appContext.packageManager
                     .getInstallSourceInfo(appContext.packageName)
                     .installingPackageName
@@ -107,10 +132,9 @@ class DashboardViewModel(private val appContext: Context) : ViewModel() {
                 @Suppress("DEPRECATION")
                 appContext.packageManager.getInstallerPackageName(appContext.packageName)
             }
-            // Play Store installer package is "com.android.vending"
             installer != "com.android.vending"
         } catch (e: Exception) {
-            true // Assume sideloaded if we can't determine
+            true
         }
     }
 }

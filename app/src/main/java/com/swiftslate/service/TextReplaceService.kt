@@ -5,79 +5,129 @@ import android.accessibilityservice.AccessibilityService
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import android.widget.Toast
+import androidx.annotation.VisibleForTesting
 import com.swiftslate.SwiftSlateApp
 import com.swiftslate.data.local.entity.SnippetEntity
 import com.swiftslate.data.network.AiCommand
-import com.swiftslate.data.network.AiResult
-import kotlinx.coroutines.CancellationException
+import com.swiftslate.data.network.TextTransformClient
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.withContext
 import org.json.JSONArray
-import java.util.concurrent.ConcurrentHashMap
-import kotlin.concurrent.thread
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * Lightweight, direct SwiftSlate text replacement AccessibilityService.
+ * Resilient AccessibilityService for system-wide inline TextFix replacements.
+ *
+ * Delegates trigger matching, single-flight locking, watchdog self-healing, bounded timeouts,
+ * pre-write verification, and undo/redo/cut execution to [ReplacementCoordinator].
  */
 class TextReplaceService : AccessibilityService() {
 
     companion object {
         private const val TAG = "TextReplaceService"
-        private const val MAX_UNDO_ENTRIES = 10
+        private const val CONTENT_CHANGED_MIN_INTERVAL_MS = 120L
+        private const val CLIPBOARD_RESTORE_DELAY_MS = 450L
 
         @Volatile
         var instance: TextReplaceService? = null
             private set
+
+        @Volatile
+        private var testClientOverride: TextTransformClient? = null
+
+        @Volatile
+        private var allowSelfPackageForTesting: Boolean = false
+
+        @VisibleForTesting
+        fun setClientOverrideForTesting(client: TextTransformClient?) {
+            testClientOverride = client
+        }
+
+        @VisibleForTesting
+        fun clearClientOverrideForTesting() {
+            testClientOverride = null
+        }
+
+        @VisibleForTesting
+        fun setAllowSelfPackageForTesting(allow: Boolean) {
+            allowSelfPackageForTesting = allow
+        }
+
+        private val SYSTEM_NOISE_PACKAGES = setOf(
+            "com.android.systemui",
+            "com.miui.home",
+            "com.miui.securitycenter",
+            "com.xiaomi.misettings",
+            "android"
+        )
     }
 
-    @Volatile
-    private var isReplacing: Boolean = false
-
-    // Text (including trigger) of the last request that failed. Prevents the same
-    // failing text from re-firing an API call on every subsequent content-change event.
-    @Volatile
-    private var lastFailedText: String? = null
-
-    // In-memory undo history for ?undo: (text before rewrite, AI result). Bounded.
-    private val undoHistory = UndoHistory(maxEntries = MAX_UNDO_ENTRIES)
-
-    // Service-scoped coroutines: cancelled in onDestroy so no work outlives the service.
-    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var serviceScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val mainHandler = Handler(Looper.getMainLooper())
 
-    private val commandMap: ConcurrentHashMap<String, String> = ConcurrentHashMap()
-    private val staticSnippetMap: ConcurrentHashMap<String, String> = ConcurrentHashMap()
-    @Volatile
-    private var registeredTriggers: List<String> = emptyList()
+    private lateinit var coordinator: ReplacementCoordinator
+
     private val blacklistedPackages: MutableSet<String> = mutableSetOf()
+    private val commandLoadGeneration = AtomicInteger(0)
+
     @Volatile
-    private var lastLoggedTail: String = ""
+    private var lastLoggedTraceKey: String = ""
+
+    @Volatile
+    private var lastContentEventMs: Long = 0L
+
+    @VisibleForTesting
+    fun getCoordinatorForTesting(): ReplacementCoordinator = coordinator
+
+    @VisibleForTesting
+    fun isReplacingForTesting(): Boolean = ::coordinator.isInitialized && coordinator.isReplacing
+
+    override fun onCreate() {
+        super.onCreate()
+        if (!serviceScope.isActive) {
+            serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        }
+        coordinator = createCoordinator()
+        ServiceDiagnostics.log("CREATED", "SDK=${Build.VERSION.SDK_INT}")
+    }
 
     override fun onServiceConnected() {
         super.onServiceConnected()
+        if (!serviceScope.isActive) {
+            serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            coordinator = createCoordinator()
+        } else if (!::coordinator.isInitialized) {
+            coordinator = createCoordinator()
+        }
+        coordinator.resetTransientState("onServiceConnected")
+        lastLoggedTraceKey = ""
+        lastContentEventMs = 0L
         instance = this
-        ServiceDiagnostics.log("CONNECTED (SDK ${android.os.Build.VERSION.SDK_INT})")
+        ServiceDiagnostics.log("CONNECTED", "SDK=${Build.VERSION.SDK_INT}")
+        updateProviderDiagnostics()
         loadRegisteredCommands()
         loadBlacklist()
         Log.i(TAG, "TextReplaceService connected")
     }
 
-    // 1. Gboard & Composing Region Normalization + Trigger Matching
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        if (event == null || isReplacing) return
+        if (event == null || !::coordinator.isInitialized) return
+
         val eventType = event.eventType
         if (eventType != AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED &&
             eventType != AccessibilityEvent.TYPE_VIEW_TEXT_SELECTION_CHANGED &&
@@ -87,104 +137,148 @@ class TextReplaceService : AccessibilityService() {
         }
 
         val eventPackageName: String = event.packageName?.toString() ?: ""
-        if (eventPackageName == applicationContext.packageName) return
+        if (!allowSelfPackageForTesting && eventPackageName == applicationContext.packageName) return
 
-        // On Xiaomi/MIUI/HyperOS + Gboard with flagRetrieveInteractiveWindows,
-        // rootInActiveWindow can point to the IME window instead of the app's EditText.
-        // Prefer event.source for text/selection events, then search across application windows.
+        // Throttle noisy TYPE_WINDOW_CONTENT_CHANGED events and drop known system/launcher churn
+        // before walking all interactive windows on the main thread.
+        if (eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) {
+            if (eventPackageName in SYSTEM_NOISE_PACKAGES) return
+            val nowMs = SystemClock.elapsedRealtime()
+            if (nowMs - lastContentEventMs < CONTENT_CHANGED_MIN_INTERVAL_MS) return
+            lastContentEventMs = nowMs
+        }
+
         val focusedNode: AccessibilityNodeInfo = resolveTargetNode(event) ?: run {
             if (eventType == AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED) {
-                ServiceDiagnostics.log("SKIP no-node pkg=$eventPackageName")
+                ServiceDiagnostics.logTrace("SKIP no-node pkg=$eventPackageName")
             }
             return
         }
 
-        // Attribute and blacklist-check against the focused input node's actual package
-        // (not the event's package, which may be the keyboard or systemui on content-changed events).
-        val packageName: String = focusedNode.packageName?.toString()?.takeIf { it.isNotEmpty() }
-            ?: eventPackageName
-        if (packageName == applicationContext.packageName) return
-        if (packageName.isNotEmpty() && isBlacklisted(packageName)) return
+        try {
+            // Ensure fresh node text from the accessibility tree (avoids MIUI/WhatsApp stale cache).
+            runCatching { focusedNode.refresh() }
 
-        if (focusedNode.isPassword) {
-            return
-        }
-
-        val eventText = event.text?.takeIf { it.isNotEmpty() }?.joinToString("")
-        val nodeText = focusedNode.text?.takeIf { it.isNotEmpty() }
-
-        // Prefer event.text on TYPE_VIEW_TEXT_CHANGED (always fresh for the EditText),
-        // while also checking nodeText as a second candidate.
-        val candidates: List<CharSequence?> = if (eventType == AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED) {
-            listOf(eventText, nodeText)
-        } else {
-            listOf(nodeText, eventText)
-        }
-
-        val primaryClean = candidates.firstNotNullOfOrNull { raw ->
-            raw?.let { TriggerEngine.normalizeInput(it) }?.takeIf { it.isNotEmpty() }
-        } ?: return
-
-        // Log concise diagnostic breadcrumb when text changes (avoids flooding on identical content events)
-        if (eventType == AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED ||
-            eventType == AccessibilityEvent.TYPE_VIEW_TEXT_SELECTION_CHANGED
-        ) {
-            val tail = primaryClean.takeLast(18)
-            val key = "$packageName|$tail"
-            if (key != lastLoggedTail) {
-                lastLoggedTail = key
-                val typeTag = if (eventType == AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED) "TXT" else "SEL"
-                ServiceDiagnostics.log("$typeTag pkg=$packageName len=${primaryClean.length} tail=\"$tail\"")
+            val packageName: String = focusedNode.packageName?.toString()?.takeIf { it.isNotEmpty() }
+                ?: eventPackageName
+            if (!allowSelfPackageForTesting && packageName == applicationContext.packageName) return
+            if (packageName.isNotEmpty() && isBlacklisted(packageName)) {
+                return
             }
+
+            if (focusedNode.isPassword) {
+                return
+            }
+
+            if (!isEditableNode(focusedNode)) {
+                return
+            }
+
+            val isShowingHint = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && focusedNode.isShowingHintText
+            val rawNodeText: CharSequence? = if (isShowingHint) "" else focusedNode.text
+            val nodeText: CharSequence? = rawNodeText?.takeIf { it.isNotEmpty() }
+            val eventText: CharSequence? = event.text?.takeIf { it.isNotEmpty() }?.joinToString("")
+
+            // Prefer event.text on TYPE_VIEW_TEXT_CHANGED (always fresh for the EditText).
+            // On selection / window-content events, the refreshed nodeText is authoritative:
+            // never fall back to stale event.text when the live node has text or is showing hint.
+            val candidates: List<CharSequence?> =
+                if (eventType == AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED) {
+                    listOf(eventText, nodeText)
+                } else {
+                    when {
+                        isShowingHint -> return
+                        rawNodeText != null -> listOf(nodeText)
+                        else -> listOf(eventText)
+                    }
+                }
+
+            val primaryClean = candidates.firstNotNullOfOrNull { raw ->
+                raw?.let { TriggerEngine.normalizeInput(it) }?.takeIf { it.isNotEmpty() }
+            } ?: return
+
+            if (eventType == AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED ||
+                eventType == AccessibilityEvent.TYPE_VIEW_TEXT_SELECTION_CHANGED
+            ) {
+                val tail = primaryClean.takeLast(18)
+                val key = "$packageName|$tail"
+                if (key != lastLoggedTraceKey) {
+                    lastLoggedTraceKey = key
+                    val typeTag = if (eventType == AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED) "TXT" else "SEL"
+                    ServiceDiagnostics.logTrace("$typeTag pkg=$packageName len=${primaryClean.length} tail=\"$tail\"")
+                }
+            }
+
+            val port = AccessibilityTextFieldPort(
+                expectedPackage = packageName,
+                fallbackNode = AccessibilityNodeInfo.obtain(focusedNode)
+            )
+            val dispatched = coordinator.onTextCandidates(candidates, port)
+            if (!dispatched) {
+                port.releaseFallbackNode()
+            }
+        } finally {
+            recycleSafely(focusedNode)
         }
+    }
 
-        val triggers = registeredTriggers
-        val match = TriggerEngine.matchBestCandidate(candidates, triggers) ?: return
-        val (cleanString, matchedTrigger) = match
-
-        // Same text already failed once: wait until the user edits it before retrying.
-        // Any different text clears the guard, so retyping the same command retries.
-        val failed = lastFailedText
-        if (failed != null) {
-            if (cleanString == failed) return
-            lastFailedText = null
+    override fun onInterrupt() {
+        Log.w(TAG, "TextReplaceService interrupted")
+        if (::coordinator.isInitialized) {
+            coordinator.resetTransientState("onInterrupt")
         }
+        ServiceDiagnostics.log("INTERRUPTED", "reset transient locks")
+    }
 
-        isReplacing = true
-
-        // 4. Extract content and execute API call & atomic swap
-        val textToProcess = TriggerEngine.extractPayload(cleanString, matchedTrigger)
-        ServiceDiagnostics.log("MATCH $matchedTrigger pkg=$packageName payloadLen=${textToProcess.length}")
-
-        // ?undo is handled locally: restore the text from before the last AI rewrite.
-        if (TriggerEngine.isUndoTrigger(matchedTrigger)) {
-            performUndo(focusedNode, textToProcess)
-            return
+    override fun onUnbind(intent: Intent?): Boolean {
+        Log.w(TAG, "TextReplaceService unbound by OS")
+        if (::coordinator.isInitialized) {
+            coordinator.resetTransientState("onUnbind")
         }
-
-        // Non-AI static snippets expand literally in-place with no API call.
-        val literalBody = getStaticSnippetForTrigger(matchedTrigger)
-        if (literalBody != null) {
-            performStaticReplacement(focusedNode, cleanString, matchedTrigger, literalBody)
-            return
+        if (instance === this) {
+            instance = null
         }
+        ServiceDiagnostics.log("UNBOUND", "OS unbound service")
+        return super.onUnbind(intent)
+    }
 
-        if (textToProcess.isEmpty()) {
-            isReplacing = false
-            return
+    override fun onDestroy() {
+        super.onDestroy()
+        if (::coordinator.isInitialized) {
+            coordinator.resetTransientState("onDestroy")
         }
+        serviceScope.cancel()
+        if (instance === this) {
+            instance = null
+        }
+        ServiceDiagnostics.log("DESTROYED", "service destroyed")
+        Log.i(TAG, "TextReplaceService destroyed")
+    }
 
-        // 3. Visual Toast on UI Thread: split-second confirmation
-        showToast("TextFix: Running $matchedTrigger...", Toast.LENGTH_SHORT)
+    private fun createCoordinator(): ReplacementCoordinator =
+        ReplacementCoordinator(
+            scope = serviceScope,
+            clientProvider = { resolveActiveClient() },
+            clockMs = { SystemClock.elapsedRealtime() },
+            mainDispatcher = Dispatchers.Main.immediate
+        )
 
-        executeReplacement(focusedNode, cleanString, textToProcess, matchedTrigger)
+    private fun resolveActiveClient(): TextTransformClient? {
+        testClientOverride?.let { return it }
+        return (application as? SwiftSlateApp)?.container?.aiProviderClient
+    }
+
+    private fun updateProviderDiagnostics() {
+        val container = (application as? SwiftSlateApp)?.container ?: return
+        val provider = container.keyManager.getActiveProvider()
+        val keyCount = container.keyManager.getKeys(provider).size
+        val summary = if (keyCount == 0) "${provider.name}(built-in)" else "${provider.name}($keyCount keys)"
+        ServiceDiagnostics.updateHealth { it.copy(providerSummary = summary) }
     }
 
     /**
      * Resolve the editable input node for [event].
-     * Prefers [AccessibilityEvent.getSource] on direct text/selection events, then falls back
-     * to [findFocusedInputNode] across active and application windows (critical on Xiaomi/HyperOS
-     * where rootInActiveWindow can return the IME window instead of the host app).
+     * Strictly requires an editable node (never returns message bubbles, labels, or suggestion chips).
      */
     private fun resolveTargetNode(event: AccessibilityEvent): AccessibilityNodeInfo? {
         val isDirectTextEvent = event.eventType == AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED ||
@@ -192,253 +286,296 @@ class TextReplaceService : AccessibilityService() {
 
         if (isDirectTextEvent) {
             val source = event.source
-            if (source != null && (source.isEditable || !source.text.isNullOrEmpty())) {
-                return source
+            if (source != null) {
+                if (isEditableNode(source)) {
+                    return source
+                }
+                recycleSafely(source)
             }
         }
 
-        return findFocusedInputNode() ?: event.source
+        return findFocusedEditableNode()
     }
 
     /**
-     * Locate the currently focused input node across [rootInActiveWindow] and all
-     * interactive application windows.
+     * Locate the currently focused editable input node across [rootInActiveWindow] and all
+     * interactive application windows (critical on Xiaomi/HyperOS + Gboard where
+     * `rootInActiveWindow` can point to the IME window instead of the host app).
      */
-    private fun findFocusedInputNode(): AccessibilityNodeInfo? {
-        rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.let { node ->
-            if (node.isEditable) return node
+    private fun findFocusedEditableNode(preferredPackage: String? = null): AccessibilityNodeInfo? {
+        val activeRoot = rootInActiveWindow
+        if (activeRoot != null) {
+            val activeFocused = activeRoot.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+            recycleSafely(activeRoot)
+            if (activeFocused != null) {
+                if (isEditableNode(activeFocused) && matchesPackageIfSpecified(activeFocused, preferredPackage)) {
+                    return activeFocused
+                }
+                recycleSafely(activeFocused)
+            }
         }
 
         try {
             val allWindows = windows ?: emptyList()
-            // Prefer TYPE_APPLICATION windows over IME/system overlays
             val ordered = allWindows.sortedBy {
                 if (it.type == AccessibilityWindowInfo.TYPE_APPLICATION) 0 else 1
             }
             for (window in ordered) {
-                val focused = window.root?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-                if (focused != null && focused.isEditable) {
-                    return focused
+                val root = window.root ?: continue
+                val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                recycleSafely(root)
+                if (focused != null) {
+                    if (isEditableNode(focused) && matchesPackageIfSpecified(focused, preferredPackage)) {
+                        return focused
+                    }
+                    recycleSafely(focused)
                 }
             }
         } catch (e: Exception) {
             Log.w(TAG, "Window search for FOCUS_INPUT failed", e)
         }
 
-        return rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        return null
     }
 
-    /**
-     * Restore the text that was in the field before the most recent AI rewrite
-     * of that same text. Only fires if the field still holds the AI result
-     * (minus the "?undo" suffix), so it never clobbers unrelated text or another
-     * app's field. Repeated ?undo walks back through chained rewrites.
-     * Runs on the main thread (called from onAccessibilityEvent).
-     */
-    private fun performUndo(node: AccessibilityNodeInfo, currentText: String) {
-        try {
-            val original = undoHistory.popMatching(currentText)
-            if (original != null) {
-                replaceFocusedText(node, original)
-                showToast("TextFix: Undone", Toast.LENGTH_SHORT)
-            } else {
-                // Nothing to restore for this text: just drop the "?undo" suffix.
-                replaceFocusedText(node, currentText)
-                showToast("TextFix: Nothing to undo", Toast.LENGTH_SHORT)
-            }
-        } catch (e: Exception) {
-            Log.e(TAG, "Undo failed", e)
-        } finally {
-            mainHandler.postDelayed({ isReplacing = false }, 500)
+    private fun isEditableNode(node: AccessibilityNodeInfo): Boolean {
+        if (node.isEditable) return true
+        val cls = node.className?.toString() ?: return false
+        return cls.contains("EditText", ignoreCase = true)
+    }
+
+    private fun matchesPackageIfSpecified(node: AccessibilityNodeInfo, expectedPackage: String?): Boolean {
+        if (expectedPackage.isNullOrEmpty()) return true
+        val nodePkg = node.packageName?.toString()
+        return nodePkg.isNullOrEmpty() || nodePkg == expectedPackage
+    }
+
+    private fun recycleSafely(node: AccessibilityNodeInfo?) {
+        if (node == null) return
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            @Suppress("DEPRECATION")
+            runCatching { node.recycle() }
         }
     }
 
-    /**
-     * Expand a non-AI static snippet literally in-place without calling any LLM.
-     * Preserves any text typed before the trigger and records an undo entry.
-     */
-    private fun performStaticReplacement(
-        node: AccessibilityNodeInfo,
-        cleanString: String,
-        matchedTrigger: String,
-        literalBody: String
-    ) {
-        try {
-            val (original, expanded) = TriggerEngine.expandStaticSnippet(cleanString, matchedTrigger, literalBody)
-            replaceFocusedText(node, expanded)
-            undoHistory.record(original = original, result = expanded)
-        } catch (e: Exception) {
-            Log.e(TAG, "Static snippet replacement failed for '$matchedTrigger'", e)
-        } finally {
-            mainHandler.postDelayed({ isReplacing = false }, 500)
-        }
-    }
-
-    // 4. Execute API & Atomic Swap
-    // All LLM traffic goes through the shared AiProviderClient so the service gets the
-    // system guardrail, generationConfig, the user's selected provider/keys, and
-    // round-robin failover. With no user keys it falls back to the built-in Gemini key.
-    private fun executeReplacement(
-        node: AccessibilityNodeInfo,
-        sourceText: String,
-        textToProcess: String,
-        trigger: String
-    ) {
-        serviceScope.launch {
-            val startMs = android.os.SystemClock.elapsedRealtime()
-            try {
-                val client = (application as? SwiftSlateApp)?.container?.aiProviderClient
-                    ?: throw IllegalStateException("App container unavailable")
-                val instruction = getInstructionForTrigger(trigger)
-
-                when (val result = client.transform(textToProcess, instruction)) {
-                    is AiResult.Success -> {
-                        lastFailedText = null
-                        val newText = result.text.trim()
-                        val elapsedMs = android.os.SystemClock.elapsedRealtime() - startMs
-                        ServiceDiagnostics.log("API_OK $trigger ${elapsedMs}ms len=${newText.length}")
-                        withContext(Dispatchers.Main) {
-                            replaceFocusedText(node, newText)
-                        }
-                        undoHistory.record(original = textToProcess, result = newText)
-                    }
-                    is AiResult.Error -> {
-                        lastFailedText = sourceText
-                        val elapsedMs = android.os.SystemClock.elapsedRealtime() - startMs
-                        ServiceDiagnostics.log("API_ERR $trigger ${elapsedMs}ms (code=${result.code}): ${result.message}")
-                        Log.e(TAG, "AI error for trigger '$trigger': ${result.message}")
-                        showToast("TextFix: ${result.message}", Toast.LENGTH_LONG)
-                    }
-                    is AiResult.NoKeysConfigured -> {
-                        lastFailedText = sourceText
-                        ServiceDiagnostics.log("API_NO_KEYS $trigger")
-                        showToast("TextFix: No API key configured", Toast.LENGTH_LONG)
-                    }
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                lastFailedText = sourceText
-                val elapsedMs = android.os.SystemClock.elapsedRealtime() - startMs
-                ServiceDiagnostics.log("EXEC_ERR $trigger ${elapsedMs}ms: ${e.javaClass.simpleName}: ${e.message}")
-                Log.e(TAG, "Execution error for trigger '$trigger'", e)
-                showToast("TextFix: ${e.message ?: "Failed"}", Toast.LENGTH_SHORT)
-            } finally {
-                mainHandler.postDelayed({ isReplacing = false }, 500)
-            }
-        }
-    }
-
-    /**
-     * Replace the whole content of the currently focused field in one action.
-     * Re-fetches the focused node because the original reference may be stale
-     * after the network round-trip. Falls back to clipboard + paste.
-     * Must be called on the main thread.
-     */
-    private fun replaceFocusedText(originalNode: AccessibilityNodeInfo, newText: String) {
-        val target: AccessibilityNodeInfo = findFocusedInputNode() ?: originalNode
-        val args = Bundle().apply {
-            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, newText)
-        }
-        val replaced = target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
-
-        if (replaced) {
-            ServiceDiagnostics.log("SET_TEXT ok len=${newText.length}")
-        } else {
-            try {
-                val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                clipboard.setPrimaryClip(ClipData.newPlainText("textfix", newText))
-                val pasted = target.performAction(AccessibilityNodeInfo.ACTION_PASTE)
-                ServiceDiagnostics.log("SET_TEXT fail -> PASTE=$pasted")
-            } catch (e: Exception) {
-                ServiceDiagnostics.log("PASTE_ERR: ${e.javaClass.simpleName}: ${e.message}")
-                Log.e(TAG, "Clipboard fallback failed", e)
-            }
-        }
-    }
-
-    private fun showToast(message: String, duration: Int) {
+    private fun showToastOnMain(message: String, longDuration: Boolean) {
         mainHandler.post {
+            val duration = if (longDuration) Toast.LENGTH_LONG else Toast.LENGTH_SHORT
             Toast.makeText(applicationContext, message, duration).show()
         }
     }
 
-    override fun onInterrupt() {
-        Log.w(TAG, "TextReplaceService interrupted")
-    }
+    /**
+     * Live [TextFieldPort] backed by Android's AccessibilityNodeInfo + ClipboardManager.
+     */
+    private inner class AccessibilityTextFieldPort(
+        private val expectedPackage: String,
+        private var fallbackNode: AccessibilityNodeInfo?
+    ) : TextFieldPort {
 
-    override fun onDestroy() {
-        super.onDestroy()
-        serviceScope.cancel()
-        instance = null
-        ServiceDiagnostics.log("DESTROYED")
-        Log.i(TAG, "TextReplaceService destroyed")
-    }
+        override val packageName: String = expectedPackage
 
-    private fun getInstructionForTrigger(trigger: String): String {
-        val clean = trigger.trim().lowercase()
-        return commandMap[clean]
-            ?: commandMap[clean.trimStart('?', '/')]
-            ?: commandMap["?" + clean.trimStart('?', '/')]
-            ?: "Improve and rewrite the provided text clearly and concisely. Output ONLY the final text without quotes, markdown, or explanations."
-    }
-
-    private fun getStaticSnippetForTrigger(trigger: String): String? {
-        val clean = trigger.trim().lowercase()
-        return staticSnippetMap[clean]
-            ?: staticSnippetMap[clean.trimStart('?', '/')]
-            ?: staticSnippetMap["?" + clean.trimStart('?', '/')]
-    }
-
-    // 2. Robust Trigger Matching: Load standard triggers + dynamic database & JSON triggers
-    private fun loadRegisteredCommands() {
-        commandMap.clear()
-        staticSnippetMap.clear()
-        val triggerSet = mutableSetOf<String>()
-
-        fun register(rawTrigger: String, bodyOrInstruction: String, isAi: Boolean = true) {
-            val clean = rawTrigger.trim()
-            if (clean.isEmpty()) return
-            val lower = clean.lowercase()
-            val noPrefix = lower.trimStart('?', '/')
-            if (noPrefix.isEmpty()) return
-            val withQuestion = "?$noPrefix"
-
-            val targetMap = if (isAi) commandMap else staticSnippetMap
-            val otherMap = if (isAi) staticSnippetMap else commandMap
-
-            // Lookup map stays lenient so "fix", "?fix" and "/fix" all resolve cleanly.
-            targetMap[lower] = bodyOrInstruction
-            targetMap[noPrefix] = bodyOrInstruction
-            targetMap[withQuestion] = bodyOrInstruction
-
-            // Prevent stale entries if a trigger switched between AI and literal snippet.
-            otherMap.remove(lower)
-            otherMap.remove(noPrefix)
-            otherMap.remove(withQuestion)
-
-            // Matchable triggers MUST carry a prefix. Registering the bare word
-            // (e.g. "en", "ft", "red", "fix") made ordinary words like "seen",
-            // "left", "covered", "prefix" fire AI rewrites while typing.
-            triggerSet.addAll(TriggerEngine.prefixedForms(clean))
+        fun releaseFallbackNode() {
+            val node = fallbackNode
+            fallbackNode = null
+            recycleSafely(node)
         }
 
-        // Standard defaults
-        val standardTriggers = listOf("?fix", "?imp", "?opt", "?polish", "?human", "?undo", "?formal", "?short")
-        register("?fix", "Fix grammar, spelling, typos, and punctuation errors. Maintain the original sentence structure and tone as closely as possible without rewriting it completely. Output ONLY the final corrected text without quotes, introductions, or filler.")
-        register("?imp", "Rewrite the text to significantly improve clarity, flow, coherence, and vocabulary. Elevate the writing to be smoother and more engaging while strictly preserving the original meaning and core tone. Output ONLY the final improved text without quotes, introductions, or filler.")
-        register("?opt", "Rewrite the provided text into a clear, concise, and highly effective AI prompt. Improve directness and precision without adding unnecessary length, complex frameworks, or extra fluff. Ensure the original intent is preserved but optimized for the best possible AI response. Output ONLY the final text without quotes, introductions, or filler.")
-        register("?polish", "Make the writing smoother and more professional without changing the intended message. Output ONLY the final text. Do not include explanations, notes, introductions, markdown, quotation marks, or code fences unless explicitly requested.")
-        register("?human", "Rewrite the text to sound naturally human, casual, and authentic. Eliminate all robotic AI clichés, unnecessary filler phrases, and repetitive structures. Output ONLY the final humanized text without quotes, introductions, or filler.")
-        register("?formal", "Rewrite in a formal, professional tone while preserving the original meaning. Output ONLY the final text. Do not include explanations, notes, introductions, markdown, quotation marks, or code fences unless explicitly requested.")
-        register("?short", "Rewrite to be more concise while preserving all important information, tone, intent, and key details. Do not omit essential context. Output ONLY the final text. Do not include explanations, notes, introductions, markdown, quotation marks, or code fences unless explicitly requested.")
-        register("?undo", "Undo the previous text change.")
-        register("?op", "Rewrite the provided text into a clear, concise, and highly effective AI prompt. Improve directness and precision without adding unnecessary length, complex frameworks, or extra fluff. Ensure the original intent is preserved but optimized for the best possible AI response. Output ONLY the final text without quotes, introductions, or filler.")
-        register("?hum", "Rewrite the text to sound naturally human, casual, and authentic. Eliminate all robotic AI clichés, unnecessary filler phrases, and repetitive structures. Output ONLY the final humanized text without quotes, introductions, or filler.")
+        private fun acquireFreshTarget(): Pair<AccessibilityNodeInfo, Boolean>? {
+            val fresh = findFocusedEditableNode(preferredPackage = expectedPackage)
+            if (fresh != null) {
+                runCatching { fresh.refresh() }
+                return fresh to true
+            }
+            val fallback = fallbackNode ?: return null
+            runCatching { fallback.refresh() }
+            if (!isEditableNode(fallback) || !matchesPackageIfSpecified(fallback, expectedPackage)) {
+                return null
+            }
+            return fallback to false
+        }
+
+        override fun readCurrentTextIfSameTarget(): CharSequence? {
+            val (target, shouldRecycle) = acquireFreshTarget() ?: return null
+            return try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && target.isShowingHintText) {
+                    ""
+                } else {
+                    target.text
+                }
+            } finally {
+                if (shouldRecycle) recycleSafely(target)
+            }
+        }
+
+        override fun setTextAndMoveCursorToEnd(newText: String): Boolean {
+            val (target, shouldRecycle) = acquireFreshTarget() ?: return false
+            return try {
+                val args = Bundle().apply {
+                    putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, newText)
+                }
+                val replaced = target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+                if (replaced) {
+                    moveCursorToEnd(target, newText.length)
+                }
+                replaced
+            } catch (e: Exception) {
+                ServiceDiagnostics.log("SET_TEXT_ERR", "${e.javaClass.simpleName}: ${e.message}")
+                Log.e(TAG, "ACTION_SET_TEXT failed", e)
+                false
+            } finally {
+                if (shouldRecycle) recycleSafely(target)
+            }
+        }
+
+        override fun replaceViaClipboardFallback(newText: String): Boolean {
+            val (target, shouldRecycle) = acquireFreshTarget() ?: return false
+            return try {
+                val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                val previousClip: ClipData? = runCatching {
+                    if (clipboard.hasPrimaryClip()) clipboard.primaryClip else null
+                }.getOrNull()
+
+                // Select all existing text first so ACTION_PASTE replaces instead of appending.
+                val currentLen = target.text?.length ?: 0
+                if (currentLen > 0) {
+                    val selectAllArgs = Bundle().apply {
+                        putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, 0)
+                        putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, currentLen)
+                    }
+                    target.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, selectAllArgs)
+                }
+
+                clipboard.setPrimaryClip(ClipData.newPlainText("textfix", newText))
+                val pasted = target.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+                if (pasted) {
+                    moveCursorToEnd(target, newText.length)
+                }
+
+                // Restore prior clipboard text after target app finishes reading paste payload.
+                if (previousClip != null) {
+                    mainHandler.postDelayed({
+                        runCatching { clipboard.setPrimaryClip(previousClip) }
+                    }, CLIPBOARD_RESTORE_DELAY_MS)
+                }
+                pasted
+            } catch (e: Exception) {
+                ServiceDiagnostics.log("PASTE_ERR", "${e.javaClass.simpleName}: ${e.message}")
+                Log.e(TAG, "Clipboard fallback failed", e)
+                false
+            } finally {
+                if (shouldRecycle) recycleSafely(target)
+            }
+        }
+
+        override fun copyToClipboard(label: String, text: String): Boolean {
+            return try {
+                val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                clipboard.setPrimaryClip(ClipData.newPlainText(label, text))
+                true
+            } catch (e: Exception) {
+                Log.e(TAG, "copyToClipboard failed", e)
+                false
+            }
+        }
+
+        override fun showToast(message: String, longDuration: Boolean) {
+            showToastOnMain(message, longDuration)
+        }
+
+        override fun onComplete() {
+            releaseFallbackNode()
+        }
+
+        private fun moveCursorToEnd(target: AccessibilityNodeInfo, endIndex: Int) {
+            val selArgs = Bundle().apply {
+                putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, endIndex)
+                putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, endIndex)
+            }
+            target.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, selArgs)
+        }
+    }
+
+    /**
+     * Build an immutable [CommandRegistry] snapshot from built-in defaults, [AiCommand],
+     * `TextFix_commands.json`, and Room DB user snippets, then swap atomically.
+     */
+    private fun loadRegisteredCommands() {
+        val generation = commandLoadGeneration.incrementAndGet()
+        val baseBuilder = buildBaseCommandRegistryBuilder()
+        val baseSnapshot = baseBuilder.build()
+
+        if (::coordinator.isInitialized) {
+            coordinator.updateRegistry(baseSnapshot)
+        }
+        ServiceDiagnostics.log(
+            "COMMANDS_READY",
+            "total=${baseSnapshot.sortedTriggers.size} ai=${baseSnapshot.aiTriggerCount} static=${baseSnapshot.staticTriggerCount}"
+        )
+
+        // Overlay user-customized snippets/commands from Room DB asynchronously and swap atomically.
+        serviceScope.launch {
+            try {
+                val app: SwiftSlateApp? = application as? SwiftSlateApp
+                val snippets: List<SnippetEntity>? =
+                    app?.container?.snippetRepository?.getAllSnippets()
+
+                if (commandLoadGeneration.get() != generation) return@launch
+
+                val mergedBuilder = buildBaseCommandRegistryBuilder()
+                snippets?.forEach { snippet ->
+                    mergedBuilder.register(
+                        rawTrigger = snippet.trigger,
+                        bodyOrInstruction = snippet.body,
+                        isAi = snippet.isAi,
+                        fromDatabase = true
+                    )
+                }
+                val mergedSnapshot = mergedBuilder.build()
+
+                if (commandLoadGeneration.get() == generation && ::coordinator.isInitialized) {
+                    coordinator.updateRegistry(mergedSnapshot)
+                    ServiceDiagnostics.log(
+                        "DB_SYNCED",
+                        "total=${mergedSnapshot.sortedTriggers.size} ai=${mergedSnapshot.aiTriggerCount} static=${mergedSnapshot.staticTriggerCount}"
+                    )
+                }
+            } catch (e: Exception) {
+                ServiceDiagnostics.log("DB_ERR", "${e.javaClass.simpleName}: ${e.message?.take(60)}")
+                Log.w(TAG, "Failed loading snippets from DB", e)
+            }
+        }
+    }
+
+    private fun buildBaseCommandRegistryBuilder(): CommandRegistry.Builder {
+        val builder = CommandRegistry.Builder()
+
+        // Local built-in commands (?undo, ?redo, ?cut)
+        builder.registerLocalTriggers("?undo", "/undo", "?redo", "/redo", "?cut", "/cut")
+
+        // Short aliases & standard defaults
+        builder.register(
+            "?short",
+            "Rewrite to be more concise while preserving all important information, tone, intent, and key details. Do not omit essential context. Output ONLY the final text. Do not include explanations, notes, introductions, markdown, quotation marks, or code fences unless explicitly requested.",
+            isAi = true,
+            isBuiltInAi = true
+        )
+        builder.register(
+            "?op",
+            "Rewrite the provided text into a clear, concise, and highly effective AI prompt. Improve directness and precision without adding unnecessary length, complex frameworks, or extra fluff. Ensure the original intent is preserved but optimized for the best possible AI response. Output ONLY the final text without quotes, introductions, or filler.",
+            isAi = true,
+            isBuiltInAi = true
+        )
+        builder.register(
+            "?hum",
+            "Rewrite the text to sound naturally human, casual, and authentic. Eliminate all robotic AI clichés, unnecessary filler phrases, and repetitive structures. Output ONLY the final humanized text without quotes, introductions, or filler.",
+            isAi = true,
+            isBuiltInAi = true
+        )
 
         // 1. Built-in AiCommand enum triggers
         for (cmd in AiCommand.entries) {
-            register(cmd.trigger, cmd.instruction)
+            builder.register(cmd.trigger, cmd.instruction, isAi = true, isBuiltInAi = true)
         }
 
         // 2. Direct load from TextFix_commands.json asset
@@ -450,46 +587,21 @@ class TextReplaceService : AccessibilityService() {
                 val trigger = obj.getString("trigger").trim()
                 val prompt = obj.getString("prompt").trim()
                 val isAi = obj.optString("type", "AI").equals("AI", ignoreCase = true)
-                register(trigger, prompt, isAi = isAi)
+                builder.register(trigger, prompt, isAi = isAi, isBuiltInAi = isAi)
             }
-            Log.d(TAG, "Loaded commands from JSON asset: ${commandMap.size}")
         } catch (e: Exception) {
             Log.w(TAG, "Could not load TextFix_commands.json asset", e)
         }
 
-        // Combine standard triggers + dynamic triggers sorted by length descending (atomic snapshot swap)
-        registeredTriggers = TriggerEngine.sortTriggers(standardTriggers + triggerSet)
-        ServiceDiagnostics.log("COMMANDS_READY count=${registeredTriggers.size}")
-
-        // 3. User-customized snippets/commands from Room DB
-        val baseTriggers = (standardTriggers + triggerSet).toMutableSet()
-        thread(start = true) {
-            try {
-                val app: SwiftSlateApp? = application as? SwiftSlateApp
-                val snippets: List<SnippetEntity>? = runBlocking {
-                    app?.container?.snippetRepository?.getAllSnippets()
-                }
-                snippets?.forEach { snippet ->
-                    register(snippet.trigger, snippet.body, isAi = snippet.isAi)
-                    baseTriggers.addAll(TriggerEngine.prefixedForms(snippet.trigger))
-                }
-                registeredTriggers = TriggerEngine.sortTriggers(baseTriggers)
-                ServiceDiagnostics.log("DB_SYNCED total=${registeredTriggers.size}")
-                Log.d(TAG, "Total registered triggers: ${registeredTriggers.size}")
-            } catch (e: Exception) {
-                ServiceDiagnostics.log("DB_ERR: ${e.message?.take(40)}")
-                Log.w(TAG, "Failed loading snippets from DB", e)
-            }
-        }
+        return builder
     }
 
     private fun loadBlacklist() {
-        thread(start = true) {
+        serviceScope.launch {
             try {
                 val app: SwiftSlateApp? = application as? SwiftSlateApp
-                val packages: List<String>? = runBlocking {
+                val packages: List<String>? =
                     app?.container?.blacklistRepository?.getAllPackageNames()
-                }
                 if (packages != null) {
                     synchronized(blacklistedPackages) {
                         blacklistedPackages.clear()
@@ -509,6 +621,7 @@ class TextReplaceService : AccessibilityService() {
     }
 
     fun refreshCommands() {
+        updateProviderDiagnostics()
         loadRegisteredCommands()
     }
 

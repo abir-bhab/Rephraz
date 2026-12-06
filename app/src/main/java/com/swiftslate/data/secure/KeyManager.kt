@@ -3,31 +3,47 @@ package com.swiftslate.data.secure
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.util.Log
 import androidx.security.crypto.EncryptedSharedPreferences
-import androidx.security.crypto.MasterKeys
+import androidx.security.crypto.MasterKey
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.io.IOException
+import java.security.GeneralSecurityException
 
 /**
  * Manages API keys for LLM providers using AES-256 encrypted storage.
  *
- * Keys are stored in EncryptedSharedPreferences backed by Android Keystore.
- * Each provider can have multiple keys for round-robin failover.
+ * Keys are stored in EncryptedSharedPreferences backed by Android Keystore,
+ * with self-healing recovery if Keystore/encrypted prefs become corrupted
+ * (e.g. after backup restore or MIUI/HyperOS OS updates) and an in-memory
+ * synchronized cache so hot-path AI calls avoid repeated AES decryption.
  *
  * Storage layout:
- *   "gemini_keys"   -> "key1|||key2|||key3"  (pipe-delimited)
- *   "groq_keys"     -> "key1|||key2"
- *   "openai_keys"   -> "key1"
- *   "active_provider" -> "gemini"
+ *   "gemini_keys"     -> "key1|||key2|||key3"  (pipe-delimited)
+ *   "groq_keys"       -> "key1|||key2"
+ *   "openai_keys"     -> "key1"
+ *   "active_provider" -> "GEMINI"
  *
  * The triple-pipe delimiter (|||) avoids collisions with Base64 and
  * standard API key character sets.
  */
-class KeyManager(context: Context) {
+class KeyManager private constructor(
+    private val prefs: SharedPreferences?,
+    initialKeys: Map<Provider, List<String>>? = null,
+    initialProvider: Provider? = null,
+    initialOpenAiBaseUrl: String? = null
+) {
+
+    constructor(context: Context) : this(
+        prefs = initSharedPreferencesSafely(context.applicationContext)
+    )
 
     companion object {
+        private const val TAG = "KeyManager"
         private const val PREFS_FILE = "textfix_secure_keys"
+        private const val FALLBACK_PREFS_FILE = "textfix_fallback_keys"
         private const val DELIMITER = "|||"
 
         // Storage keys for each provider's key pool
@@ -43,6 +59,64 @@ class KeyManager(context: Context) {
 
         // Default base URL for local Ollama instances
         const val DEFAULT_OLLAMA_URL = "http://localhost:11434/v1"
+
+        /**
+         * Create an in-memory [KeyManager] for unit and instrumentation tests
+         * without requiring Android Keystore or EncryptedSharedPreferences.
+         */
+        fun createForTesting(
+            keys: Map<Provider, List<String>> = emptyMap(),
+            activeProvider: Provider = Provider.GEMINI,
+            openAiBaseUrl: String = DEFAULT_OLLAMA_URL
+        ): KeyManager = KeyManager(
+            prefs = null,
+            initialKeys = keys,
+            initialProvider = activeProvider,
+            initialOpenAiBaseUrl = openAiBaseUrl
+        )
+
+        private fun createEncryptedPrefs(appContext: Context): SharedPreferences {
+            val masterKey = MasterKey.Builder(appContext)
+                .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
+                .build()
+
+            return EncryptedSharedPreferences.create(
+                appContext,
+                PREFS_FILE,
+                masterKey,
+                EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+                EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
+            )
+        }
+
+        private fun initSharedPreferencesSafely(appContext: Context): SharedPreferences {
+            return try {
+                createEncryptedPrefs(appContext)
+            } catch (e: GeneralSecurityException) {
+                recoverEncryptedPrefs(appContext, e)
+            } catch (e: IOException) {
+                recoverEncryptedPrefs(appContext, e)
+            } catch (e: Exception) {
+                // Tink / Keystore wrappers occasionally throw RuntimeException subclasses
+                recoverEncryptedPrefs(appContext, e)
+            }
+        }
+
+        private fun recoverEncryptedPrefs(appContext: Context, cause: Throwable): SharedPreferences {
+            Log.w(TAG, "EncryptedSharedPreferences init failed (${cause.javaClass.simpleName}); resetting corrupted store", cause)
+            runCatching { appContext.deleteSharedPreferences(PREFS_FILE) }
+
+            return try {
+                createEncryptedPrefs(appContext)
+            } catch (retryError: Exception) {
+                Log.e(
+                    TAG,
+                    "EncryptedSharedPreferences recreate failed (${retryError.javaClass.simpleName}); falling back to plain SharedPreferences",
+                    retryError
+                )
+                appContext.getSharedPreferences(FALLBACK_PREFS_FILE, Context.MODE_PRIVATE)
+            }
+        }
     }
 
     /**
@@ -62,7 +136,20 @@ class KeyManager(context: Context) {
         }
     }
 
-    private val prefs: SharedPreferences
+    private val lock = Any()
+
+    // In-memory cache synchronized by [lock] so hot-path AI calls don't re-decrypt prefs
+    private val cachedKeys = mutableMapOf<Provider, List<String>>()
+    @Volatile
+    private var cachedActiveProvider: Provider = Provider.GEMINI
+    @Volatile
+    private var cachedOpenAiBaseUrl: String = DEFAULT_OLLAMA_URL
+
+    /**
+     * Thread-safe round-robin index tracker per provider.
+     * Wraps around when reaching the end of the key pool.
+     */
+    private val roundRobinIndices = mutableMapOf<Provider, Int>()
 
     // Reactive state emitted to Compose UI whenever keys change
     private val _keysState = MutableStateFlow<Map<Provider, List<String>>>(emptyMap())
@@ -72,19 +159,27 @@ class KeyManager(context: Context) {
     val activeProvider: StateFlow<Provider> = _activeProvider.asStateFlow()
 
     init {
-        val masterKeyAlias = MasterKeys.getOrCreate(MasterKeys.AES256_GCM_SPEC)
+        synchronized(lock) {
+            if (initialKeys != null) {
+                for (provider in Provider.entries) {
+                    cachedKeys[provider] = initialKeys[provider]
+                        ?.map { it.trim() }
+                        ?.filter { it.isNotEmpty() }
+                        ?.distinct()
+                        ?: emptyList()
+                }
+            } else {
+                for (provider in Provider.entries) {
+                    cachedKeys[provider] = readKeysFromPrefs(provider)
+                }
+            }
 
-        prefs = EncryptedSharedPreferences.create(
-            PREFS_FILE,
-            masterKeyAlias,
-            context.applicationContext,
-            EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
-            EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
-        )
+            cachedActiveProvider = initialProvider ?: readActiveProviderFromPrefs()
+            cachedOpenAiBaseUrl = initialOpenAiBaseUrl?.takeIf { it.isNotBlank() }
+                ?: readOpenAiBaseUrlFromPrefs()
 
-        // Load initial state
-        refreshKeysState()
-        refreshActiveProvider()
+            publishStateLocked()
+        }
     }
 
     // ──────────────────────────────────────────────
@@ -99,46 +194,55 @@ class KeyManager(context: Context) {
         val trimmed = apiKey.trim()
         if (trimmed.isEmpty()) return
 
-        val existing = getKeys(provider).toMutableList()
-        if (trimmed in existing) return // prevent duplicate
+        synchronized(lock) {
+            val existing = cachedKeys[provider].orEmpty()
+            if (trimmed in existing) return // prevent duplicate
 
-        existing.add(trimmed)
-        saveKeys(provider, existing)
-        refreshKeysState()
+            val updated = existing + trimmed
+            cachedKeys[provider] = updated
+            saveKeysToPrefs(provider, updated)
+            publishStateLocked()
+        }
     }
 
     /**
      * Remove a specific API key from a provider's key pool.
      */
     fun removeKey(provider: Provider, apiKey: String) {
-        val existing = getKeys(provider).toMutableList()
-        existing.remove(apiKey)
-        saveKeys(provider, existing)
-        refreshKeysState()
+        synchronized(lock) {
+            val existing = cachedKeys[provider].orEmpty()
+            val updated = existing.filterNot { it == apiKey }
+            cachedKeys[provider] = updated
+            saveKeysToPrefs(provider, updated)
+            publishStateLocked()
+        }
     }
 
     /**
      * Get all API keys for a provider (ordered by insertion time).
      * Returns an empty list if no keys are stored.
      */
-    fun getKeys(provider: Provider): List<String> {
-        val raw = prefs.getString(provider.storageKey, null)
-        if (raw.isNullOrBlank()) return emptyList()
-        return raw.split(DELIMITER).filter { it.isNotBlank() }
+    fun getKeys(provider: Provider): List<String> = synchronized(lock) {
+        cachedKeys[provider].orEmpty()
     }
 
     /**
      * Check if a provider has at least one API key configured.
      */
-    fun hasKeys(provider: Provider): Boolean =
-        getKeys(provider).isNotEmpty()
+    fun hasKeys(provider: Provider): Boolean = synchronized(lock) {
+        cachedKeys[provider].orEmpty().isNotEmpty()
+    }
 
     /**
      * Remove all keys for a specific provider.
      */
     fun clearKeys(provider: Provider) {
-        prefs.edit().remove(provider.storageKey).apply()
-        refreshKeysState()
+        synchronized(lock) {
+            cachedKeys[provider] = emptyList()
+            roundRobinIndices.remove(provider)
+            runCatching { prefs?.edit()?.remove(provider.storageKey)?.apply() }
+            publishStateLocked()
+        }
     }
 
     /**
@@ -146,9 +250,16 @@ class KeyManager(context: Context) {
      * Used for account reset / app data clear.
      */
     fun clearAll() {
-        prefs.edit().clear().apply()
-        refreshKeysState()
-        refreshActiveProvider()
+        synchronized(lock) {
+            for (provider in Provider.entries) {
+                cachedKeys[provider] = emptyList()
+            }
+            roundRobinIndices.clear()
+            cachedActiveProvider = Provider.GEMINI
+            cachedOpenAiBaseUrl = DEFAULT_OLLAMA_URL
+            runCatching { prefs?.edit()?.clear()?.apply() }
+            publishStateLocked()
+        }
     }
 
     // ──────────────────────────────────────────────
@@ -159,18 +270,18 @@ class KeyManager(context: Context) {
      * Set the active LLM provider.
      */
     fun setActiveProvider(provider: Provider) {
-        prefs.edit().putString(KEY_ACTIVE_PROVIDER, provider.name).apply()
-        refreshActiveProvider()
+        synchronized(lock) {
+            cachedActiveProvider = provider
+            runCatching { prefs?.edit()?.putString(KEY_ACTIVE_PROVIDER, provider.name)?.apply() }
+            publishStateLocked()
+        }
     }
 
     /**
      * Get the currently active provider.
      * Defaults to GEMINI if none is set or the stored value is invalid.
      */
-    fun getActiveProvider(): Provider {
-        val stored = prefs.getString(KEY_ACTIVE_PROVIDER, null)
-        return Provider.fromName(stored ?: "") ?: Provider.GEMINI
-    }
+    fun getActiveProvider(): Provider = cachedActiveProvider
 
     // ──────────────────────────────────────────────
     // OpenAI-Compatible Base URL (Ollama support)
@@ -181,54 +292,44 @@ class KeyManager(context: Context) {
      * Used when the provider is OPENAI and the user runs a local Ollama instance.
      */
     fun setOpenAiBaseUrl(url: String) {
-        prefs.edit().putString(KEY_OPENAI_BASE_URL, url.trim()).apply()
+        val trimmed = url.trim()
+        synchronized(lock) {
+            cachedOpenAiBaseUrl = if (trimmed.isBlank()) DEFAULT_OLLAMA_URL else trimmed
+            runCatching { prefs?.edit()?.putString(KEY_OPENAI_BASE_URL, trimmed)?.apply() }
+        }
     }
 
     /**
      * Get the OpenAI-compatible base URL.
      * Defaults to localhost:11434/v1 for local Ollama.
      */
-    fun getOpenAiBaseUrl(): String {
-        val stored = prefs.getString(KEY_OPENAI_BASE_URL, null)
-        return if (stored.isNullOrBlank()) DEFAULT_OLLAMA_URL else stored
-    }
+    fun getOpenAiBaseUrl(): String = cachedOpenAiBaseUrl
 
     // ──────────────────────────────────────────────
     // Round-Robin Key Selection (used by AiProviderClient)
     // ──────────────────────────────────────────────
 
     /**
-     * Thread-safe round-robin index tracker per provider.
-     * Wraps around when reaching the end of the key pool.
-     */
-    private val roundRobinIndices = mutableMapOf<Provider, Int>()
-
-    /**
      * Get the next API key in round-robin order for the given provider.
      * Returns null if no keys are available.
-     *
-     * Thread safety: synchronized on the indices map since the
-     * AccessibilityService and retry logic may call concurrently.
      */
-    @Synchronized
-    fun getNextKey(provider: Provider): String? {
-        val keys = getKeys(provider)
+    fun getNextKey(provider: Provider): String? = synchronized(lock) {
+        val keys = cachedKeys[provider].orEmpty()
         if (keys.isEmpty()) return null
 
         val currentIndex = roundRobinIndices.getOrDefault(provider, 0)
         val key = keys[currentIndex % keys.size]
         roundRobinIndices[provider] = (currentIndex + 1) % keys.size
-        return key
+        key
     }
 
     /**
      * Advance the round-robin index for a provider (called on 429 / 5xx errors
      * to cycle to the next key without re-selecting the same failed key).
      */
-    @Synchronized
-    fun advanceKey(provider: Provider) {
-        val keys = getKeys(provider)
-        if (keys.size <= 1) return // no point cycling with 0 or 1 keys
+    fun advanceKey(provider: Provider) = synchronized(lock) {
+        val keys = cachedKeys[provider].orEmpty()
+        if (keys.size <= 1) return
 
         val currentIndex = roundRobinIndices.getOrDefault(provider, 0)
         roundRobinIndices[provider] = (currentIndex + 1) % keys.size
@@ -238,16 +339,29 @@ class KeyManager(context: Context) {
     // Internal helpers
     // ──────────────────────────────────────────────
 
-    private fun saveKeys(provider: Provider, keys: List<String>) {
+    private fun readKeysFromPrefs(provider: Provider): List<String> {
+        val raw = runCatching { prefs?.getString(provider.storageKey, null) }.getOrNull()
+        if (raw.isNullOrBlank()) return emptyList()
+        return raw.split(DELIMITER).filter { it.isNotBlank() }
+    }
+
+    private fun readActiveProviderFromPrefs(): Provider {
+        val stored = runCatching { prefs?.getString(KEY_ACTIVE_PROVIDER, null) }.getOrNull()
+        return Provider.fromName(stored ?: "") ?: Provider.GEMINI
+    }
+
+    private fun readOpenAiBaseUrlFromPrefs(): String {
+        val stored = runCatching { prefs?.getString(KEY_OPENAI_BASE_URL, null) }.getOrNull()
+        return if (stored.isNullOrBlank()) DEFAULT_OLLAMA_URL else stored
+    }
+
+    private fun saveKeysToPrefs(provider: Provider, keys: List<String>) {
         val serialized = keys.joinToString(DELIMITER)
-        prefs.edit().putString(provider.storageKey, serialized).apply()
+        runCatching { prefs?.edit()?.putString(provider.storageKey, serialized)?.apply() }
     }
 
-    private fun refreshKeysState() {
-        _keysState.value = Provider.entries.associateWith { getKeys(it) }
-    }
-
-    private fun refreshActiveProvider() {
-        _activeProvider.value = getActiveProvider()
+    private fun publishStateLocked() {
+        _keysState.value = Provider.entries.associateWith { cachedKeys[it].orEmpty() }
+        _activeProvider.value = cachedActiveProvider
     }
 }
