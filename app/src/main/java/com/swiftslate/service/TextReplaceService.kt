@@ -174,16 +174,23 @@ class TextReplaceService : AccessibilityService() {
                 return
             }
 
-            val eventText = event.text?.takeIf { it.isNotEmpty() }?.joinToString("")
-            val nodeText = focusedNode.text?.takeIf { it.isNotEmpty() }
+            val isShowingHint = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && focusedNode.isShowingHintText
+            val rawNodeText: CharSequence? = if (isShowingHint) "" else focusedNode.text
+            val nodeText: CharSequence? = rawNodeText?.takeIf { it.isNotEmpty() }
+            val eventText: CharSequence? = event.text?.takeIf { it.isNotEmpty() }?.joinToString("")
 
-            // Prefer event.text on TYPE_VIEW_TEXT_CHANGED (always fresh for the EditText),
-            // while checking nodeText first for selection / content-changed events.
+            // Prefer event.text on TYPE_VIEW_TEXT_CHANGED (always fresh for the EditText).
+            // On selection / window-content events, the refreshed nodeText is authoritative:
+            // never fall back to stale event.text when the live node has text or is showing hint.
             val candidates: List<CharSequence?> =
                 if (eventType == AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED) {
                     listOf(eventText, nodeText)
                 } else {
-                    listOf(nodeText, eventText)
+                    when {
+                        isShowingHint -> return
+                        rawNodeText != null -> listOf(nodeText)
+                        else -> listOf(eventText)
+                    }
                 }
 
             val primaryClean = candidates.firstNotNullOfOrNull { raw ->
@@ -391,7 +398,11 @@ class TextReplaceService : AccessibilityService() {
         override fun readCurrentTextIfSameTarget(): CharSequence? {
             val (target, shouldRecycle) = acquireFreshTarget() ?: return null
             return try {
-                target.text
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && target.isShowingHintText) {
+                    ""
+                } else {
+                    target.text
+                }
             } finally {
                 if (shouldRecycle) recycleSafely(target)
             }
