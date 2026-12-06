@@ -192,6 +192,10 @@ enum class AiCommand(
         trigger = "?slgn",
         instruction = "Rewrite the text to sound like a natural chat message between friends. Use modern casual texting shorthand, abbreviations, and informal internet phrasing. Keep the tone completely relaxed and authentic. Output ONLY the final text without quotes or filler."
     ),
+    SLANG(
+        trigger = "?slang",
+        instruction = "Rewrite the text to sound like a natural chat message between friends. Use modern casual texting shorthand, abbreviations, and informal internet phrasing. Keep the tone completely relaxed and authentic. Output ONLY the final text without quotes or filler."
+    ),
     ROAST(
         trigger = "?roast",
         instruction = "Generate a sharp, witty, and deeply sarcastic comeback or roast responding to the provided text. Keep it lighthearted and safe for friendly banter, but highly clever and funny. Output ONLY the final roast text without quotes."

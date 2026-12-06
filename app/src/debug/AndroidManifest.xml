@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <application
+        android:networkSecurityConfig="@xml/network_security_config">
+
+        <!-- Debug-only test harness activity for AccessibilityService emulator stress tests -->
+        <activity
+            android:name="com.swiftslate.debug.TestEditorActivity"
+            android:exported="true"
+            android:windowSoftInputMode="stateHidden|adjustResize" />
+
+    </application>
+
+</manifest>

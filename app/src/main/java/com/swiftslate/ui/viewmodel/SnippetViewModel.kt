@@ -123,6 +123,10 @@ class SnippetViewModel(private val repository: SnippetRepository) : ViewModel() 
         _formState.value = _formState.value.copy(label = value)
     }
 
+    fun updateIsAi(value: Boolean) {
+        _formState.value = _formState.value.copy(isAi = value)
+    }
+
     fun clearToast() {
         _toastMessage.value = null
     }

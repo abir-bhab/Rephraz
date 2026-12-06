@@ -2,31 +2,57 @@
 package com.swiftslate.service
 
 /**
- * Pure-Kotlin trigger normalization, suffix matching, static snippet expansion,
- * and bounded undo history used by [TextReplaceService].
+ * Pure-Kotlin trigger normalization, trailing-space & word-boundary matching,
+ * static snippet expansion, immutable command registry, bounded undo/redo history,
+ * and structured diagnostics used by [TextReplaceService].
  *
  * Kept free of Android framework dependencies so core text-replacement logic
  * can be verified directly with JVM unit tests.
  */
 object TriggerEngine {
 
-    /**
-     * Strip IME composing artifacts (zero-width spaces, non-breaking spaces)
-     * and trailing whitespace prior to suffix trigger matching.
-     */
-    fun normalizeInput(raw: CharSequence): String =
-        raw.toString()
-            .replace("\u200B", "")
-            .replace("\u00A0", " ")
-            .trimEnd()
+    private val DELIMITER_CHARS = charArrayOf(' ', '\n', '\t')
 
     /**
-     * Normalize text for undo comparison (strips invisible IME artifacts and trims both ends).
+     * Strip invisible IME composing artifacts (zero-width spaces, BOM, joiners)
+     * and normalize non-breaking spaces (\u00A0) into standard ASCII spaces
+     * WITHOUT trimming trailing whitespace.
+     */
+    fun stripInvisibleChars(raw: CharSequence): String =
+        raw.toString()
+            .replace("\u200B", "")
+            .replace("\uFEFF", "")
+            .replace("\u200C", "")
+            .replace("\u200D", "")
+            .replace("\u00A0", " ")
+
+    /**
+     * Returns true iff [raw] ends with an explicit trigger delimiter whitespace
+     * (' ', '\u00A0', '\n', or '\t') after stripping invisible IME artifacts.
+     *
+     * Requiring a trailing delimiter guarantees commands never fire mid-word
+     * (preventing prefix collisions like ?red vs ?redo, ?hum vs ?human,
+     * ?op vs ?opt, ?short vs ?shorten) and matches the UX of typing a command
+     * followed by Space.
+     */
+    fun hasTrailingDelimiter(raw: CharSequence): Boolean {
+        val cleaned = stripInvisibleChars(raw)
+        if (cleaned.isEmpty()) return false
+        return cleaned.last() in DELIMITER_CHARS
+    }
+
+    /**
+     * Strip IME composing artifacts (zero-width spaces, non-breaking spaces)
+     * and trailing whitespace.
+     */
+    fun normalizeInput(raw: CharSequence): String =
+        stripInvisibleChars(raw).trimEnd()
+
+    /**
+     * Normalize text for undo/redo comparison (strips invisible IME artifacts and trims both ends).
      */
     fun normalizeForCompare(text: String): String =
-        text.replace("\u200B", "")
-            .replace("\u00A0", " ")
-            .trim()
+        stripInvisibleChars(text).trim()
 
     /**
      * Return the canonical prefixed trigger forms for registration.
@@ -48,25 +74,53 @@ object TriggerEngine {
 
     /**
      * Sort distinct triggers by length descending so longer triggers (e.g. ?shorten)
-     * always match before shorter prefixes (e.g. ?short).
+     * always evaluate before shorter prefixes (e.g. ?short).
      */
     fun sortTriggers(triggers: Iterable<String>): List<String> =
         triggers.distinct().sortedByDescending { it.length }
 
     /**
      * Find the first trigger in [sortedTriggers] that matches the end of [cleanString]
-     * (case-insensitive).
+     * (case-insensitive) AND is preceded by start-of-string or whitespace (word boundary).
+     *
+     * Note: [cleanString] is already trimmed of trailing whitespace. For live typing events,
+     * prefer [matchTriggerWithDelimiter] or [matchBestCandidate] which also require an
+     * explicit trailing whitespace delimiter.
      */
     fun matchSuffixTrigger(cleanString: String, sortedTriggers: List<String>): String? {
         if (cleanString.isEmpty()) return null
         return sortedTriggers.firstOrNull { trigger ->
-            cleanString.endsWith(trigger, ignoreCase = true)
+            if (!cleanString.endsWith(trigger, ignoreCase = true)) {
+                false
+            } else {
+                val beforeIndex = cleanString.length - trigger.length
+                beforeIndex == 0 || cleanString[beforeIndex - 1].isWhitespace()
+            }
         }
     }
 
     /**
-     * Evaluate multiple normalized text candidates (e.g. from event.text and focusedNode.text)
-     * and return the first (cleanString, matchedTrigger) pair that matches a registered trigger.
+     * Match a registered trigger ONLY when [raw] ends with an explicit trailing delimiter
+     * (' ', '\u00A0', '\n', '\t') and the token immediately preceding trailing whitespace
+     * is a registered trigger preceded by start-of-string or whitespace.
+     *
+     * @return Pair of (cleanStringWithoutTrailingWhitespace, matchedTrigger) or null.
+     */
+    fun matchTriggerWithDelimiter(
+        raw: CharSequence,
+        sortedTriggers: List<String>
+    ): Pair<String, String>? {
+        if (!hasTrailingDelimiter(raw)) return null
+        val clean = normalizeInput(raw)
+        if (clean.isEmpty()) return null
+        val matched = matchSuffixTrigger(clean, sortedTriggers) ?: return null
+        return clean to matched
+    }
+
+    /**
+     * Evaluate multiple raw text candidates (e.g. from event.text and focusedNode.text)
+     * and return the first (cleanString, matchedTrigger) pair that matches a registered
+     * trigger followed by an explicit trailing delimiter.
      */
     fun matchBestCandidate(
         rawCandidates: List<CharSequence?>,
@@ -74,11 +128,9 @@ object TriggerEngine {
     ): Pair<String, String>? {
         for (raw in rawCandidates) {
             if (raw.isNullOrEmpty()) continue
-            val clean = normalizeInput(raw)
-            if (clean.isEmpty()) continue
-            val matched = matchSuffixTrigger(clean, sortedTriggers)
+            val matched = matchTriggerWithDelimiter(raw, sortedTriggers)
             if (matched != null) {
-                return clean to matched
+                return matched
             }
         }
         return null
@@ -114,35 +166,214 @@ object TriggerEngine {
      */
     fun isUndoTrigger(trigger: String): Boolean =
         trigger.trim().trimStart('?', '/').equals("undo", ignoreCase = true)
+
+    /**
+     * Returns true if [trigger] is the local redo command (?redo / /redo).
+     */
+    fun isRedoTrigger(trigger: String): Boolean =
+        trigger.trim().trimStart('?', '/').equals("redo", ignoreCase = true)
+
+    /**
+     * Returns true if [trigger] is the local cut command (?cut / /cut).
+     */
+    fun isCutTrigger(trigger: String): Boolean =
+        trigger.trim().trimStart('?', '/').equals("cut", ignoreCase = true)
+
+    /**
+     * Returns true if [trigger] is handled locally without an AI API call.
+     */
+    fun isLocalTrigger(trigger: String): Boolean =
+        isUndoTrigger(trigger) || isRedoTrigger(trigger) || isCutTrigger(trigger)
+
+    /**
+     * Strip stray wrapping quotes or double periods from AI prompts.
+     */
+    fun sanitizePrompt(rawPrompt: String): String {
+        var cleaned = rawPrompt.trim()
+        if (cleaned.startsWith("\"")) {
+            cleaned = cleaned.substring(1)
+        }
+        if (cleaned.endsWith("\"")) {
+            cleaned = cleaned.substring(0, cleaned.length - 1)
+        }
+        if (cleaned.endsWith("..")) {
+            cleaned = cleaned.substring(0, cleaned.length - 1)
+        }
+        return cleaned.trim()
+    }
 }
 
 /**
- * Thread-safe bounded stack of recent (original -> replaced) text transformations.
- * Supports multi-step undo when the field still matches the recorded result.
+ * Immutable, thread-safe command registry snapshot.
+ * Built completely off-path via [Builder] and swapped atomically via a single @Volatile reference
+ * so readers never see a partially cleared or mutating map.
+ */
+class CommandRegistry private constructor(
+    private val aiInstructions: Map<String, String>,
+    private val staticSnippets: Map<String, String>,
+    val sortedTriggers: List<String>,
+    val aiTriggerCount: Int,
+    val staticTriggerCount: Int
+) {
+    companion object {
+        const val DEFAULT_FALLBACK_INSTRUCTION =
+            "Improve and rewrite the provided text clearly and concisely. Output ONLY the final text without quotes, markdown, or explanations."
+
+        val EMPTY = CommandRegistry(
+            aiInstructions = emptyMap(),
+            staticSnippets = emptyMap(),
+            sortedTriggers = emptyList(),
+            aiTriggerCount = 0,
+            staticTriggerCount = 0
+        )
+    }
+
+    fun getInstruction(trigger: String): String {
+        val clean = trigger.trim().lowercase()
+        val noPrefix = clean.trimStart('?', '/')
+        return aiInstructions[clean]
+            ?: aiInstructions[noPrefix]
+            ?: aiInstructions["?$noPrefix"]
+            ?: DEFAULT_FALLBACK_INSTRUCTION
+    }
+
+    fun getStaticSnippet(trigger: String): String? {
+        val clean = trigger.trim().lowercase()
+        val noPrefix = clean.trimStart('?', '/')
+        return staticSnippets[clean]
+            ?: staticSnippets[noPrefix]
+            ?: staticSnippets["?$noPrefix"]
+    }
+
+    fun containsTrigger(trigger: String): Boolean {
+        val clean = trigger.trim().lowercase()
+        return sortedTriggers.any { it.equals(clean, ignoreCase = true) }
+    }
+
+    class Builder {
+        private val aiMap = LinkedHashMap<String, String>()
+        private val staticMap = LinkedHashMap<String, String>()
+        private val triggerSet = LinkedHashSet<String>()
+        private val builtInAiNormalized = HashSet<String>()
+        private val aiCanonicalTriggers = HashSet<String>()
+        private val staticCanonicalTriggers = HashSet<String>()
+
+        /**
+         * Register a command or snippet into this builder.
+         *
+         * @param isBuiltInAi Marks this trigger as a built-in AI command.
+         * @param fromDatabase When true, prevents corrupted legacy DB rows (where a built-in AI
+         *   command had `is_ai = 0`) from downgrading an AI command into a static snippet that
+         *   would paste the prompt text into the user's input field.
+         */
+        fun register(
+            rawTrigger: String,
+            bodyOrInstruction: String,
+            isAi: Boolean = true,
+            isBuiltInAi: Boolean = false,
+            fromDatabase: Boolean = false
+        ): Builder {
+            val clean = rawTrigger.trim()
+            if (clean.isEmpty()) return this
+            val lower = clean.lowercase()
+            val noPrefix = lower.trimStart('?', '/')
+            if (noPrefix.isEmpty()) return this
+            val withQuestion = "?$noPrefix"
+
+            if (isBuiltInAi && isAi) {
+                builtInAiNormalized.add(noPrefix)
+            }
+
+            // Never allow a local command (?undo/?redo/?cut) to be overwritten as a static snippet
+            if (TriggerEngine.isLocalTrigger(withQuestion)) {
+                triggerSet.addAll(TriggerEngine.prefixedForms(clean))
+                return this
+            }
+
+            // Guard against legacy corrupted DB rows where a built-in AI prompt was stored with is_ai = 0
+            val effectiveIsAi = if (fromDatabase && !isAi && noPrefix in builtInAiNormalized) {
+                ServiceDiagnostics.log("DB_GUARD", "Blocked static downgrade of built-in AI trigger $withQuestion")
+                true
+            } else {
+                isAi
+            }
+
+            val value = if (effectiveIsAi) {
+                TriggerEngine.sanitizePrompt(bodyOrInstruction)
+            } else {
+                bodyOrInstruction
+            }
+
+            val targetMap = if (effectiveIsAi) aiMap else staticMap
+            val otherMap = if (effectiveIsAi) staticMap else aiMap
+
+            targetMap[lower] = value
+            targetMap[noPrefix] = value
+            targetMap[withQuestion] = value
+
+            otherMap.remove(lower)
+            otherMap.remove(noPrefix)
+            otherMap.remove(withQuestion)
+
+            if (effectiveIsAi) {
+                aiCanonicalTriggers.add(withQuestion)
+                staticCanonicalTriggers.remove(withQuestion)
+            } else {
+                staticCanonicalTriggers.add(withQuestion)
+                aiCanonicalTriggers.remove(withQuestion)
+            }
+
+            triggerSet.addAll(TriggerEngine.prefixedForms(clean))
+            return this
+        }
+
+        fun registerLocalTriggers(vararg triggers: String): Builder {
+            for (trigger in triggers) {
+                triggerSet.addAll(TriggerEngine.prefixedForms(trigger))
+            }
+            return this
+        }
+
+        fun build(): CommandRegistry = CommandRegistry(
+            aiInstructions = aiMap.toMap(),
+            staticSnippets = staticMap.toMap(),
+            sortedTriggers = TriggerEngine.sortTriggers(triggerSet),
+            aiTriggerCount = aiCanonicalTriggers.size,
+            staticTriggerCount = staticCanonicalTriggers.size
+        )
+    }
+}
+
+/**
+ * Thread-safe bounded undo/redo stack of recent (original -> replaced) text transformations.
+ * Supports multi-step undo (?undo) and redo (?redo) when the field matches the recorded state.
+ * Recording any new transformation clears the redo stack.
  */
 class UndoHistory(private val maxEntries: Int = 10) {
 
     private data class Entry(val original: String, val result: String)
 
-    private val stack: java.util.ArrayDeque<Entry> = java.util.ArrayDeque()
+    private val undoStack: java.util.ArrayDeque<Entry> = java.util.ArrayDeque()
+    private val redoStack: java.util.ArrayDeque<Entry> = java.util.ArrayDeque()
 
     fun record(original: String, result: String) {
-        synchronized(stack) {
-            stack.addLast(Entry(original = original, result = result))
-            while (stack.size > maxEntries) {
-                stack.removeFirst()
+        synchronized(this) {
+            undoStack.addLast(Entry(original = original, result = result))
+            while (undoStack.size > maxEntries) {
+                undoStack.removeFirst()
             }
+            redoStack.clear()
         }
     }
 
     /**
-     * Find and remove the most recent entry whose [Entry.result] matches [currentText]
-     * (after IME normalization), returning the original text to restore, or null if none.
+     * Find and remove the most recent undo entry whose [Entry.result] matches [currentText]
+     * (after IME normalization), move it to the redo stack, and return the original text.
      */
     fun popMatching(currentText: String): String? {
         val current = TriggerEngine.normalizeForCompare(currentText)
-        return synchronized(stack) {
-            val iter = stack.descendingIterator()
+        return synchronized(this) {
+            val iter = undoStack.descendingIterator()
             var found: Entry? = null
             while (iter.hasNext()) {
                 val candidate = iter.next()
@@ -152,40 +383,213 @@ class UndoHistory(private val maxEntries: Int = 10) {
                     break
                 }
             }
+            if (found != null) {
+                redoStack.addLast(found)
+                while (redoStack.size > maxEntries) {
+                    redoStack.removeFirst()
+                }
+            }
             found?.original
+        }
+    }
+
+    /**
+     * Find and remove the most recent redo entry whose [Entry.original] matches [currentText]
+     * (after IME normalization), move it back onto the undo stack, and return the result text.
+     */
+    fun popRedoMatching(currentText: String): String? {
+        val current = TriggerEngine.normalizeForCompare(currentText)
+        return synchronized(this) {
+            val iter = redoStack.descendingIterator()
+            var found: Entry? = null
+            while (iter.hasNext()) {
+                val candidate = iter.next()
+                if (TriggerEngine.normalizeForCompare(candidate.original) == current) {
+                    found = candidate
+                    iter.remove()
+                    break
+                }
+            }
+            if (found != null) {
+                undoStack.addLast(found)
+                while (undoStack.size > maxEntries) {
+                    undoStack.removeFirst()
+                }
+            }
+            found?.result
+        }
+    }
+
+    fun undoDepth(): Int = synchronized(this) { undoStack.size }
+
+    fun redoDepth(): Int = synchronized(this) { redoStack.size }
+
+    fun clear() {
+        synchronized(this) {
+            undoStack.clear()
+            redoStack.clear()
         }
     }
 }
 
 /**
- * Lightweight, thread-safe ring buffer of recent accessibility/trigger events
- * for on-device debugging (especially when OEM ROMs suppress background Toasts).
+ * Structured, thread-safe diagnostics buffer for one-screenshot on-device troubleshooting.
+ *
+ * Keeps high-signal milestone/error logs separate from noisy keystroke traces so
+ * rapid typing never evicts API errors, timeouts, watchdog resets, or lifecycle transitions.
  * Kept in memory only; never persisted or transmitted.
  */
 object ServiceDiagnostics {
-    private const val MAX_ENTRIES = 40
-    private val entries: java.util.ArrayDeque<String> = java.util.ArrayDeque()
-    private val timeFormat = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US)
+
+    data class HealthSnapshot(
+        val serviceState: String = "NOT_STARTED",
+        val isReplacing: Boolean = false,
+        val replacingSinceMs: Long = 0L,
+        val aiCommandCount: Int = 0,
+        val staticSnippetCount: Int = 0,
+        val successCount: Int = 0,
+        val errorCount: Int = 0,
+        val timeoutCount: Int = 0,
+        val watchdogResetCount: Int = 0,
+        val netResetCount: Int = 0,
+        val undoDepth: Int = 0,
+        val redoDepth: Int = 0,
+        val lastTrigger: String? = null,
+        val lastPackage: String? = null,
+        val lastDropReason: String? = null,
+        val providerSummary: String = "GEMINI"
+    ) {
+        fun formatOneLine(nowMs: Long = System.currentTimeMillis()): String {
+            val repStr = if (isReplacing && replacingSinceMs > 0L) {
+                val ageMs = (nowMs - replacingSinceMs).coerceAtLeast(0L)
+                "YES(${ageMs}ms)"
+            } else {
+                "no"
+            }
+            val dropStr = lastDropReason?.let { " | drop=$it" } ?: ""
+            return "state=$serviceState | replacing=$repStr | cmds=$aiCommandCount AI/$staticSnippetCount static\n" +
+                "ok=$successCount err=$errorCount timeout=$timeoutCount wd=$watchdogResetCount netRst=$netResetCount | undo=$undoDepth redo=$redoDepth | $providerSummary$dropStr"
+        }
+    }
+
+    private const val MAX_MILESTONES = 120
+    private const val MAX_TRACES = 12
+    private val milestones: java.util.ArrayDeque<String> = java.util.ArrayDeque()
+    private val traces: java.util.ArrayDeque<String> = java.util.ArrayDeque()
+    private val timeFormat = java.text.SimpleDateFormat("HH:mm:ss.SSS", java.util.Locale.US)
+
+    @Volatile
+    private var health: HealthSnapshot = HealthSnapshot()
+
+    fun log(tag: String, detail: String) {
+        val message = if (detail.isBlank()) tag else "$tag $detail"
+        when (tag) {
+            "NET_RESET" -> updateHealth { it.copy(netResetCount = it.netResetCount + 1) }
+            "WATCHDOG_RESET" -> updateHealth { it.copy(watchdogResetCount = it.watchdogResetCount + 1) }
+            "API_TIMEOUT" -> updateHealth {
+                it.copy(timeoutCount = it.timeoutCount + 1, errorCount = it.errorCount + 1)
+            }
+            "API_OK" -> updateHealth { it.copy(successCount = it.successCount + 1, lastDropReason = null) }
+            "API_ERR", "EXEC_ERR" -> updateHealth { it.copy(errorCount = it.errorCount + 1) }
+            "CONNECTED", "UNBOUND", "INTERRUPTED", "DESTROYED", "OS_KILLED_DETECTED" ->
+                updateHealth { it.copy(serviceState = tag) }
+            "SKIP_COOLDOWN", "SKIP_REPLACING", "SKIP_BLACKLIST", "SKIP_EMPTY", "SKIP_CHANGED" ->
+                updateHealth { it.copy(lastDropReason = "$tag:$detail".take(48)) }
+        }
+        log(message)
+    }
 
     fun log(message: String) {
-        val timestamp = synchronized(timeFormat) {
-            timeFormat.format(java.util.Date())
-        }
-        synchronized(entries) {
-            entries.addLast("[$timestamp] $message")
-            while (entries.size > MAX_ENTRIES) {
-                entries.removeFirst()
+        val timestamp = formatNow()
+        synchronized(milestones) {
+            milestones.addLast("[$timestamp] $message")
+            while (milestones.size > MAX_MILESTONES) {
+                milestones.removeFirst()
             }
         }
     }
 
-    fun snapshot(): List<String> = synchronized(entries) {
-        entries.toList().asReversed()
+    /**
+     * Record a high-frequency input trace (TXT/SEL) in a dedicated rolling buffer so it
+     * never evicts milestone/error entries from [snapshot].
+     */
+    fun logTrace(message: String) {
+        val timestamp = formatNow()
+        synchronized(traces) {
+            traces.addLast("[$timestamp] $message")
+            while (traces.size > MAX_TRACES) {
+                traces.removeFirst()
+            }
+        }
+    }
+
+    fun updateHealth(transform: (HealthSnapshot) -> HealthSnapshot) {
+        synchronized(this) {
+            health = transform(health)
+        }
+    }
+
+    fun healthSnapshot(): HealthSnapshot = health
+
+    /**
+     * Return milestone & error entries newest-first.
+     */
+    fun snapshot(): List<String> = synchronized(milestones) {
+        milestones.toList().asReversed()
+    }
+
+    /**
+     * Return recent keystroke traces newest-first.
+     */
+    fun traceSnapshot(): List<String> = synchronized(traces) {
+        traces.toList().asReversed()
+    }
+
+    /**
+     * Full single-copy diagnostic report combining health header, milestones, and recent traces.
+     */
+    fun exportReport(): String {
+        val header = healthSnapshot().formatOneLine()
+        val milestoneLines = snapshot()
+        val traceLines = traceSnapshot()
+        return buildString {
+            appendLine("=== TextFix Live Diagnostics ===")
+            appendLine(header)
+            appendLine("--- Milestones (${milestoneLines.size}) ---")
+            if (milestoneLines.isEmpty()) {
+                appendLine("(none)")
+            } else {
+                milestoneLines.forEach { appendLine(it) }
+            }
+            if (traceLines.isNotEmpty()) {
+                appendLine("--- Recent Input Traces (${traceLines.size}) ---")
+                traceLines.forEach { appendLine(it) }
+            }
+        }.trimEnd()
     }
 
     fun clear() {
-        synchronized(entries) {
-            entries.clear()
+        synchronized(milestones) { milestones.clear() }
+        synchronized(traces) { traces.clear() }
+        synchronized(this) {
+            health = health.copy(
+                successCount = 0,
+                errorCount = 0,
+                timeoutCount = 0,
+                watchdogResetCount = 0,
+                netResetCount = 0,
+                lastDropReason = null
+            )
         }
+    }
+
+    fun resetAll() {
+        synchronized(milestones) { milestones.clear() }
+        synchronized(traces) { traces.clear() }
+        synchronized(this) { health = HealthSnapshot() }
+    }
+
+    private fun formatNow(): String = synchronized(timeFormat) {
+        timeFormat.format(java.util.Date())
     }
 }
