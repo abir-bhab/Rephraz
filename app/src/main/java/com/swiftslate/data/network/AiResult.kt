@@ -18,9 +18,14 @@ sealed class AiResult {
     /**
      * The request failed after exhausting all retry attempts and key rotations.
      * @param message A human-readable error description for logging/debugging.
-     * @param code Optional HTTP status code from the last failed attempt.
+     * @param code Optional HTTP status code from the last failed attempt (0 for network/timeout).
+     * @param isTimeout True when the failure was caused by a socket or call timeout.
      */
-    data class Error(val message: String, val code: Int? = null) : AiResult()
+    data class Error(
+        val message: String,
+        val code: Int? = null,
+        val isTimeout: Boolean = false
+    ) : AiResult()
 
     /**
      * No API keys are configured for the active provider.

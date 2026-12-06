@@ -174,10 +174,38 @@ fun SnippetManagerScreen(
                         shape = RoundedCornerShape(12.dp)
                     )
                     
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "AI Command",
+                                style = MaterialTheme.typography.bodyMedium
+                            )
+                            Text(
+                                text = if (formState.isAi) {
+                                    "Sends prompt to AI to transform text"
+                                } else {
+                                    "Expands literal text offline (no AI)"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = OnSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = formState.isAi,
+                            onCheckedChange = { viewModel.updateIsAi(it) }
+                        )
+                    }
+
                     OutlinedTextField(
                         value = formState.body,
                         onValueChange = { viewModel.updateBody(it) },
-                        label = { Text("Replacement text") },
+                        label = {
+                            Text(if (formState.isAi) "AI prompt instruction" else "Replacement text")
+                        },
                         isError = formState.bodyError != null,
                         supportingText = formState.bodyError?.let { { Text(it) } },
                         minLines = 3,
@@ -250,12 +278,22 @@ fun SnippetCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    text = snippet.trigger,
-                    style = MaterialTheme.typography.labelLarge,
-                    color = Primary,
-                    fontFamily = FontFamily.Monospace
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = snippet.trigger,
+                        style = MaterialTheme.typography.labelLarge,
+                        color = Primary,
+                        fontFamily = FontFamily.Monospace
+                    )
+                    Text(
+                        text = if (snippet.isAi) "AI" else "TEXT",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (snippet.isAi) Success else OnSurfaceVariant
+                    )
+                }
                 
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(8.dp)

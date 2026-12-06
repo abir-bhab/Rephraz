@@ -7,6 +7,7 @@ import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
 import android.widget.Toast
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -23,7 +24,6 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -34,8 +34,6 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.swiftslate.ui.theme.*
 import com.swiftslate.ui.viewmodel.DashboardViewModel
-
-// d:\anti\app\src\main\java\com\swiftslate\ui\screen\DashboardScreen.kt
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -89,11 +87,32 @@ fun DashboardScreen(
                 ServiceStatusCard(
                     isAccessibilityEnabled = state.isAccessibilityEnabled,
                     isServiceConnected = state.isServiceConnected,
+                    isBatteryOptimizationIgnored = state.isBatteryOptimizationIgnored,
                     isSideloaded = state.isSideloaded,
                     sdkVersion = state.sdkVersion,
                     onOpenSettings = {
-                        val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
-                        context.startActivity(intent)
+                        context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                    },
+                    onOpenBatterySettings = {
+                        val intent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+                        try {
+                            context.startActivity(intent)
+                        } catch (e: Exception) {
+                            context.startActivity(
+                                Intent(
+                                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                    Uri.parse("package:${context.packageName}")
+                                )
+                            )
+                        }
+                    },
+                    onOpenAppInfo = {
+                        context.startActivity(
+                            Intent(
+                                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                Uri.parse("package:${context.packageName}")
+                            )
+                        )
                     }
                 )
             }
@@ -110,21 +129,21 @@ fun DashboardScreen(
                     }
                 )
             }
-            
+
             item {
-                Spacer(modifier = Modifier.height(12.dp))
+                Spacer(modifier = Modifier.height(8.dp))
                 Text(
                     text = "Management",
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold,
-                    modifier = Modifier.padding(bottom = 8.dp)
+                    modifier = Modifier.padding(bottom = 4.dp)
                 )
             }
 
             item {
                 NavigationCard(
                     title = "Snippet Manager",
-                    description = "Manage text replacement triggers",
+                    description = "Manage AI commands & static text triggers",
                     icon = {
                         Icon(
                             imageVector = Icons.Outlined.TextSnippet,
@@ -165,16 +184,18 @@ fun DashboardScreen(
                     onClick = onNavigateToBlacklist
                 )
             }
-            
+
             item {
                 Spacer(modifier = Modifier.height(8.dp))
                 LiveDiagnosticsCard(
+                    healthSummary = state.diagnosticsHealthSummary,
                     logs = state.diagnosticLogs,
+                    recentTraces = state.recentTraces,
                     onRefresh = { viewModel.refreshState() },
                     onCopy = {
-                        val text = state.diagnosticLogs.joinToString("\n").ifEmpty { "(no events logged yet)" }
+                        val report = viewModel.exportDiagnosticsReport()
                         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                        cm.setPrimaryClip(ClipData.newPlainText("TextFix Diagnostics", text))
+                        cm.setPrimaryClip(ClipData.newPlainText("TextFix Diagnostics", report))
                         Toast.makeText(context, "Diagnostics copied", Toast.LENGTH_SHORT).show()
                     },
                     onClear = { viewModel.clearDiagnostics() }
@@ -192,27 +213,29 @@ fun DashboardScreen(
 private fun ServiceStatusCard(
     isAccessibilityEnabled: Boolean,
     isServiceConnected: Boolean,
+    isBatteryOptimizationIgnored: Boolean,
     isSideloaded: Boolean,
     sdkVersion: Int,
-    onOpenSettings: () -> Unit
+    onOpenSettings: () -> Unit,
+    onOpenBatterySettings: () -> Unit,
+    onOpenAppInfo: () -> Unit
 ) {
     val isHealthy = isAccessibilityEnabled && isServiceConnected
+    val isOsKilled = isAccessibilityEnabled && !isServiceConnected
     val statusColor = when {
         isHealthy -> Success
-        isAccessibilityEnabled -> Warning
+        isOsKilled -> Warning
         else -> Error
     }
     val statusLabel = when {
-        isHealthy -> "Service is active & connected"
-        isAccessibilityEnabled -> "Enabled in Settings, but not connected"
-        else -> "Service is disabled"
+        isHealthy -> "Active & connected"
+        isOsKilled -> "Enabled in Settings, but KILLED/UNBOUND by OS"
+        else -> "Not enabled in Accessibility Settings"
     }
 
     Card(
         shape = RoundedCornerShape(12.dp),
-        colors = CardDefaults.cardColors(
-            containerColor = SurfaceContainer
-        ),
+        colors = CardDefaults.cardColors(containerColor = SurfaceContainer),
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(modifier = Modifier.padding(16.dp)) {
@@ -222,10 +245,8 @@ private fun ServiceStatusCard(
                 fontWeight = FontWeight.Bold
             )
             Spacer(modifier = Modifier.height(8.dp))
-            
-            Row(
-                verticalAlignment = Alignment.CenterVertically
-            ) {
+
+            Row(verticalAlignment = Alignment.CenterVertically) {
                 Box(
                     modifier = Modifier
                         .size(10.dp)
@@ -235,49 +256,107 @@ private fun ServiceStatusCard(
                 Spacer(modifier = Modifier.width(8.dp))
                 Text(
                     text = statusLabel,
-                    color = if (isHealthy) Success else statusColor,
-                    style = MaterialTheme.typography.bodyMedium
+                    color = statusColor,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = if (isOsKilled) FontWeight.SemiBold else FontWeight.Normal
                 )
             }
 
-            if (isAccessibilityEnabled && !isServiceConnected) {
-                Spacer(modifier = Modifier.height(12.dp))
+            if (isHealthy && !isBatteryOptimizationIgnored) {
+                Spacer(modifier = Modifier.height(10.dp))
                 Text(
-                    text = "MIUI/HyperOS may have stopped the background service. Toggle TextFix off and back on in Accessibility Settings, and set Battery Saver to 'No restrictions' + enable Autostart.",
+                    text = "Tip (Xiaomi/MIUI/HyperOS): Set Battery Saver to 'No restrictions' and enable Autostart so the OS won't stop TextFix in the background.",
                     style = MaterialTheme.typography.bodySmall,
                     color = OnSurfaceVariant
                 )
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = onOpenBatterySettings,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("Battery Settings", fontSize = 12.sp)
+                    }
+                    OutlinedButton(
+                        onClick = onOpenAppInfo,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("App Info / Autostart", fontSize = 12.sp)
+                    }
+                }
+            }
+
+            if (isOsKilled) {
                 Spacer(modifier = Modifier.height(12.dp))
-                OutlinedButton(
+                Card(
+                    shape = RoundedCornerShape(8.dp),
+                    colors = CardDefaults.cardColors(containerColor = SurfaceContainerHigh),
+                    border = BorderStroke(1.dp, Warning),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(12.dp)) {
+                        Text(
+                            text = "OS stopped the background AccessibilityService",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.Bold,
+                            color = Warning
+                        )
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = "1. Tap 'Re-enable Accessibility' -> toggle TextFix OFF then ON\n" +
+                                "2. Tap 'App Info / Autostart' -> enable Autostart & set Battery to 'No restrictions'\n" +
+                                "3. Lock TextFix in Recents so MIUI doesn't kill it",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = OnSurfaceVariant
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.height(10.dp))
+                Button(
                     onClick = onOpenSettings,
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text("Open Accessibility Settings")
+                    Text("Re-enable Accessibility Service")
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = onOpenBatterySettings,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("Battery Settings", fontSize = 12.sp)
+                    }
+                    OutlinedButton(
+                        onClick = onOpenAppInfo,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("App Info / Autostart", fontSize = 12.sp)
+                    }
                 }
             }
 
             if (!isAccessibilityEnabled) {
-                Spacer(modifier = Modifier.height(16.dp))
-                
+                Spacer(modifier = Modifier.height(14.dp))
+
                 if (sdkVersion >= 33 && isSideloaded) {
                     Card(
                         shape = RoundedCornerShape(8.dp),
                         colors = CardDefaults.cardColors(containerColor = SurfaceContainerHigh),
-                        border = androidx.compose.foundation.BorderStroke(1.dp, Warning),
+                        border = BorderStroke(1.dp, Warning),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(bottom = 16.dp)
+                            .padding(bottom = 12.dp)
                     ) {
                         Column(modifier = Modifier.padding(12.dp)) {
                             Text(
-                                text = "This app was installed outside the Play Store. Android 13+ requires you to allow restricted settings:",
+                                text = "This app was installed outside the Play Store. Android 13+ requires allowing restricted settings:",
                                 style = MaterialTheme.typography.bodySmall,
                                 fontWeight = FontWeight.Bold,
                                 color = Warning
                             )
-                            Spacer(modifier = Modifier.height(8.dp))
+                            Spacer(modifier = Modifier.height(6.dp))
                             Text(
-                                text = "1. Long-press the TextFix app icon\n2. Tap 'App info'\n3. Tap ⋮ (menu) → 'Allow restricted settings'\n4. Return here and enable the service",
+                                text = "1. Open App Info below\n2. Tap ⋮ (menu) → 'Allow restricted settings'\n3. Return here and enable TextFix in Accessibility Settings",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = OnSurfaceVariant
                             )
@@ -303,9 +382,7 @@ private fun OverlayPermissionCard(
 ) {
     Card(
         shape = RoundedCornerShape(12.dp),
-        colors = CardDefaults.cardColors(
-            containerColor = SurfaceContainer
-        ),
+        colors = CardDefaults.cardColors(containerColor = SurfaceContainer),
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(modifier = Modifier.padding(16.dp)) {
@@ -315,26 +392,24 @@ private fun OverlayPermissionCard(
                 fontWeight = FontWeight.Bold
             )
             Spacer(modifier = Modifier.height(8.dp))
-            
-            Row(
-                verticalAlignment = Alignment.CenterVertically
-            ) {
+
+            Row(verticalAlignment = Alignment.CenterVertically) {
                 Box(
                     modifier = Modifier
                         .size(10.dp)
                         .clip(CircleShape)
-                        .background(if (isOverlayPermissionGranted) Success else Error)
+                        .background(if (isOverlayPermissionGranted) Success else Warning)
                 )
                 Spacer(modifier = Modifier.width(8.dp))
                 Text(
-                    text = if (isOverlayPermissionGranted) "Overlay permission granted" else "Permission required for UI",
-                    color = if (isOverlayPermissionGranted) Success else MaterialTheme.colorScheme.onSurface,
+                    text = if (isOverlayPermissionGranted) "Overlay permission granted" else "Optional: enables visual overlay indicators",
+                    color = if (isOverlayPermissionGranted) Success else OnSurfaceVariant,
                     style = MaterialTheme.typography.bodyMedium
                 )
             }
 
             if (!isOverlayPermissionGranted) {
-                Spacer(modifier = Modifier.height(16.dp))
+                Spacer(modifier = Modifier.height(12.dp))
                 OutlinedButton(
                     onClick = onGrantPermission,
                     modifier = Modifier.fillMaxWidth()
@@ -355,9 +430,7 @@ private fun NavigationCard(
 ) {
     Card(
         shape = RoundedCornerShape(12.dp),
-        colors = CardDefaults.cardColors(
-            containerColor = SurfaceContainer
-        ),
+        colors = CardDefaults.cardColors(containerColor = SurfaceContainer),
         modifier = Modifier
             .fillMaxWidth()
             .clickable(onClick = onClick)
@@ -399,16 +472,16 @@ private fun NavigationCard(
 
 @Composable
 private fun LiveDiagnosticsCard(
+    healthSummary: String,
     logs: List<String>,
+    recentTraces: List<String>,
     onRefresh: () -> Unit,
     onCopy: () -> Unit,
     onClear: () -> Unit
 ) {
     Card(
         shape = RoundedCornerShape(12.dp),
-        colors = CardDefaults.cardColors(
-            containerColor = SurfaceContainer
-        ),
+        colors = CardDefaults.cardColors(containerColor = SurfaceContainer),
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(modifier = Modifier.padding(16.dp)) {
@@ -428,19 +501,50 @@ private fun LiveDiagnosticsCard(
                     TextButton(onClick = onClear) { Text("Clear") }
                 }
             }
-            Spacer(modifier = Modifier.height(8.dp))
+
+            if (healthSummary.isNotBlank()) {
+                Spacer(modifier = Modifier.height(6.dp))
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(SurfaceContainerHigh)
+                        .padding(10.dp)
+                ) {
+                    Text(
+                        text = healthSummary,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp,
+                        lineHeight = 15.sp,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
             if (logs.isEmpty()) {
                 Text(
-                    text = "No events logged yet. Type in another app (e.g. WhatsApp) then return here.",
+                    text = "No events logged yet. Type a trigger + Space (e.g. 'hello ?fix ') in another app then return here.",
                     style = MaterialTheme.typography.bodySmall,
                     color = OnSurfaceVariant
                 )
             } else {
                 Text(
-                    text = logs.take(15).joinToString("\n"),
+                    text = logs.take(28).joinToString("\n"),
                     fontFamily = FontFamily.Monospace,
                     fontSize = 11.sp,
                     lineHeight = 15.sp,
+                    color = OnSurfaceVariant
+                )
+            }
+
+            if (recentTraces.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(
+                    text = "Last input: ${recentTraces.first()}",
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 10.sp,
+                    lineHeight = 14.sp,
                     color = OnSurfaceVariant
                 )
             }
