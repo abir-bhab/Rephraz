@@ -98,17 +98,35 @@ class ProcessTextActivity : Activity() {
 
                 when (result) {
                     is AiResult.Success -> {
+                        container.engineStateRepository.recordSuccessfulReplacement(
+                            trigger = effectiveCommand.trigger,
+                            packageName = callingPackage ?: "process_text",
+                            originalText = payloadText,
+                            resultText = result.text,
+                            modelUsed = result.modelUsed,
+                            providerUsed = result.providerUsed
+                        )
+                        val switchNotice = com.swiftslate.engine.UserMessages.forAiResult(result)
                         if (!isReadOnly) {
                             // Return transformed text to the calling app
                             val resultIntent = Intent().apply {
                                 putExtra(Intent.EXTRA_PROCESS_TEXT, result.text)
                             }
                             setResult(RESULT_OK, resultIntent)
+                            if (switchNotice != null) {
+                                withContext(Dispatchers.Main) {
+                                    Toast.makeText(
+                                        this@ProcessTextActivity,
+                                        switchNotice,
+                                        Toast.LENGTH_LONG
+                                    ).show()
+                                }
+                            }
                         } else {
                             // Can't replace — copy to clipboard as fallback
                             val clipboard = getSystemService(CLIPBOARD_SERVICE)
                                 as android.content.ClipboardManager
-                             val clip = android.content.ClipData.newPlainText(
+                            val clip = android.content.ClipData.newPlainText(
                                 "TextFix Result",
                                 result.text
                             )
@@ -117,7 +135,7 @@ class ProcessTextActivity : Activity() {
                             withContext(Dispatchers.Main) {
                                 Toast.makeText(
                                     this@ProcessTextActivity,
-                                    "Result copied to clipboard",
+                                    switchNotice ?: "Result copied to clipboard",
                                     Toast.LENGTH_SHORT
                                 ).show()
                             }
@@ -128,7 +146,7 @@ class ProcessTextActivity : Activity() {
                         withContext(Dispatchers.Main) {
                             Toast.makeText(
                                 this@ProcessTextActivity,
-                                "Error: ${result.message}",
+                                com.swiftslate.engine.UserMessages.forError(result),
                                 Toast.LENGTH_LONG
                             ).show()
                         }
@@ -139,7 +157,7 @@ class ProcessTextActivity : Activity() {
                         withContext(Dispatchers.Main) {
                             Toast.makeText(
                                 this@ProcessTextActivity,
-                                "No API keys configured. Open TextFix to add keys.",
+                                com.swiftslate.engine.UserMessages.NO_API_KEY,
                                 Toast.LENGTH_LONG
                             ).show()
                         }
@@ -150,7 +168,7 @@ class ProcessTextActivity : Activity() {
                 withContext(Dispatchers.Main) {
                     Toast.makeText(
                         this@ProcessTextActivity,
-                        "Failed: ${e.message}",
+                        com.swiftslate.engine.UserMessages.UNEXPECTED,
                         Toast.LENGTH_LONG
                     ).show()
                 }
