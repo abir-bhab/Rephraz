@@ -158,6 +158,8 @@ class KeyManager private constructor(
     private val _activeProvider = MutableStateFlow(Provider.GEMINI)
     val activeProvider: StateFlow<Provider> = _activeProvider.asStateFlow()
 
+    private val changeListeners = java.util.concurrent.CopyOnWriteArrayList<() -> Unit>()
+
     init {
         synchronized(lock) {
             if (initialKeys != null) {
@@ -336,8 +338,71 @@ class KeyManager private constructor(
     }
 
     // ──────────────────────────────────────────────
+    // Diagnostics & Cross-Provider Helpers (P3 / P5)
+    // ──────────────────────────────────────────────
+
+    /**
+     * Return the last 4 characters of the primary/first configured key for [provider],
+     * or null if no keys are configured. Never exposes the full key.
+     */
+    fun getPrimaryKeyLast4(provider: Provider = getActiveProvider()): String? = synchronized(lock) {
+        formatLast4(cachedKeys[provider].orEmpty().firstOrNull())
+    }
+
+    /**
+     * Format the key source label for diagnostics and UI state:
+     * `"user key (…last4)"` when configured, or `"no key"` when empty.
+     * Never returns the full key and never uses the word "built-in".
+     */
+    fun formatKeySourceLabel(provider: Provider = getActiveProvider()): String = synchronized(lock) {
+        val keys = cachedKeys[provider].orEmpty()
+        val last4 = formatLast4(keys.firstOrNull())
+        if (last4 == null) {
+            "no key"
+        } else {
+            "user key (…$last4)"
+        }
+    }
+
+    /**
+     * Format the provider + key source summary for Diagnostics header:
+     * e.g. `"GEMINI user key (…1234)"` or `"GEMINI no key"`.
+     */
+    fun formatProviderDiagnosticsSummary(provider: Provider = getActiveProvider()): String = synchronized(lock) {
+        val keys = cachedKeys[provider].orEmpty()
+        val last4 = formatLast4(keys.firstOrNull())
+        when {
+            last4 == null -> "${provider.name} no key"
+            keys.size == 1 -> "${provider.name} user key (…$last4)"
+            else -> "${provider.name} user key (…$last4, ${keys.size} keys)"
+        }
+    }
+
+    /**
+     * Return other providers (excluding [exclude]) that have at least one configured API key,
+     * in deterministic fallback priority order.
+     */
+    fun getOtherProvidersWithKeys(exclude: Provider): List<Provider> = synchronized(lock) {
+        Provider.entries.filter { it != exclude && cachedKeys[it].orEmpty().isNotEmpty() }
+    }
+
+    fun addChangeListener(listener: () -> Unit) {
+        changeListeners.add(listener)
+    }
+
+    fun removeChangeListener(listener: () -> Unit) {
+        changeListeners.remove(listener)
+    }
+
+    // ──────────────────────────────────────────────
     // Internal helpers
     // ──────────────────────────────────────────────
+
+    private fun formatLast4(key: String?): String? {
+        val trimmed = key?.trim().orEmpty()
+        if (trimmed.isEmpty()) return null
+        return if (trimmed.length >= 4) trimmed.takeLast(4) else trimmed
+    }
 
     private fun readKeysFromPrefs(provider: Provider): List<String> {
         val raw = runCatching { prefs?.getString(provider.storageKey, null) }.getOrNull()
@@ -363,5 +428,6 @@ class KeyManager private constructor(
     private fun publishStateLocked() {
         _keysState.value = Provider.entries.associateWith { cachedKeys[it].orEmpty() }
         _activeProvider.value = cachedActiveProvider
+        changeListeners.forEach { runCatching { it.invoke() } }
     }
 }

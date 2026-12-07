@@ -91,6 +91,8 @@ class TextReplaceService : AccessibilityService() {
     @Volatile
     private var lastContentEventMs: Long = 0L
 
+    private var activeToast: Toast? = null
+
     @VisibleForTesting
     fun getCoordinatorForTesting(): ReplacementCoordinator = coordinator
 
@@ -118,6 +120,7 @@ class TextReplaceService : AccessibilityService() {
         lastLoggedTraceKey = ""
         lastContentEventMs = 0L
         instance = this
+        (application as? SwiftSlateApp)?.container?.engineStateRepository?.updateServiceRunning(true)
         ServiceDiagnostics.log("CONNECTED", "SDK=${Build.VERSION.SDK_INT}")
         updateProviderDiagnostics()
         loadRegisteredCommands()
@@ -238,6 +241,7 @@ class TextReplaceService : AccessibilityService() {
         if (instance === this) {
             instance = null
         }
+        (application as? SwiftSlateApp)?.container?.engineStateRepository?.updateServiceRunning(false)
         ServiceDiagnostics.log("UNBOUND", "OS unbound service")
         return super.onUnbind(intent)
     }
@@ -251,6 +255,7 @@ class TextReplaceService : AccessibilityService() {
         if (instance === this) {
             instance = null
         }
+        (application as? SwiftSlateApp)?.container?.engineStateRepository?.updateServiceRunning(false)
         ServiceDiagnostics.log("DESTROYED", "service destroyed")
         Log.i(TAG, "TextReplaceService destroyed")
     }
@@ -260,7 +265,17 @@ class TextReplaceService : AccessibilityService() {
             scope = serviceScope,
             clientProvider = { resolveActiveClient() },
             clockMs = { SystemClock.elapsedRealtime() },
-            mainDispatcher = Dispatchers.Main.immediate
+            mainDispatcher = Dispatchers.Main.immediate,
+            onReplacementSuccess = { trigger, pkg, original, result, modelUsed, providerUsed ->
+                (application as? SwiftSlateApp)?.container?.engineStateRepository?.recordSuccessfulReplacement(
+                    trigger = trigger,
+                    packageName = pkg,
+                    originalText = original,
+                    resultText = result,
+                    modelUsed = modelUsed,
+                    providerUsed = providerUsed
+                )
+            }
         )
 
     private fun resolveActiveClient(): TextTransformClient? {
@@ -270,9 +285,7 @@ class TextReplaceService : AccessibilityService() {
 
     private fun updateProviderDiagnostics() {
         val container = (application as? SwiftSlateApp)?.container ?: return
-        val provider = container.keyManager.getActiveProvider()
-        val keyCount = container.keyManager.getKeys(provider).size
-        val summary = if (keyCount == 0) "${provider.name}(no keys)" else "${provider.name}($keyCount keys)"
+        val summary = container.keyManager.formatProviderDiagnosticsSummary()
         ServiceDiagnostics.updateHealth { it.copy(providerSummary = summary) }
     }
 
@@ -360,8 +373,9 @@ class TextReplaceService : AccessibilityService() {
 
     private fun showToastOnMain(message: String, longDuration: Boolean) {
         mainHandler.post {
+            activeToast?.cancel()
             val duration = if (longDuration) Toast.LENGTH_LONG else Toast.LENGTH_SHORT
-            Toast.makeText(applicationContext, message, duration).show()
+            activeToast = Toast.makeText(applicationContext, message, duration).also { it.show() }
         }
     }
 

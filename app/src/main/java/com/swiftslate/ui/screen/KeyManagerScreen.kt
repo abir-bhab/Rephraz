@@ -1,3 +1,4 @@
+// app/src/main/java/com/swiftslate/ui/screen/KeyManagerScreen.kt
 package com.swiftslate.ui.screen
 
 import androidx.compose.foundation.layout.*
@@ -15,10 +16,9 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.swiftslate.data.secure.KeyManager.Provider
+import com.swiftslate.engine.SpeedMode
 import com.swiftslate.ui.theme.*
 import com.swiftslate.ui.viewmodel.KeyManagerViewModel
-
-// d:\anti\app\src\main\java\com\swiftslate\ui\screen\KeyManagerScreen.kt
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -28,6 +28,11 @@ fun KeyManagerScreen(
 ) {
     val keysState by viewModel.keysState.collectAsStateWithLifecycle()
     val activeProvider by viewModel.activeProvider.collectAsStateWithLifecycle()
+    val speedMode by viewModel.speedMode.collectAsStateWithLifecycle()
+    val pinnedModels by viewModel.pinnedModels.collectAsStateWithLifecycle()
+    val availableModels by viewModel.availableModels.collectAsStateWithLifecycle()
+    val quotaState by viewModel.quotaState.collectAsStateWithLifecycle()
+    val isFetchingModels by viewModel.isFetchingModels.collectAsStateWithLifecycle()
     val formState by viewModel.formState.collectAsStateWithLifecycle()
     val toastMessage by viewModel.toastMessage.collectAsStateWithLifecycle()
 
@@ -43,7 +48,7 @@ fun KeyManagerScreen(
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("API Keys") },
+                title = { Text("API Keys & Models") },
                 navigationIcon = {
                     IconButton(onClick = onNavigateBack) {
                         Icon(
@@ -84,6 +89,99 @@ fun KeyManagerScreen(
                 }
             }
 
+            // Speed Mode & Model Selector (P1/P2 testable controls)
+            Card(
+                shape = MaterialTheme.shapes.medium,
+                colors = CardDefaults.cardColors(containerColor = SurfaceContainer)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Speed Mode & Model", style = MaterialTheme.typography.titleMedium)
+                        TextButton(
+                            onClick = { viewModel.fetchModelsForActiveProvider() },
+                            enabled = !isFetchingModels
+                        ) {
+                            Text(if (isFetchingModels) "Fetching…" else "Refresh Models")
+                        }
+                    }
+
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        SpeedMode.entries.forEach { mode ->
+                            FilterChip(
+                                selected = speedMode == mode,
+                                onClick = { viewModel.setSpeedMode(mode) },
+                                label = { Text(mode.displayName) }
+                            )
+                        }
+                    }
+
+                    val pinned = pinnedModels[activeProvider]
+                    val models = availableModels[activeProvider].orEmpty()
+                    val effective = viewModel.effectiveModelFor(activeProvider)
+
+                    Text(
+                        text = if (pinned == null) {
+                            "Active model: Auto ($effective)"
+                        } else {
+                            "Active model: Pinned ($pinned)"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = OnSurfaceVariant
+                    )
+
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        FilterChip(
+                            selected = pinned == null,
+                            onClick = { viewModel.selectModel(activeProvider, null) },
+                            label = { Text("Auto") }
+                        )
+                    }
+
+                    models.take(8).forEach { desc ->
+                        val quota = quotaState[desc.id]
+                        val countText = when {
+                            quota == null && desc.dailyFreeLimit != null -> "0/${desc.dailyFreeLimit}"
+                            quota == null -> "0"
+                            desc.dailyFreeLimit != null -> "${quota.todayCount}/${desc.dailyFreeLimit}"
+                            else -> "${quota.todayCount}"
+                        }
+                        val statusSuffix = if (quota?.isExhausted == true) " • Exhausted" else ""
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            FilterChip(
+                                selected = pinned == desc.id,
+                                onClick = { viewModel.selectModel(activeProvider, desc.id) },
+                                label = { Text(desc.id) }
+                            )
+                            Text(
+                                text = "$countText$statusSuffix",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontFamily = FontFamily.Monospace,
+                                color = if (quota?.isExhausted == true) Warning else OnSurfaceVariant
+                            )
+                        }
+                    }
+                }
+            }
+
             // Add Key Section
             Card(
                 shape = MaterialTheme.shapes.medium,
@@ -96,7 +194,7 @@ fun KeyManagerScreen(
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     Text("Add New Key", style = MaterialTheme.typography.titleMedium)
-                    
+
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         modifier = Modifier.fillMaxWidth()
@@ -180,7 +278,7 @@ fun KeyManagerScreen(
                         style = MaterialTheme.typography.titleSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                    
+
                     if (keys.isEmpty()) {
                         Text(
                             text = "No keys configured",
