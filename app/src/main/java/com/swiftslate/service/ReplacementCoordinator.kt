@@ -89,6 +89,22 @@ class ReplacementCoordinator(
         const val DEFAULT_WATCHDOG_MS = 28_000L
         const val DEFAULT_FAILURE_COOLDOWN_MS = 2_500L
         const val DEFAULT_POST_SETTLE_MS = 450L
+        private const val MAX_DIAGNOSTIC_ERROR_CHARS = 300
+
+        private val API_KEY_TOKEN_REGEX = Regex("""\b(?:AIza[A-Za-z0-9_-]{12,}|gsk_[A-Za-z0-9_-]{12,}|sk-[A-Za-z0-9_-]{12,})\b""")
+        private val QUERY_KEY_REGEX = Regex("""([?&]key=)[^&\s"']+""", RegexOption.IGNORE_CASE)
+
+        internal fun sanitizeDiagnosticDetail(raw: String, maxChars: Int = MAX_DIAGNOSTIC_ERROR_CHARS): String {
+            val singleLine = raw.replace(Regex("""[\r\n\t]+"""), " ").trim()
+            val redactedTokens = API_KEY_TOKEN_REGEX.replace(singleLine) { match ->
+                val value = match.value
+                "…${value.takeLast(4)}"
+            }
+            val redactedQuery = QUERY_KEY_REGEX.replace(redactedTokens) { match ->
+                "${match.groupValues[1]}***"
+            }
+            return redactedQuery.take(maxChars)
+        }
     }
 
     @Volatile
@@ -512,11 +528,15 @@ class ReplacementCoordinator(
                         }
                     }
                     if (result.isTimeout) {
-                        ServiceDiagnostics.log("API_TIMEOUT", "$trigger ${elapsedMs}ms: ${result.message}")
+                        ServiceDiagnostics.log(
+                            "API_TIMEOUT",
+                            "$trigger ${elapsedMs}ms: ${sanitizeDiagnosticDetail(result.message)}"
+                        )
                     } else {
+                        val modelPart = result.modelId?.let { " model=$it" } ?: ""
                         ServiceDiagnostics.log(
                             "API_ERR",
-                            "$trigger ${elapsedMs}ms (code=${result.code}): ${result.message}"
+                            "$trigger ${elapsedMs}ms (code=${result.code}$modelPart): ${sanitizeDiagnosticDetail(result.message)}"
                         )
                     }
                     port.showToast(UserMessages.forError(result, zoneIdProvider()), longDuration = true)

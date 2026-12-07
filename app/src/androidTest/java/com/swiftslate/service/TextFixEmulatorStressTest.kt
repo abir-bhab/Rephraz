@@ -341,7 +341,7 @@ class TextFixEmulatorStressTest {
                 false
             }
 
-            // 1. Primary default model (gemini-3.5-flash-lite) hits daily-quota 429 -> 0 retries -> auto-falls back to gemini-2.5-flash-lite!
+            // 1. Primary default model (gemini-3.5-flash-lite) hits daily-quota 429 -> 0 retries -> auto-falls back to gemini-3.5-flash!
             val daily429Body = """
                 {
                   "error": {
@@ -360,38 +360,69 @@ class TextFixEmulatorStressTest {
                 }
             """.trimIndent()
             mockWebServer.enqueue(MockResponse().setResponseCode(429).setBody(daily429Body))
-            mockWebServer.enqueue(geminiSuccessResponse("Fallback Lite succeeded"))
+            mockWebServer.enqueue(geminiSuccessResponse("Fallback 3.5 Flash succeeded"))
 
             setEditorText(scenario, "daily quota test ?fix ")
-            awaitReplacement(scenario, "Fallback Lite succeeded", "Daily 429 automatic Lite fallback")
+            awaitReplacement(scenario, "Fallback 3.5 Flash succeeded", "Daily 429 automatic 3.x Flash fallback")
 
             val req1 = mockWebServer.takeRequest(2, TimeUnit.SECONDS)!!
             val req2 = mockWebServer.takeRequest(2, TimeUnit.SECONDS)!!
             assertEquals("/v1beta/models/gemini-3.5-flash-lite:generateContent", req1.path)
-            assertEquals("/v1beta/models/gemini-2.5-flash-lite:generateContent", req2.path)
-            assertEquals(
-                0,
-                JSONObject(req1.body.readUtf8()).getJSONObject("generationConfig").getJSONObject("thinkingConfig").getInt("thinkingBudget")
-            )
+            assertEquals("/v1beta/models/gemini-3.5-flash:generateContent", req2.path)
+
+            val req1Body = req1.body.readUtf8()
+            val req2Body = req2.body.readUtf8()
+            assertFalse("Gemini 3.5 Flash-Lite must NEVER send thinkingBudget", req1Body.contains("thinkingBudget"))
+            assertFalse("Gemini 3.5 Flash-Lite must NEVER send thinkingConfig", JSONObject(req1Body).getJSONObject("generationConfig").has("thinkingConfig"))
+            assertFalse("Gemini 3.5 Flash must NEVER send thinkingBudget", req2Body.contains("thinkingBudget"))
+            assertFalse("Gemini 3.5 Flash must NEVER send thinkingConfig", JSONObject(req2Body).getJSONObject("generationConfig").has("thinkingConfig"))
             assertTrue("Primary model must be marked exhausted locally", testQuotaTracker.isExhausted("gemini-3.5-flash-lite"))
 
-            // 2. Subsequent command MUST skip exhausted gemini-3.5-flash-lite and hit gemini-2.5-flash-lite directly (1 request)!
-            mockWebServer.enqueue(geminiSuccessResponse("Skipped exhausted primary"))
-            setEditorText(scenario, "second quota test ?fix ")
-            awaitReplacement(scenario, "Skipped exhausted primary", "Skip exhausted primary model")
+            // 2. Subsequent command MUST skip exhausted gemini-3.5-flash-lite; if gemini-3.5-flash returns 404 (unavailable),
+            //    0 retries -> marks unavailable for key -> auto-switches to gemini-3.8-flash!
+            val model404Body = """
+                {
+                  "error": {
+                    "code": 404,
+                    "message": "models/gemini-3.5-flash is not found for API version v1beta",
+                    "status": "NOT_FOUND"
+                  }
+                }
+            """.trimIndent()
+            mockWebServer.enqueue(MockResponse().setResponseCode(404).setBody(model404Body))
+            mockWebServer.enqueue(geminiSuccessResponse("Fallback 3.8 Flash after 404"))
+            setEditorText(scenario, "model unavailable 404 test ?fix ")
+            awaitReplacement(scenario, "Fallback 3.8 Flash after 404", "HTTP 404 automatic 3.8 Flash fallback")
 
             val req3 = mockWebServer.takeRequest(2, TimeUnit.SECONDS)!!
-            assertEquals("/v1beta/models/gemini-2.5-flash-lite:generateContent", req3.path)
-            assertEquals("Exactly 3 HTTP requests total (no retries on daily 429, exhausted skipped)", 3, mockWebServer.requestCount)
+            val req4 = mockWebServer.takeRequest(2, TimeUnit.SECONDS)!!
+            assertEquals("/v1beta/models/gemini-3.5-flash:generateContent", req3.path)
+            assertEquals("/v1beta/models/gemini-3.8-flash:generateContent", req4.path)
+            assertFalse("Gemini 3.8 Flash must NEVER send thinkingBudget", req4.body.readUtf8().contains("thinkingBudget"))
 
-            // 3. Verify EngineStateRepository snapshot reflects live connected service, history, last replacement & weekly usage
+            val keyFp = KeyManager.keyFingerprint("emulator-test-key-4321")
+            assertTrue(
+                "404 model must be persisted unavailable for active key",
+                testQuotaTracker.isUnavailableForKey(keyFp, "gemini-3.5-flash")
+            )
+
+            // 3. Subsequent command MUST skip BOTH exhausted 3.5-flash-lite AND unavailable 3.5-flash -> direct to gemini-3.8-flash (1 HTTP call)!
+            mockWebServer.enqueue(geminiSuccessResponse("Direct to 3.8 Flash"))
+            setEditorText(scenario, "third test ?fix ")
+            awaitReplacement(scenario, "Direct to 3.8 Flash", "Skip exhausted and 404 unavailable models")
+
+            val req5 = mockWebServer.takeRequest(2, TimeUnit.SECONDS)!!
+            assertEquals("/v1beta/models/gemini-3.8-flash:generateContent", req5.path)
+            assertEquals("Exactly 5 HTTP requests total (0 retries on 429/404, cached skips)", 5, mockWebServer.requestCount)
+
+            // 4. Verify EngineStateRepository snapshot reflects live connected service, history, last replacement & weekly usage
             val app = targetContext.applicationContext as SwiftSlateApp
             val engineSnap = app.container.engineStateRepository.snapshot()
             assertTrue("EngineState must show service running", engineSnap.isServiceRunning)
             assertNotNull("EngineState must record lastSuccessfulReplacement", engineSnap.lastSuccessfulReplacement)
             assertEquals(targetPackage, engineSnap.lastSuccessfulReplacement?.packageName)
             assertTrue("EngineState must record history entries", engineSnap.historyEntries.isNotEmpty())
-            assertTrue("EngineState must record weekly ?fix usage", (engineSnap.weeklyCommandUsageCounts["?fix"] ?: 0) >= 2)
+            assertTrue("EngineState must record weekly ?fix usage", (engineSnap.weeklyCommandUsageCounts["?fix"] ?: 0) >= 3)
         }
     }
 

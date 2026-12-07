@@ -16,7 +16,8 @@ import org.json.JSONObject
 data class ModelCandidate(
     val modelId: String,
     val thinkingOff: Boolean,
-    val isCommandOverride: Boolean = false
+    val isCommandOverride: Boolean = false,
+    val family: ModelFamily = ModelCatalog.modelFamily(modelId, Provider.GEMINI)
 )
 
 /**
@@ -35,9 +36,9 @@ data class ModelResolutionPlan(
  *
  * Precedence order (Rule A + P2 + P5):
  * 1. Per-command override (Rule A) — always wins for that single command.
- * 2. Manual pinned model — respected strictly (no silent fallback on exhaustion).
+ * 2. Manual pinned model — respected strictly (no silent fallback on exhaustion or unavailability).
  * 3. Auto mode via [SpeedMode] — Lite (Fast) / Flash (Balanced) / Pro (Quality), with
- *    automatic daily-quota fallback (other Lite -> Flash -> Gemma).
+ *    automatic daily-quota and 404-unavailable fallback (other Lite -> Flash -> Gemma).
  */
 class ModelPreferences private constructor(
     private val prefs: SharedPreferences?,
@@ -73,6 +74,14 @@ class ModelPreferences private constructor(
             val clean = trigger.trim().lowercase().trimStart('?', '/')
             return if (clean.isEmpty()) "" else "?$clean"
         }
+
+        /**
+         * Only [ModelFamily.GEMINI_2_5] supports disabling thinking via `thinkingBudget = 0`.
+         * Modern [ModelFamily.GEMINI_3], [ModelFamily.GEMINI_LEGACY], [ModelFamily.GEMMA],
+         * and non-Gemini models must never send `thinkingBudget`.
+         */
+        private fun effectiveThinkingOff(requestedThinkingOff: Boolean, family: ModelFamily): Boolean =
+            requestedThinkingOff && family == ModelFamily.GEMINI_2_5
     }
 
     private val lock = Any()
@@ -168,13 +177,29 @@ class ModelPreferences private constructor(
     }
 
     /**
-     * Persist models fetched from the provider's API. If [models] is empty, keeps existing/built-in fallback.
+     * Persist models fetched from the provider's API, dropping any model marked unavailable in
+     * [dropUnavailable] for the active key. If the resulting list is empty, keeps existing/built-in fallback.
      */
-    fun updateFetchedModels(provider: Provider, models: List<ModelDescriptor>) {
+    fun updateFetchedModels(
+        provider: Provider,
+        models: List<ModelDescriptor>,
+        dropUnavailable: Set<String> = emptySet()
+    ) {
         if (models.isEmpty()) return
+        val normalizedUnavailable = if (dropUnavailable.isEmpty()) {
+            emptySet()
+        } else {
+            dropUnavailable.map { ModelCatalog.normalizeModelId(it) }.toSet()
+        }
+        val filtered = if (normalizedUnavailable.isEmpty()) {
+            models
+        } else {
+            models.filterNot { ModelCatalog.normalizeModelId(it.id) in normalizedUnavailable }
+        }
+        if (filtered.isEmpty()) return
         synchronized(lock) {
-            fetchedModels[provider] = models
-            saveFetchedModelsLocked(provider, models)
+            fetchedModels[provider] = filtered
+            saveFetchedModelsLocked(provider, filtered)
             publishLocked()
         }
     }
@@ -221,11 +246,24 @@ class ModelPreferences private constructor(
     }
 
     /**
-     * Build the ordered execution plan for [provider] and optional [trigger].
+     * Build the ordered execution plan for [provider], optional [trigger], and per-key [unavailableModels].
+     *
+     * - In Auto mode, any model in [unavailableModels] is excluded from `candidates`.
+     * - In Pinned mode, the pinned model is kept as the sole candidate so the client respects
+     *   the user's pin and surfaces unavailable / limit-0 errors plainly.
      */
-    fun resolvePlan(provider: Provider, trigger: String? = null): ModelResolutionPlan = synchronized(lock) {
+    fun resolvePlan(
+        provider: Provider,
+        trigger: String? = null,
+        unavailableModels: Set<String> = emptySet()
+    ): ModelResolutionPlan = synchronized(lock) {
         val speedMode = cachedSpeedMode
         val available = getAvailableModelsLocked(provider)
+        val unavailable = if (unavailableModels.isEmpty()) {
+            emptySet()
+        } else {
+            unavailableModels.map { ModelCatalog.normalizeModelId(it) }.toSet()
+        }
         val override = trigger?.let {
             val norm = normalizeTrigger(it)
             if (norm.isEmpty()) null else commandOverrides[norm]
@@ -234,12 +272,18 @@ class ModelPreferences private constructor(
 
         // 1. Per-command override (Rule A) always wins over SpeedMode & pin
         if (override != null) {
-            val overrideDescriptor = resolveOverrideDescriptor(provider, override, available)
-            val overrideThinkingOff = override.thinkingOff && overrideDescriptor.supportsThinkingControl
+            val eligibleForOverride = if (pinned == null && unavailable.isNotEmpty()) {
+                available.filterNot { ModelCatalog.normalizeModelId(it.id) in unavailable }.ifEmpty { available }
+            } else {
+                available
+            }
+            val overrideDescriptor = resolveOverrideDescriptor(provider, override, eligibleForOverride)
+            val overrideFamily = ModelCatalog.modelFamily(overrideDescriptor.id, provider)
             val primaryCandidate = ModelCandidate(
                 modelId = overrideDescriptor.id,
-                thinkingOff = overrideThinkingOff,
-                isCommandOverride = true
+                thinkingOff = effectiveThinkingOff(override.thinkingOff, overrideFamily),
+                isCommandOverride = true,
+                family = overrideFamily
             )
             if (pinned != null) {
                 return@synchronized ModelResolutionPlan(
@@ -250,30 +294,43 @@ class ModelPreferences private constructor(
                 )
             }
             val fallbackList = ModelCatalog.fallbackOrderFor(provider, speedMode, available)
-                .filterNot { it.id == primaryCandidate.modelId }
+                .filterNot { desc ->
+                    desc.id == primaryCandidate.modelId ||
+                        ModelCatalog.normalizeModelId(desc.id) in unavailable
+                }
                 .map { desc ->
+                    val family = ModelCatalog.modelFamily(desc.id, provider)
                     ModelCandidate(
                         modelId = desc.id,
-                        thinkingOff = speedMode.thinkingOff && desc.supportsThinkingControl,
-                        isCommandOverride = false
+                        thinkingOff = effectiveThinkingOff(speedMode.thinkingOff, family),
+                        isCommandOverride = false,
+                        family = family
                     )
                 }
+            val candidates = buildList {
+                if (ModelCatalog.normalizeModelId(primaryCandidate.modelId) !in unavailable) {
+                    add(primaryCandidate)
+                }
+                addAll(fallbackList)
+            }
             return@synchronized ModelResolutionPlan(
                 provider = provider,
-                primaryModelId = primaryCandidate.modelId,
+                primaryModelId = candidates.firstOrNull()?.modelId ?: primaryCandidate.modelId,
                 isPinned = false,
-                candidates = listOf(primaryCandidate) + fallbackList
+                candidates = candidates
             )
         }
 
-        // 2. Manual pin — strictly respected, no automatic substitution on daily quota exhaustion
+        // 2. Manual pin — strictly respected, no automatic substitution on daily quota exhaustion or 404
         if (pinned != null) {
             val descriptor = available.find { it.id == pinned }
                 ?: ModelCatalog.classifyModel(pinned, provider)
+            val family = ModelCatalog.modelFamily(descriptor.id, provider)
             val candidate = ModelCandidate(
                 modelId = descriptor.id,
-                thinkingOff = speedMode.thinkingOff && descriptor.supportsThinkingControl,
-                isCommandOverride = false
+                thinkingOff = effectiveThinkingOff(speedMode.thinkingOff, family),
+                isCommandOverride = false,
+                family = family
             )
             return@synchronized ModelResolutionPlan(
                 provider = provider,
@@ -283,18 +340,28 @@ class ModelPreferences private constructor(
             )
         }
 
-        // 3. Auto mode — ordered by SpeedMode + P5 fallback order
+        // 3. Auto mode — ordered by SpeedMode + 3.x-first fallback order, excluding per-key unavailable models
         val ordered = ModelCatalog.fallbackOrderFor(provider, speedMode, available)
-        val candidates = ordered.map { desc ->
+        val filtered = if (unavailable.isEmpty()) {
+            ordered
+        } else {
+            ordered.filterNot { ModelCatalog.normalizeModelId(it.id) in unavailable }
+        }
+        val candidates = filtered.map { desc ->
+            val family = ModelCatalog.modelFamily(desc.id, provider)
             ModelCandidate(
                 modelId = desc.id,
-                thinkingOff = speedMode.thinkingOff && desc.supportsThinkingControl,
-                isCommandOverride = false
+                thinkingOff = effectiveThinkingOff(speedMode.thinkingOff, family),
+                isCommandOverride = false,
+                family = family
             )
         }
+        val primaryId = candidates.firstOrNull()?.modelId
+            ?: ordered.firstOrNull()?.id
+            ?: ModelCatalog.defaultModelFor(provider, speedMode, available).id
         ModelResolutionPlan(
             provider = provider,
-            primaryModelId = candidates.first().modelId,
+            primaryModelId = primaryId,
             isPinned = false,
             candidates = candidates
         )
@@ -364,15 +431,15 @@ class ModelPreferences private constructor(
                     if (id.isEmpty()) continue
                     val displayName = obj.optString("displayName", id).ifBlank { id }
                     val modelClass = ModelClass.fromName(obj.optString("modelClass", ""))
-                    val dailyLimit = if (obj.has("dailyFreeLimit") && !obj.isNull("dailyFreeLimit")) {
+                    val dailyLimit = ModelCatalog.knownDailyLimit(id) ?: if (
+                        obj.has("dailyFreeLimit") && !obj.isNull("dailyFreeLimit")
+                    ) {
                         obj.optInt("dailyFreeLimit")
                     } else {
-                        ModelCatalog.knownDailyLimit(id)
+                        null
                     }
-                    val supportsThinking = obj.optBoolean(
-                        "supportsThinkingControl",
-                        ModelCatalog.supportsThinkingControl(id, provider)
-                    )
+                    val supportsThinking = ModelCatalog.supportsThinkingControl(id, provider)
+                    val family = ModelCatalog.modelFamily(id, provider)
                     add(
                         ModelDescriptor(
                             id = id,
@@ -380,7 +447,8 @@ class ModelPreferences private constructor(
                             displayName = displayName,
                             modelClass = modelClass,
                             dailyFreeLimit = dailyLimit,
-                            supportsThinkingControl = supportsThinking
+                            supportsThinkingControl = supportsThinking,
+                            family = family
                         )
                     )
                 }
