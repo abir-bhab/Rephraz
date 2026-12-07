@@ -1,30 +1,50 @@
 // app/src/main/java/com/abirhasanakib/fixpop/ui/navigation/AppNavGraph.kt
 package com.abirhasanakib.fixpop.ui.navigation
 
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.Scaffold
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Modifier
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavHostController
+import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
+import androidx.navigation.compose.currentBackStackEntryAsState
+import androidx.navigation.navArgument
 import com.abirhasanakib.fixpop.FixPopApp
-import com.abirhasanakib.fixpop.ui.screen.BlacklistScreen
-import com.abirhasanakib.fixpop.ui.screen.DashboardScreen
-import com.abirhasanakib.fixpop.ui.screen.KeyManagerScreen
-import com.abirhasanakib.fixpop.ui.screen.SnippetManagerScreen
-import com.abirhasanakib.fixpop.ui.viewmodel.BlacklistViewModel
+import com.abirhasanakib.fixpop.ui.components.FixPopBottomBar
+import com.abirhasanakib.fixpop.ui.screen.AddSnippetScreen
+import com.abirhasanakib.fixpop.ui.screen.CommandsScreen
+import com.abirhasanakib.fixpop.ui.screen.HistoryScreen
+import com.abirhasanakib.fixpop.ui.screen.HomeScreen
+import com.abirhasanakib.fixpop.ui.screen.KeysScreen
+import com.abirhasanakib.fixpop.ui.screen.OnboardingScreen
+import com.abirhasanakib.fixpop.ui.screen.SettingsScreen
+import com.abirhasanakib.fixpop.ui.theme.FixPopColors
+import com.abirhasanakib.fixpop.ui.theme.FixPopMotion
+import com.abirhasanakib.fixpop.ui.viewmodel.CommandsViewModel
 import com.abirhasanakib.fixpop.ui.viewmodel.DashboardViewModel
+import com.abirhasanakib.fixpop.ui.viewmodel.HistoryViewModel
 import com.abirhasanakib.fixpop.ui.viewmodel.KeyManagerViewModel
-import com.abirhasanakib.fixpop.ui.viewmodel.SnippetViewModel
+import com.abirhasanakib.fixpop.ui.viewmodel.OnboardingViewModel
+import com.abirhasanakib.fixpop.ui.viewmodel.SettingsViewModel
 
 /**
- * Top-level navigation graph for the FixPop app.
+ * Top-level Calm Dark application shell and navigation graph.
  *
- * Each screen receives its ViewModel created here with manual DI.
- * ViewModels are scoped to the NavBackStackEntry so they survive
- * configuration changes but are cleaned up when the screen is popped.
- *
- * NOTE: We use remember {} for ViewModel creation because we're doing
- * manual DI (no Hilt). Each ViewModel is a plain class, not an
- * AndroidViewModel, so we construct them directly with their dependencies.
+ * Hosts the 4-tab bottom navigation bar (`Home`, `Commands`, `Keys`, `Settings`)
+ * and full-screen contextual destinations (`Onboarding`, `History`, `AddSnippet`).
  */
 @Composable
 fun AppNavGraph(
@@ -33,88 +53,220 @@ fun AppNavGraph(
 ) {
     val container = application.container
 
-    NavHost(
-        navController = navController,
-        startDestination = NavRoutes.Dashboard.route
-    ) {
-        // ── Dashboard ──
-        composable(NavRoutes.Dashboard.route) {
-            val viewModel = androidx.lifecycle.viewmodel.compose.viewModel<DashboardViewModel>(
-                factory = object : androidx.lifecycle.ViewModelProvider.Factory {
-                    @Suppress("UNCHECKED_CAST")
-                    override fun <T : androidx.lifecycle.ViewModel> create(modelClass: Class<T>): T {
-                        return DashboardViewModel(container) as T
-                    }
-                }
-            )
-            DashboardScreen(
-                viewModel = viewModel,
-                onNavigateToSnippets = {
-                    navController.navigate(NavRoutes.SnippetManager.route)
-                },
-                onNavigateToKeys = {
-                    navController.navigate(NavRoutes.KeyManager.route)
-                },
-                onNavigateToBlacklist = {
-                    navController.navigate(NavRoutes.Blacklist.route)
-                }
-            )
-        }
-
-        // ── Snippet Manager ──
-        composable(NavRoutes.SnippetManager.route) {
-            val viewModel = androidx.lifecycle.viewmodel.compose.viewModel<SnippetViewModel>(
-                factory = object : androidx.lifecycle.ViewModelProvider.Factory {
-                    @Suppress("UNCHECKED_CAST")
-                    override fun <T : androidx.lifecycle.ViewModel> create(modelClass: Class<T>): T {
-                        return SnippetViewModel(container.snippetRepository) as T
-                    }
-                }
-            )
-            SnippetManagerScreen(
-                viewModel = viewModel,
-                onNavigateBack = { navController.popBackStack() }
-            )
-        }
-
-        // ── Key Manager ──
-        composable(NavRoutes.KeyManager.route) {
-            val viewModel = androidx.lifecycle.viewmodel.compose.viewModel<KeyManagerViewModel>(
-                factory = object : androidx.lifecycle.ViewModelProvider.Factory {
-                    @Suppress("UNCHECKED_CAST")
-                    override fun <T : androidx.lifecycle.ViewModel> create(modelClass: Class<T>): T {
-                        return KeyManagerViewModel(
-                            keyManager = container.keyManager,
-                            modelPreferences = container.modelPreferences,
-                            quotaTracker = container.quotaTracker,
-                            aiProviderClient = container.aiProviderClient
-                        ) as T
-                    }
-                }
-            )
-            KeyManagerScreen(
-                viewModel = viewModel,
-                onNavigateBack = { navController.popBackStack() }
-            )
-        }
-
-        // ── App Blacklist ──
-        composable(NavRoutes.Blacklist.route) {
-            val viewModel = androidx.lifecycle.viewmodel.compose.viewModel<BlacklistViewModel>(
-                factory = object : androidx.lifecycle.ViewModelProvider.Factory {
-                    @Suppress("UNCHECKED_CAST")
-                    override fun <T : androidx.lifecycle.ViewModel> create(modelClass: Class<T>): T {
-                        return BlacklistViewModel(
-                            container.appContext,
-                            container.blacklistRepository
-                        ) as T
-                    }
-                }
-            )
-            BlacklistScreen(
-                viewModel = viewModel,
-                onNavigateBack = { navController.popBackStack() }
-            )
+    val startDestination = remember(container) {
+        if (OnboardingViewModel.shouldShowOnboardingOnLaunch(container)) {
+            NavRoutes.Onboarding.route
+        } else {
+            NavRoutes.Home.route
         }
     }
+
+    // Activity-scoped shared ViewModels so cross-screen handoffs (e.g. History -> Playground,
+    // Commands -> AddSnippet) work cleanly without fragile URL-encoded text arguments.
+    val dashboardViewModel: DashboardViewModel = viewModel(
+        factory = singleVmFactory { DashboardViewModel(container) }
+    )
+    val commandsViewModel: CommandsViewModel = viewModel(
+        factory = singleVmFactory { CommandsViewModel(container) }
+    )
+    val keyManagerViewModel: KeyManagerViewModel = viewModel(
+        factory = singleVmFactory {
+            KeyManagerViewModel(
+                keyManager = container.keyManager,
+                modelPreferences = container.modelPreferences,
+                quotaTracker = container.quotaTracker,
+                aiProviderClient = container.aiProviderClient,
+                engineStateRepository = container.engineStateRepository
+            )
+        }
+    )
+    val settingsViewModel: SettingsViewModel = viewModel(
+        factory = singleVmFactory { SettingsViewModel(container) }
+    )
+    val historyViewModel: HistoryViewModel = viewModel(
+        factory = singleVmFactory { HistoryViewModel(container) }
+    )
+
+    val navBackStackEntry by navController.currentBackStackEntryAsState()
+    val currentRoute = navBackStackEntry?.destination?.route
+    val showBottomBar = currentRoute in NavRoutes.bottomBarRoutes
+
+    fun navigateToTab(route: String) {
+        if (currentRoute == route) return
+        navController.navigate(route) {
+            popUpTo(NavRoutes.Home.route) {
+                saveState = true
+            }
+            launchSingleTop = true
+            restoreState = true
+        }
+    }
+
+    Scaffold(
+        modifier = Modifier.fillMaxSize(),
+        containerColor = FixPopColors.Surface,
+        contentColor = FixPopColors.OnSurface,
+        bottomBar = {
+            if (showBottomBar) {
+                FixPopBottomBar(
+                    currentRoute = currentRoute,
+                    onSelectTab = { tab -> navigateToTab(tab.route) }
+                )
+            }
+        }
+    ) { innerPadding ->
+        NavHost(
+            navController = navController,
+            startDestination = startDestination,
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding),
+            enterTransition = {
+                fadeIn(animationSpec = tween(FixPopMotion.SurfaceEnterMs, easing = FixPopMotion.EnterEasing))
+            },
+            exitTransition = {
+                fadeOut(animationSpec = tween(FixPopMotion.SurfaceExitMs, easing = FixPopMotion.ExitEasing))
+            },
+            popEnterTransition = { EnterTransition.None },
+            popExitTransition = { ExitTransition.None }
+        ) {
+            // ── Tab 1: Home (Dashboard) ──
+            composable(NavRoutes.Home.route) {
+                HomeScreen(
+                    viewModel = dashboardViewModel,
+                    onNavigateToKeys = { navigateToTab(NavRoutes.Keys.route) },
+                    onNavigateToSettings = { navigateToTab(NavRoutes.Settings.route) },
+                    onNavigateToHistory = {
+                        historyViewModel.refresh()
+                        navController.navigate(NavRoutes.History.route) {
+                            launchSingleTop = true
+                        }
+                    },
+                    onNavigateToOnboardingStep2 = {
+                        navController.navigate(NavRoutes.OnboardingStep2.route) {
+                            launchSingleTop = true
+                        }
+                    }
+                )
+            }
+
+            // ── Tab 2: Commands (Commands / Playground / Snippets) ──
+            composable(NavRoutes.Commands.route) {
+                CommandsScreen(
+                    viewModel = commandsViewModel,
+                    onNavigateToAddSnippet = { snippetId ->
+                        navController.navigate(NavRoutes.AddSnippet.createRoute(snippetId)) {
+                            launchSingleTop = true
+                        }
+                    }
+                )
+            }
+
+            // ── Tab 3: Keys ──
+            composable(NavRoutes.Keys.route) {
+                KeysScreen(viewModel = keyManagerViewModel)
+            }
+
+            // ── Tab 4: Settings ──
+            composable(NavRoutes.Settings.route) {
+                SettingsScreen(
+                    viewModel = settingsViewModel,
+                    onNavigateToOnboarding = {
+                        navController.navigate(NavRoutes.Onboarding.route) {
+                            launchSingleTop = true
+                        }
+                    }
+                )
+            }
+
+            // ── Contextual: Onboarding (Step 1..3) ──
+            composable(NavRoutes.Onboarding.route) {
+                val onboardingViewModel: OnboardingViewModel = viewModel(
+                    factory = singleVmFactory { OnboardingViewModel(container) }
+                )
+                OnboardingScreen(
+                    viewModel = onboardingViewModel,
+                    initialStep = OnboardingViewModel.STEP_API_KEY,
+                    onFinished = {
+                        dashboardViewModel.refreshState()
+                        navController.navigate(NavRoutes.Home.route) {
+                            popUpTo(navController.graph.id) { inclusive = true }
+                            launchSingleTop = true
+                        }
+                    }
+                )
+            }
+
+            // ── Contextual: Onboarding Step 2 (Direct from Home Systems Check) ──
+            composable(NavRoutes.OnboardingStep2.route) {
+                val onboardingViewModel: OnboardingViewModel = viewModel(
+                    factory = singleVmFactory { OnboardingViewModel(container) }
+                )
+                OnboardingScreen(
+                    viewModel = onboardingViewModel,
+                    initialStep = OnboardingViewModel.STEP_ENABLE_SERVICE,
+                    onFinished = {
+                        dashboardViewModel.refreshState()
+                        if (!navController.popBackStack()) {
+                            navController.navigate(NavRoutes.Home.route) {
+                                popUpTo(navController.graph.id) { inclusive = true }
+                                launchSingleTop = true
+                            }
+                        }
+                    }
+                )
+            }
+
+            // ── Contextual: History ──
+            composable(NavRoutes.History.route) {
+                HistoryScreen(
+                    viewModel = historyViewModel,
+                    onNavigateBack = { navController.popBackStack() },
+                    onReRunInPlayground = { trigger, originalText ->
+                        commandsViewModel.openPlayground(
+                            trigger = trigger,
+                            inputText = originalText
+                        )
+                        navController.navigate(NavRoutes.Commands.route) {
+                            popUpTo(NavRoutes.Home.route) { saveState = true }
+                            launchSingleTop = true
+                        }
+                    },
+                    onTryPlayground = {
+                        commandsViewModel.openPlayground()
+                        navController.navigate(NavRoutes.Commands.route) {
+                            popUpTo(NavRoutes.Home.route) { saveState = true }
+                            launchSingleTop = true
+                        }
+                    }
+                )
+            }
+
+            // ── Contextual: Add / Edit Snippet ──
+            composable(
+                route = NavRoutes.AddSnippet.route,
+                arguments = listOf(
+                    navArgument(NavRoutes.AddSnippet.ARG_SNIPPET_ID) {
+                        type = NavType.LongType
+                        defaultValue = -1L
+                    }
+                )
+            ) { entry ->
+                val rawId = entry.arguments?.getLong(NavRoutes.AddSnippet.ARG_SNIPPET_ID) ?: -1L
+                val snippetId = rawId.takeIf { it > 0L }
+                AddSnippetScreen(
+                    viewModel = commandsViewModel,
+                    snippetId = snippetId,
+                    onNavigateBack = { navController.popBackStack() }
+                )
+            }
+        }
+    }
+}
+
+private inline fun <reified VM : ViewModel> singleVmFactory(
+    crossinline create: () -> VM
+): ViewModelProvider.Factory = object : ViewModelProvider.Factory {
+    @Suppress("UNCHECKED_CAST")
+    override fun <T : ViewModel> create(modelClass: Class<T>): T = create() as T
 }

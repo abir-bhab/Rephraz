@@ -44,7 +44,8 @@ data class ReplacementHistoryEntry(
     val originalPreview: String,
     val resultPreview: String,
     val modelUsed: String? = null,
-    val providerUsed: String? = null
+    val providerUsed: String? = null,
+    val speedMode: SpeedMode? = null
 )
 
 /**
@@ -150,6 +151,52 @@ class EngineStateRepository private constructor(
             clockMs = clockMs,
             zoneId = zoneId
         )
+
+        internal fun serializeHistoryEntries(entries: Iterable<ReplacementHistoryEntry>): String {
+            return JSONArray().apply {
+                for (entry in entries) {
+                    put(JSONObject().apply {
+                        put("ts", entry.timestampMs)
+                        put("trigger", entry.trigger)
+                        put("pkg", entry.packageName)
+                        put("orig", entry.originalPreview)
+                        put("res", entry.resultPreview)
+                        if (entry.modelUsed != null) put("model", entry.modelUsed)
+                        if (entry.providerUsed != null) put("provider", entry.providerUsed)
+                        if (entry.speedMode != null) put("speedMode", entry.speedMode.name)
+                    })
+                }
+            }.toString()
+        }
+
+        internal fun deserializeHistoryEntries(raw: String): List<ReplacementHistoryEntry> {
+            val arr = JSONArray(raw)
+            val result = ArrayList<ReplacementHistoryEntry>(arr.length())
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val speedRaw = if (obj.has("speedMode") && !obj.isNull("speedMode")) {
+                    obj.optString("speedMode", "").takeIf { it.isNotEmpty() }
+                } else {
+                    null
+                }
+                val parsedSpeed = speedRaw?.let { name ->
+                    SpeedMode.entries.find { it.name.equals(name, ignoreCase = true) }
+                }
+                result.add(
+                    ReplacementHistoryEntry(
+                        timestampMs = obj.optLong("ts", 0L),
+                        trigger = obj.optString("trigger", ""),
+                        packageName = obj.optString("pkg", ""),
+                        originalPreview = obj.optString("orig", ""),
+                        resultPreview = obj.optString("res", ""),
+                        modelUsed = obj.optString("model", "").takeIf { it.isNotEmpty() },
+                        providerUsed = obj.optString("provider", "").takeIf { it.isNotEmpty() },
+                        speedMode = parsedSpeed
+                    )
+                )
+            }
+            return result
+        }
     }
 
     private val lock = Any()
@@ -254,7 +301,12 @@ class EngineStateRepository private constructor(
         originalText: String,
         resultText: String,
         modelUsed: String? = null,
-        providerUsed: Provider? = null
+        providerUsed: Provider? = null,
+        speedMode: SpeedMode? = if (modelUsed != null || providerUsed != null) {
+            modelPreferences.getSpeedMode()
+        } else {
+            null
+        }
     ) {
         val normTrigger = normalizeTriggerKey(trigger)
         val now = clockMs()
@@ -272,7 +324,8 @@ class EngineStateRepository private constructor(
                     originalPreview = originalText.take(MAX_PREVIEW_CHARS),
                     resultPreview = resultText.take(MAX_PREVIEW_CHARS),
                     modelUsed = modelUsed,
-                    providerUsed = providerUsed?.name
+                    providerUsed = providerUsed?.name,
+                    speedMode = speedMode
                 )
             )
             while (history.size > MAX_HISTORY_ENTRIES) {
@@ -437,19 +490,7 @@ class EngineStateRepository private constructor(
 
     private fun saveReplacementStateLocked() {
         val localPrefs = prefs ?: return
-        val historyArr = JSONArray().apply {
-            for (entry in history) {
-                put(JSONObject().apply {
-                    put("ts", entry.timestampMs)
-                    put("trigger", entry.trigger)
-                    put("pkg", entry.packageName)
-                    put("orig", entry.originalPreview)
-                    put("res", entry.resultPreview)
-                    if (entry.modelUsed != null) put("model", entry.modelUsed)
-                    if (entry.providerUsed != null) put("provider", entry.providerUsed)
-                })
-            }
-        }
+        val historyJson = serializeHistoryEntries(history)
         val weeklyObj = JSONObject().apply {
             for ((dateStr, bucket) in dailyCommandBuckets) {
                 put(dateStr, JSONObject().apply {
@@ -468,7 +509,7 @@ class EngineStateRepository private constructor(
         }
         runCatching {
             val editor = localPrefs.edit()
-                .putString(KEY_HISTORY_JSON, historyArr.toString())
+                .putString(KEY_HISTORY_JSON, historyJson)
                 .putString(KEY_WEEKLY_USAGE_JSON, weeklyObj.toString())
             if (lastObj != null) {
                 editor.putString(KEY_LAST_REPLACEMENT_JSON, lastObj.toString())
@@ -505,20 +546,8 @@ class EngineStateRepository private constructor(
 
         runCatching {
             localPrefs.getString(KEY_HISTORY_JSON, null)?.let { raw ->
-                val arr = JSONArray(raw)
-                for (i in 0 until arr.length()) {
-                    val obj = arr.optJSONObject(i) ?: continue
-                    history.addLast(
-                        ReplacementHistoryEntry(
-                            timestampMs = obj.optLong("ts", 0L),
-                            trigger = obj.optString("trigger", ""),
-                            packageName = obj.optString("pkg", ""),
-                            originalPreview = obj.optString("orig", ""),
-                            resultPreview = obj.optString("res", ""),
-                            modelUsed = obj.optString("model", "").takeIf { it.isNotEmpty() },
-                            providerUsed = obj.optString("provider", "").takeIf { it.isNotEmpty() }
-                        )
-                    )
+                for (entry in deserializeHistoryEntries(raw)) {
+                    history.addLast(entry)
                 }
             }
         }

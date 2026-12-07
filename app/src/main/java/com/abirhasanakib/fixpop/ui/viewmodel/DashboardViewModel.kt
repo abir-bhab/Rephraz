@@ -7,21 +7,25 @@ import android.content.Context
 import android.os.PowerManager
 import android.view.accessibility.AccessibilityManager
 import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
 import com.abirhasanakib.fixpop.di.AppContainer
 import com.abirhasanakib.fixpop.engine.EngineStateSnapshot
+import com.abirhasanakib.fixpop.engine.ModelQuotaInfo
+import com.abirhasanakib.fixpop.engine.RestrictedSettingsResolution
 import com.abirhasanakib.fixpop.engine.SetupState
+import com.abirhasanakib.fixpop.engine.UserMessages
 import com.abirhasanakib.fixpop.service.ServiceDiagnostics
 import com.abirhasanakib.fixpop.service.TextReplaceService
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 
 /**
- * ViewModel for the Dashboard screen.
+ * ViewModel for the Home (Dashboard) screen.
  *
- * Bridges [AppContainer.setupManager] (Rule B adaptive 2-step setup),
- * [AppContainer.engineStateRepository] (P6 unified engine snapshot), OS-kill detection,
- * and live diagnostic snapshots refreshed on screen resume.
+ * Bridges [AppContainer.setupManager], [AppContainer.engineStateRepository],
+ * [AppContainer.quotaTracker], OS-kill detection, and live system checks.
  */
 class DashboardViewModel(private val container: AppContainer) : ViewModel() {
 
@@ -31,10 +35,14 @@ class DashboardViewModel(private val container: AppContainer) : ViewModel() {
         val isAccessibilityEnabled: Boolean = false,
         val isServiceConnected: Boolean = false,
         val isBatteryOptimizationIgnored: Boolean = false,
+        val activeProviderKeyCount: Int = 0,
+        val totalKeyCount: Int = 0,
+        val effectiveModelQuota: ModelQuotaInfo? = null,
+        val nextQuotaResetLabel: String = "",
         val setupState: SetupState = SetupState(
             steps = emptyList(),
             totalSteps = 1,
-            restrictedSettingsResolution = com.abirhasanakib.fixpop.engine.RestrictedSettingsResolution.NOT_APPLICABLE,
+            restrictedSettingsResolution = RestrictedSettingsResolution.NOT_APPLICABLE,
             isAccessibilityRunning = false,
             isSetupComplete = false,
             needsRestrictedSettingsStep = false
@@ -52,6 +60,11 @@ class DashboardViewModel(private val container: AppContainer) : ViewModel() {
 
     init {
         refreshState()
+        viewModelScope.launch {
+            container.engineStateRepository.state.collect { snap ->
+                publishState(snap)
+            }
+        }
     }
 
     /**
@@ -80,12 +93,36 @@ class DashboardViewModel(private val container: AppContainer) : ViewModel() {
             isAccessibilityRunning = isConnected,
             isBatteryOptimizationExempt = batteryExempt
         )
+        publishState(engineSnap, isEnabled, isConnected, batteryExempt)
+    }
+
+    private fun publishState(
+        engineSnap: EngineStateSnapshot,
+        isEnabledOverride: Boolean? = null,
+        isConnectedOverride: Boolean? = null,
+        batteryExemptOverride: Boolean? = null
+    ) {
+        val isEnabled = isEnabledOverride ?: engineSnap.systemsCheck.isAccessibilityEnabled
+        val isConnected = isConnectedOverride ?: engineSnap.isServiceRunning
+        val batteryExempt = batteryExemptOverride ?: engineSnap.systemsCheck.isBatteryOptimizationExempt
         val health = ServiceDiagnostics.healthSnapshot()
+
+        val activeKeys = container.keyManager.getKeys(engineSnap.activeProvider).size
+        val totalKeys = com.abirhasanakib.fixpop.data.secure.KeyManager.Provider.entries
+            .sumOf { container.keyManager.getKeys(it).size }
+        val effectiveQuota = container.quotaTracker.getModelQuota(engineSnap.effectiveModel)
+        val resetLabel = UserMessages.formatApproxResetTime(
+            effectiveQuota.exhaustedUntilMs ?: container.quotaTracker.nextResetEpochMs()
+        )
 
         _state.value = DashboardState(
             isAccessibilityEnabled = isEnabled,
             isServiceConnected = isConnected,
             isBatteryOptimizationIgnored = batteryExempt,
+            activeProviderKeyCount = activeKeys,
+            totalKeyCount = totalKeys,
+            effectiveModelQuota = effectiveQuota,
+            nextQuotaResetLabel = resetLabel,
             setupState = engineSnap.setupState,
             engineState = engineSnap,
             diagnosticsHealthSummary = health.formatOneLine(),
@@ -93,6 +130,12 @@ class DashboardViewModel(private val container: AppContainer) : ViewModel() {
             recentTraces = ServiceDiagnostics.traceSnapshot()
         )
     }
+
+    fun resolveAppDisplayName(packageName: String): String =
+        UiFormatters.resolveAppDisplayName(appContext, packageName)
+
+    fun formatRelativeTime(timestampMs: Long): String =
+        UiFormatters.formatRelativeTime(timestampMs)
 
     fun markRestrictedSettingsOpened() {
         container.setupManager.markRestrictedSettingsOpened()

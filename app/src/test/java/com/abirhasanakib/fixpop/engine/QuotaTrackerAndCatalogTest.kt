@@ -376,14 +376,14 @@ class QuotaTrackerAndCatalogTest {
         assertTrue(viewModel.isModelUnavailable(Provider.GEMINI, "gemini-3.35-flash-model"))
         assertFalse(viewModel.isModelUnavailable(Provider.GEMINI, "gemma-3-27b-it"))
 
-        // Source-level contract guard: KeyManagerScreen.kt must NOT have .take(8) or outer verticalScroll
+        // Source-level contract guard: KeysScreen.kt must NOT have .take(8) or outer verticalScroll
         val screenFile = listOf(
-            java.io.File("src/main/java/com/abirhasanakib/fixpop/ui/screen/KeyManagerScreen.kt"),
-            java.io.File("app/src/main/java/com/abirhasanakib/fixpop/ui/screen/KeyManagerScreen.kt")
+            java.io.File("src/main/java/com/abirhasanakib/fixpop/ui/screen/KeysScreen.kt"),
+            java.io.File("app/src/main/java/com/abirhasanakib/fixpop/ui/screen/KeysScreen.kt")
         ).first { it.exists() }
         val screenSource = screenFile.readText()
-        assertFalse("KeyManagerScreen.kt must NOT contain .take(8)", screenSource.contains(".take(8)"))
-        assertFalse("KeyManagerScreen.kt must NOT use outer verticalScroll", screenSource.contains("verticalScroll("))
-        assertTrue("KeyManagerScreen.kt must use LazyColumn", screenSource.contains("LazyColumn("))
+        assertFalse("KeysScreen.kt must NOT contain .take(8)", screenSource.contains(".take(8)"))
+        assertFalse("KeysScreen.kt must NOT use outer verticalScroll", screenSource.contains("verticalScroll("))
+        assertTrue("KeysScreen.kt must use LazyColumn", screenSource.contains("LazyColumn("))
     }
 }

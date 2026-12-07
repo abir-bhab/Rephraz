@@ -202,4 +202,133 @@ class EngineStateAndSetupTest {
         // Verify Display/Overlay and Battery are NEVER in setup steps
         assertEquals(setOf(SetupStepId.ALLOW_RESTRICTED_SETTINGS, SetupStepId.ENABLE_ACCESSIBILITY), SetupStepId.entries.toSet())
     }
+
+    // ──────────────────────────────────────────────
+    // D1: ReplacementHistoryEntry.speedMode recording & backwards-compatible serialization
+    // ──────────────────────────────────────────────
+
+    @Test
+    fun d1_historyEntry_recordsActiveSpeedModeForAiAndNullForStatic() {
+        val keyManager = KeyManager.createForTesting(
+            keys = mapOf(Provider.GEMINI to listOf("test-gemini-key-4321")),
+            activeProvider = Provider.GEMINI
+        )
+        val modelPreferences = ModelPreferences.createForTesting(speedMode = SpeedMode.BALANCED)
+        val repo = EngineStateRepository.createForTesting(
+            keyManager = keyManager,
+            modelPreferences = modelPreferences
+        )
+
+        repo.recordSuccessfulReplacement(
+            trigger = "?polish",
+            packageName = "com.whatsapp",
+            originalText = "hi there",
+            resultText = "Hello there.",
+            modelUsed = "gemini-3.5-flash",
+            providerUsed = Provider.GEMINI
+        )
+        modelPreferences.setSpeedMode(SpeedMode.QUALITY)
+        repo.recordSuccessfulReplacement(
+            trigger = "?formal",
+            packageName = "com.google.android.gm",
+            originalText = "yo",
+            resultText = "Dear Sir,",
+            modelUsed = "gemini-3.5-pro",
+            providerUsed = Provider.GEMINI
+        )
+        repo.recordSuccessfulReplacement(
+            trigger = "?sig",
+            packageName = "com.google.android.gm",
+            originalText = "?sig",
+            resultText = "Best regards,",
+            modelUsed = null,
+            providerUsed = null
+        )
+
+        val entries = repo.snapshot().historyEntries
+        assertEquals(3, entries.size)
+        assertEquals("?sig", entries[0].trigger)
+        assertNull("Static snippet should have null speedMode", entries[0].speedMode)
+        assertEquals("?formal", entries[1].trigger)
+        assertEquals(SpeedMode.QUALITY, entries[1].speedMode)
+        assertEquals("?polish", entries[2].trigger)
+        assertEquals(SpeedMode.BALANCED, entries[2].speedMode)
+    }
+
+    @Test
+    fun d1_historySerialization_roundTripsNewEntriesAndHandlesLegacyNullMissingSpeedMode() {
+        val newEntries = listOf(
+            ReplacementHistoryEntry(
+                timestampMs = 1_700_000_000_000L,
+                trigger = "?fix",
+                packageName = "com.whatsapp",
+                originalPreview = "helo wrld",
+                resultPreview = "Hello world",
+                modelUsed = "gemini-3.5-flash-lite",
+                providerUsed = "GEMINI",
+                speedMode = SpeedMode.FAST
+            ),
+            ReplacementHistoryEntry(
+                timestampMs = 1_700_000_005_000L,
+                trigger = "?sig",
+                packageName = "com.whatsapp",
+                originalPreview = "?sig",
+                resultPreview = "Best,",
+                modelUsed = null,
+                providerUsed = null,
+                speedMode = null
+            )
+        )
+
+        val serialized = EngineStateRepository.serializeHistoryEntries(newEntries)
+        val roundTripped = EngineStateRepository.deserializeHistoryEntries(serialized)
+        assertEquals(newEntries, roundTripped)
+
+        // Legacy persisted JSON without speedMode field, with explicit null, and with empty string
+        val legacyJson = """
+            [
+              {
+                "ts": 1700000000000,
+                "trigger": "?fix",
+                "pkg": "com.whatsapp",
+                "orig": "old text",
+                "res": "Fixed text",
+                "model": "gemini-3.5-flash-lite",
+                "provider": "GEMINI"
+              },
+              {
+                "ts": 1700000001000,
+                "trigger": "?polish",
+                "pkg": "com.whatsapp",
+                "orig": "rough",
+                "res": "Polished",
+                "speedMode": null
+              },
+              {
+                "ts": 1700000002000,
+                "trigger": "?formal",
+                "pkg": "com.whatsapp",
+                "orig": "hey",
+                "res": "Hello",
+                "speedMode": ""
+              },
+              {
+                "ts": 1700000003000,
+                "trigger": "?imp",
+                "pkg": "com.whatsapp",
+                "orig": "ok",
+                "res": "Great",
+                "speedMode": "BALANCED"
+              }
+            ]
+        """.trimIndent()
+
+        val deserialized = EngineStateRepository.deserializeHistoryEntries(legacyJson)
+        assertEquals(4, deserialized.size)
+        assertNull("Missing speedMode must deserialize to null", deserialized[0].speedMode)
+        assertEquals("?fix", deserialized[0].trigger)
+        assertNull("Null speedMode must deserialize to null", deserialized[1].speedMode)
+        assertNull("Empty speedMode must deserialize to null", deserialized[2].speedMode)
+        assertEquals(SpeedMode.BALANCED, deserialized[3].speedMode)
+    }
 }
