@@ -7,6 +7,7 @@ import com.swiftslate.data.secure.KeyManager.Provider
 import com.swiftslate.engine.ModelCandidate
 import com.swiftslate.engine.ModelCatalog
 import com.swiftslate.engine.ModelDescriptor
+import com.swiftslate.engine.ModelFamily
 import com.swiftslate.engine.ModelPreferences
 import com.swiftslate.engine.QuotaTracker
 import kotlinx.coroutines.CancellationException
@@ -36,14 +37,18 @@ import kotlin.coroutines.resumeWithException
  * OpenAI-compatible endpoints (Ollama, LM Studio, etc.).
  *
  * Key behaviors:
- * - Default Gemini model is `gemini-3.5-flash-lite` (Fast / Lite-class, thinking OFF) per Rule A & P2.
- * - Counts per-model requests locally in [QuotaTracker] and stops sending to daily-exhausted models (P1).
+ * - Default Gemini model is `gemini-3.5-flash-lite` (Fast / Lite-class) per Rule A & P2.
+ * - Uses the live-proven Gemini request shape (`system_instruction`, full user instruction + payload,
+ *   `temperature=0.3`, `maxOutputTokens=4096`, `topP=0.9`, `topK=40`) and applies per-family
+ *   thinking rules (NEVER sends `thinkingBudget` on Gemini 3.x / 4.x / Gemma / Legacy; sends
+ *   `thinkingBudget=0` only on Gemini 2.5 when `thinkingOff` is true).
+ * - Counts per-model requests locally in [QuotaTracker], stops sending to daily-exhausted models (P1),
+ *   and remembers 404/unavailable models per key fingerprint so they are skipped without retry.
  * - Fetches available models from Google's `/v1beta/models` (or OpenAI `/models`) with offline fallback (P2).
- * - Distinguishes daily-quota 429 (0 retries, fail fast, mark exhausted) from per-minute 429
+ * - Distinguishes daily-quota / limit-0 429 (0 retries, fail fast, mark exhausted) from per-minute 429
  *   (at most 2 short backoff retries) while preserving bounded retry for 5xx/timeouts (P4).
  * - Automatically falls back across models (`other Lite -> Flash -> Gemma`) and across other
  *   providers with keys when unpinned, while strictly respecting manual model pins (P5).
- * - Trims request payloads and disables Gemini thinking on Fast/Balanced modes for minimal latency (P8).
  * - Never exposes full API keys in URLs, logs, or diagnostics (last 4 characters only) (P3).
  */
 class AiProviderClient(
@@ -90,29 +95,30 @@ class AiProviderClient(
         private const val POOL_MAX_IDLE_CONNECTIONS = 4
         private const val POOL_KEEP_ALIVE_SECONDS = 90L
 
+        private const val MAX_DIAGNOSTIC_ERROR_CHARS = 300
+
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
+        private val API_KEY_TOKEN_REGEX =
+            Regex("""\b(?:AIza[A-Za-z0-9_-]{12,}|gsk_[A-Za-z0-9_-]{12,}|sk-[A-Za-z0-9_-]{12,})\b""")
+        private val QUERY_KEY_REGEX =
+            Regex("""([?&]key=)[^&\s"']+""", RegexOption.IGNORE_CASE)
+
         /**
-         * Concise system guardrail enforced once in system_instruction (trimmed for latency, P8).
+         * Strict output-faithfulness system guardrail sent with EVERY command.
+         * Enforces transforming only the user's original text while preserving meaning, facts,
+         * names, numbers, and context, and returning ONLY the transformed text.
          */
-        private const val SYSTEM_GUARDRAIL =
-            "Text transformation engine. Return ONLY the transformed text. " +
-                "No quotes, markdown, code fences, intros, or explanations. " +
-                "If input is empty or cannot be processed, return it unchanged."
-
-        private val LONG_OUTPUT_TRIGGERS = setOf(
-            "?expand", "?outline", "?steps", "?explain", "?debug",
-            "?brainstorm", "?youtube", "?linkedin", "?compare", "?proscons", "?table"
-        )
-
-        private val SHORT_OUTPUT_TRIGGERS = setOf(
-            "?fix", "?grammar", "?shorten", "?short", "?tldr", "?tweet"
-        )
-
-        private val REDUNDANT_OUTPUT_SUFFIX_REGEX = Regex(
-            """\s*Output ONLY the final[^.]*\.(?:\s*Do not include explanations[^.]*\.)?$""",
-            RegexOption.IGNORE_CASE
-        )
+        internal const val SYSTEM_GUARDRAIL =
+            "You are a faithful text transformation engine. You receive an instruction and the user's original text. " +
+                "Transform ONLY the user's original text and nothing else. " +
+                "Preserve the original meaning, facts, names, numbers, and context. " +
+                "Apply ONLY the exact change named by the instruction " +
+                "(e.g., fix grammar/spelling only, shorten with the same content, or apply a formal tone with the same content). " +
+                "Never invent new content, never add unrelated text, and never drift to a different message. " +
+                "Output ONLY the transformed text with no quotes, backticks, markdown, code blocks, " +
+                "conversational intros (e.g., 'Here is...', 'Sure!'), explanations, or disclaimers; " +
+                "if empty or unprocessable, return the input unchanged."
 
         /**
          * Build the default OkHttpClient tuned for mobile LLM latency with
@@ -134,30 +140,23 @@ class AiProviderClient(
             .retryOnConnectionFailure(true)
             .build()
 
-        /**
-         * Strip redundant output-only boilerplate from per-command instructions when the same
-         * constraint is already carried in [SYSTEM_GUARDRAIL] (P8 payload trimming).
-         */
-        internal fun trimInstructionForRequest(instruction: String): String {
-            val trimmed = instruction.trim()
-            val stripped = REDUNDANT_OUTPUT_SUFFIX_REGEX.replace(trimmed, "").trim()
-            return if (stripped.length >= 12) stripped else trimmed
-        }
-
-        /**
-         * Compute a tight `maxOutputTokens` budget sized to the payload and command type (P8).
-         */
-        internal fun computeMaxOutputTokens(payloadText: String, trigger: String?): Int {
-            val normTrigger = trigger?.trim()?.lowercase()
-            val approxInputTokens = (payloadText.length / 3).coerceAtLeast(32)
-            return when {
-                normTrigger in SHORT_OUTPUT_TRIGGERS ->
-                    (approxInputTokens * 2 + 128).coerceIn(256, 1536)
-                normTrigger in LONG_OUTPUT_TRIGGERS ->
-                    (approxInputTokens * 4 + 512).coerceIn(1024, 4096)
-                else ->
-                    (approxInputTokens * 3 + 256).coerceIn(512, 2048)
+        internal fun sanitizeDiagnosticText(
+            raw: String,
+            apiKey: String? = null,
+            maxChars: Int = MAX_DIAGNOSTIC_ERROR_CHARS
+        ): String {
+            var cleaned = raw.replace(Regex("""[\r\n\t]+"""), " ").trim()
+            val trimmedKey = apiKey?.trim().orEmpty()
+            if (trimmedKey.length >= 6 && cleaned.contains(trimmedKey)) {
+                cleaned = cleaned.replace(trimmedKey, "…${trimmedKey.takeLast(4)}")
             }
+            cleaned = API_KEY_TOKEN_REGEX.replace(cleaned) { match ->
+                "…${match.value.takeLast(4)}"
+            }
+            cleaned = QUERY_KEY_REGEX.replace(cleaned) { match ->
+                "${match.groupValues[1]}***"
+            }
+            return cleaned.take(maxChars)
         }
     }
 
@@ -165,6 +164,7 @@ class AiProviderClient(
         data class Success(val text: String) : SingleRequestOutcome()
         data class DailyQuota429(val message: String, val resetEpochMs: Long) : SingleRequestOutcome()
         data class PerMinute429(val message: String) : SingleRequestOutcome()
+        data class ModelUnavailable(val message: String, val code: Int = 404) : SingleRequestOutcome()
         data class AuthFailure(val code: Int, val message: String) : SingleRequestOutcome()
         data class TransientFailure(val error: AiResult.Error) : SingleRequestOutcome()
         data class PermanentFailure(val error: AiResult.Error) : SingleRequestOutcome()
@@ -241,9 +241,14 @@ class AiProviderClient(
                     Provider.GROQ, Provider.OPENAI -> ModelCatalog.parseOpenAiModelsResponse(body, provider)
                 }
                 if (parsed.isNotEmpty()) {
-                    modelPreferences.updateFetchedModels(provider, parsed)
-                    onDiagnostic?.invoke("MODELS_OK", "${provider.name} count=${parsed.size}")
-                    parsed
+                    val keyFp = KeyManager.keyFingerprint(apiKey)
+                    val unavailable = quotaTracker.getUnavailableModelsForKey(keyFp)
+                    modelPreferences.updateFetchedModels(provider, parsed, dropUnavailable = unavailable)
+                    val available = modelPreferences.getAvailableModels(provider)
+                    val normUnavailable = unavailable.map { ModelCatalog.normalizeModelId(it) }.toSet()
+                    val droppedCount = parsed.count { ModelCatalog.normalizeModelId(it.id) in normUnavailable }
+                    onDiagnostic?.invoke("MODELS_OK", "${provider.name} count=${available.size} dropped=$droppedCount")
+                    available
                 } else {
                     modelPreferences.getAvailableModels(provider)
                 }
@@ -280,11 +285,23 @@ class AiProviderClient(
             return@withContext AiResult.NoKeysConfigured
         }
 
-        val primaryPlan = modelPreferences.resolvePlan(activeProvider, trigger)
+        val activeKeyFp = keyManager.getActiveKeyFingerprint(activeProvider)
+        val unavailableModels = activeKeyFp?.let { quotaTracker.getUnavailableModelsForKey(it) }.orEmpty()
+        val primaryPlan = modelPreferences.resolvePlan(activeProvider, trigger, unavailableModels)
 
         // Pinned model: strictly respect the user's pin and never silently fall back (P5)
         if (primaryPlan.isPinned) {
             val pinnedCandidate = primaryPlan.candidates.first()
+            if (activeKeyFp != null && quotaTracker.isUnavailableForKey(activeKeyFp, pinnedCandidate.modelId)) {
+                onDiagnostic?.invoke("MODEL_UNAVAILABLE", "${activeProvider.name}/${pinnedCandidate.modelId} pinned=true cached=true")
+                return@withContext AiResult.Error(
+                    message = "Model ${pinnedCandidate.modelId} is not available for your API key",
+                    code = 404,
+                    kind = AiErrorKind.MODEL_UNAVAILABLE,
+                    modelId = pinnedCandidate.modelId,
+                    isPinnedModel = true
+                )
+            }
             if (quotaTracker.isExhausted(pinnedCandidate.modelId)) {
                 val resetMs = quotaTracker.getExhaustedUntilMs(pinnedCandidate.modelId)
                 onDiagnostic?.invoke("QUOTA_BLOCKED", "${activeProvider.name}/${pinnedCandidate.modelId} pinned=true")
@@ -310,15 +327,29 @@ class AiProviderClient(
 
         // Auto mode: iterate ordered candidates within active provider (other Lite -> Flash -> Gemma)
         var switchedFromModel: String? = null
+        var switchedBecauseUnavailable = false
         var exhaustedResetMs: Long? = null
-        var allDailyExhausted = true
+        var sawAnyDailyExhausted = false
+        var sawAnyUnavailable = unavailableModels.isNotEmpty() && primaryPlan.candidates.isEmpty()
+        var canCrossProviderFallback = true
 
         for (candidate in primaryPlan.candidates) {
+            if (activeKeyFp != null && quotaTracker.isUnavailableForKey(activeKeyFp, candidate.modelId)) {
+                if (switchedFromModel == null && candidate.modelId == primaryPlan.primaryModelId) {
+                    switchedFromModel = candidate.modelId
+                    switchedBecauseUnavailable = true
+                }
+                sawAnyUnavailable = true
+                continue
+            }
+
             if (quotaTracker.isExhausted(candidate.modelId)) {
                 if (switchedFromModel == null && candidate.modelId == primaryPlan.primaryModelId) {
                     switchedFromModel = candidate.modelId
                     exhaustedResetMs = quotaTracker.getExhaustedUntilMs(candidate.modelId)
+                    switchedBecauseUnavailable = false
                 }
+                sawAnyDailyExhausted = true
                 continue
             }
 
@@ -335,31 +366,48 @@ class AiProviderClient(
                 is AiResult.Success -> {
                     return@withContext result.copy(
                         switchedFromModel = switchedFromModel,
-                        exhaustedResetTimeMs = exhaustedResetMs
+                        exhaustedResetTimeMs = exhaustedResetMs,
+                        switchedBecauseUnavailable = switchedBecauseUnavailable
                     )
                 }
                 is AiResult.NoKeysConfigured -> return@withContext result
                 is AiResult.Error -> {
-                    if (result.kind == AiErrorKind.DAILY_QUOTA_EXHAUSTED) {
-                        if (switchedFromModel == null) {
-                            switchedFromModel = candidate.modelId
-                            exhaustedResetMs = result.resetTimeMs
+                    when (result.kind) {
+                        AiErrorKind.MODEL_UNAVAILABLE -> {
+                            sawAnyUnavailable = true
+                            if (switchedFromModel == null) {
+                                switchedFromModel = candidate.modelId
+                                switchedBecauseUnavailable = true
+                            }
+                            continue
                         }
-                        continue
-                    } else {
-                        allDailyExhausted = false
-                        return@withContext result
+                        AiErrorKind.DAILY_QUOTA_EXHAUSTED -> {
+                            sawAnyDailyExhausted = true
+                            if (switchedFromModel == null) {
+                                switchedFromModel = candidate.modelId
+                                exhaustedResetMs = result.resetTimeMs
+                                switchedBecauseUnavailable = false
+                            }
+                            continue
+                        }
+                        else -> {
+                            canCrossProviderFallback = false
+                            return@withContext result
+                        }
                     }
                 }
             }
         }
 
-        // Cross-provider fallback when active provider is completely daily-quota exhausted (P5)
-        if (allDailyExhausted) {
+        // Cross-provider fallback when active provider has no usable models left (exhausted or unavailable) (P5)
+        if (canCrossProviderFallback) {
             val otherProviders = keyManager.getOtherProvidersWithKeys(exclude = activeProvider)
             for (fallbackProvider in otherProviders) {
-                val fbPlan = modelPreferences.resolvePlan(fallbackProvider, trigger)
+                val fbKeyFp = keyManager.getActiveKeyFingerprint(fallbackProvider)
+                val fbUnavailable = fbKeyFp?.let { quotaTracker.getUnavailableModelsForKey(it) }.orEmpty()
+                val fbPlan = modelPreferences.resolvePlan(fallbackProvider, trigger, fbUnavailable)
                 for (fbCandidate in fbPlan.candidates) {
+                    if (fbKeyFp != null && quotaTracker.isUnavailableForKey(fbKeyFp, fbCandidate.modelId)) continue
                     if (quotaTracker.isExhausted(fbCandidate.modelId)) continue
 
                     onDiagnostic?.invoke(
@@ -378,12 +426,15 @@ class AiProviderClient(
                         is AiResult.Success -> {
                             return@withContext fbResult.copy(
                                 switchedFromModel = switchedFromModel ?: primaryPlan.primaryModelId,
-                                exhaustedResetTimeMs = exhaustedResetMs
+                                exhaustedResetTimeMs = exhaustedResetMs,
+                                switchedBecauseUnavailable = switchedBecauseUnavailable
                             )
                         }
                         is AiResult.NoKeysConfigured -> break
                         is AiResult.Error -> {
-                            if (fbResult.kind == AiErrorKind.DAILY_QUOTA_EXHAUSTED) {
+                            if (fbResult.kind == AiErrorKind.DAILY_QUOTA_EXHAUSTED ||
+                                fbResult.kind == AiErrorKind.MODEL_UNAVAILABLE
+                            ) {
                                 continue
                             } else {
                                 return@withContext fbResult
@@ -392,6 +443,16 @@ class AiProviderClient(
                     }
                 }
             }
+        }
+
+        if (!sawAnyDailyExhausted && sawAnyUnavailable) {
+            return@withContext AiResult.Error(
+                message = "No available models for your API key",
+                code = 404,
+                kind = AiErrorKind.MODEL_UNAVAILABLE,
+                modelId = primaryPlan.primaryModelId,
+                isPinnedModel = false
+            )
         }
 
         val finalResetMs = exhaustedResetMs ?: quotaTracker.nextResetEpochMs()
@@ -432,7 +493,7 @@ class AiProviderClient(
 
             Log.d(TAG, "Attempt $attempt/$MAX_RETRIES provider=${provider.name} model=${candidate.modelId}")
 
-            when (val outcome = executeSingleRequest(provider, candidate, apiKey, payloadText, instruction, trigger)) {
+            when (val outcome = executeSingleRequest(provider, candidate, apiKey, payloadText, instruction)) {
                 is SingleRequestOutcome.Success -> {
                     onKeyValidationResult?.invoke(provider, true)
                     return AiResult.Success(
@@ -443,7 +504,7 @@ class AiProviderClient(
                 }
 
                 is SingleRequestOutcome.DailyQuota429 -> {
-                    // P1 + P4: Daily-quota 429 -> NO retry, fail fast, record exhausted state
+                    // P1 + P4: Daily-quota / limit-0 429 -> NO retry, fail fast, record exhausted state
                     val recordedReset = quotaTracker.markExhausted(candidate.modelId, outcome.resetEpochMs)
                     onDiagnostic?.invoke(
                         "QUOTA_EXHAUSTED",
@@ -456,6 +517,25 @@ class AiProviderClient(
                         kind = AiErrorKind.DAILY_QUOTA_EXHAUSTED,
                         modelId = candidate.modelId,
                         resetTimeMs = recordedReset,
+                        isPinnedModel = isPinned
+                    )
+                }
+
+                is SingleRequestOutcome.ModelUnavailable -> {
+                    // Item 5: HTTP 404 / deprecated model -> 0 retries, persist per-key unavailability
+                    val keyFp = KeyManager.keyFingerprint(apiKey)
+                    quotaTracker.markUnavailableForKey(keyFp, candidate.modelId)
+                    val safeDetail = sanitizeDiagnosticText(outcome.message, apiKey, MAX_DIAGNOSTIC_ERROR_CHARS)
+                    onDiagnostic?.invoke(
+                        "MODEL_UNAVAILABLE",
+                        "${provider.name}/${candidate.modelId} key=…${apiKey.takeLast(4)}: $safeDetail"
+                    )
+                    return AiResult.Error(
+                        message = outcome.message,
+                        code = 404,
+                        isTimeout = false,
+                        kind = AiErrorKind.MODEL_UNAVAILABLE,
+                        modelId = candidate.modelId,
                         isPinnedModel = isPinned
                     )
                 }
@@ -549,14 +629,13 @@ class AiProviderClient(
         candidate: ModelCandidate,
         apiKey: String,
         payloadText: String,
-        instruction: String,
-        trigger: String?
+        instruction: String
     ): SingleRequestOutcome {
         return try {
             val request = when (provider) {
-                Provider.GEMINI -> buildGeminiRequest(candidate, apiKey, payloadText, instruction, trigger)
-                Provider.GROQ -> buildGroqRequest(candidate, apiKey, payloadText, instruction, trigger)
-                Provider.OPENAI -> buildOpenAiRequest(candidate, apiKey, payloadText, instruction, trigger)
+                Provider.GEMINI -> buildGeminiRequest(candidate, apiKey, payloadText, instruction)
+                Provider.GROQ -> buildGroqRequest(candidate, apiKey, payloadText, instruction)
+                Provider.OPENAI -> buildOpenAiRequest(candidate, apiKey, payloadText, instruction)
             }
 
             val response = httpClient.executeAsync(request)
@@ -564,13 +643,14 @@ class AiProviderClient(
             response.use { resp ->
                 val responseBody = resp.body?.string()
 
-                // Count every request that reached the provider (excluding auth rejection)
-                if (resp.code != 401 && resp.code != 403) {
+                // Count every request that reached the provider (excluding auth/404 rejections)
+                if (resp.code != 401 && resp.code != 403 && resp.code != 404) {
                     quotaTracker.recordRequest(candidate.modelId)
                 }
 
                 if (!resp.isSuccessful) {
-                    val errorMsg = parseErrorMessage(responseBody) ?: resp.message
+                    val errorMsg = parseErrorMessage(responseBody, apiKey)
+                        ?: sanitizeDiagnosticText(resp.message, apiKey, MAX_DIAGNOSTIC_ERROR_CHARS)
 
                     if (resp.code == 429) {
                         val retryAfter = resp.header("Retry-After")
@@ -582,7 +662,7 @@ class AiProviderClient(
                         )
                         onDiagnostic?.invoke(
                             "NET_HTTP_429",
-                            "${provider.name}/${candidate.modelId} type=$limitType: ${errorMsg.take(100)}"
+                            "${provider.name}/${candidate.modelId} type=$limitType: ${errorMsg.take(MAX_DIAGNOSTIC_ERROR_CHARS)}"
                         )
                         return if (limitType == RateLimitType.DAILY_QUOTA) {
                             val resetMs = QuotaErrorClassifier.resolveResetEpochMs(
@@ -604,7 +684,7 @@ class AiProviderClient(
                     if (resp.code == 401 || resp.code == 403) {
                         onDiagnostic?.invoke(
                             "NET_AUTH_ERR",
-                            "${provider.name} HTTP ${resp.code}: ${errorMsg.take(100)}"
+                            "${provider.name} HTTP ${resp.code}: ${errorMsg.take(MAX_DIAGNOSTIC_ERROR_CHARS)}"
                         )
                         return SingleRequestOutcome.AuthFailure(
                             code = resp.code,
@@ -612,11 +692,18 @@ class AiProviderClient(
                         )
                     }
 
+                    if (isModelUnavailableError(resp.code, errorMsg, responseBody)) {
+                        return SingleRequestOutcome.ModelUnavailable(
+                            message = "HTTP ${resp.code}: $errorMsg",
+                            code = resp.code
+                        )
+                    }
+
                     val isHttpTimeout = resp.code == 408 || resp.code == 504
                     val isServerError = resp.code in 500..599
                     onDiagnostic?.invoke(
                         if (isHttpTimeout) "NET_TIMEOUT" else "NET_HTTP_ERR",
-                        "${provider.name}/${candidate.modelId} HTTP ${resp.code}: ${errorMsg.take(100)}"
+                        "${provider.name}/${candidate.modelId} HTTP ${resp.code}: ${errorMsg.take(MAX_DIAGNOSTIC_ERROR_CHARS)}"
                     )
                     val err = AiResult.Error(
                         message = "HTTP ${resp.code}: $errorMsg",
@@ -730,23 +817,28 @@ class AiProviderClient(
     }
 
     // ──────────────────────────────────────────────
-    // Request Builders (P8 trimmed payloads + thinking OFF)
+    // Request Builders (live-proven 91a514d shape + per-family thinking rule)
     // ──────────────────────────────────────────────
 
-    private fun buildGeminiRequest(
+    /**
+     * Build the Gemini `generateContent` JSON request body for [candidate].
+     *
+     * Exposed as `internal` so contract tests can assert the exact serialized schema per model family:
+     * - `GEMINI_3` (all Gemini 3.x / 4.x models): NEVER sends `thinkingBudget` / `thinkingConfig`.
+     * - `GEMINI_2_5`: sends `thinkingConfig: { "thinkingBudget": 0 }` when `candidate.thinkingOff`
+     *   (Fast/Balanced), omits on Quality.
+     * - `GEMMA`: omits `system_instruction` (folds guardrail into user turn) and omits `thinkingConfig`.
+     * - `GEMINI_LEGACY`: sends `system_instruction` and omits `thinkingConfig`.
+     */
+    internal fun buildGeminiRequestPayload(
         candidate: ModelCandidate,
-        apiKey: String,
         payloadText: String,
-        instruction: String,
-        trigger: String?
-    ): Request {
-        val url = geminiUrlBuilder?.invoke(apiKey)
-            ?: geminiModelUrlBuilder(candidate.modelId, apiKey)
-        val trimmedInstruction = trimInstructionForRequest(instruction)
-        val isGemma = ModelCatalog.isGemmaModel(candidate.modelId)
-        val maxTokens = computeMaxOutputTokens(payloadText, trigger)
+        instruction: String
+    ): JSONObject {
+        val family = ModelCatalog.modelFamily(candidate.modelId, Provider.GEMINI)
+        val isGemma = family == ModelFamily.GEMMA
 
-        val payload = JSONObject().apply {
+        return JSONObject().apply {
             if (!isGemma) {
                 put("system_instruction", JSONObject().apply {
                     put("parts", JSONArray().apply {
@@ -756,9 +848,9 @@ class AiProviderClient(
             }
 
             val userPrompt = if (isGemma) {
-                "$SYSTEM_GUARDRAIL\n\n$trimmedInstruction\n\n---\n\n$payloadText"
+                "$SYSTEM_GUARDRAIL\n\n$instruction\n\n---\n\n$payloadText"
             } else {
-                "$trimmedInstruction\n\n---\n\n$payloadText"
+                "$instruction\n\n---\n\n$payloadText"
             }
 
             put("contents", JSONArray().apply {
@@ -771,13 +863,26 @@ class AiProviderClient(
             })
 
             put("generationConfig", JSONObject().apply {
-                put("temperature", 0.2)
-                put("maxOutputTokens", maxTokens)
-                if (candidate.thinkingOff && !isGemma) {
+                put("temperature", 0.3)
+                put("maxOutputTokens", 4096)
+                put("topP", 0.9)
+                put("topK", 40)
+                if (family == ModelFamily.GEMINI_2_5 && candidate.thinkingOff) {
                     put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
                 }
             })
         }
+    }
+
+    private fun buildGeminiRequest(
+        candidate: ModelCandidate,
+        apiKey: String,
+        payloadText: String,
+        instruction: String
+    ): Request {
+        val url = geminiUrlBuilder?.invoke(apiKey)
+            ?: geminiModelUrlBuilder(candidate.modelId, apiKey)
+        val payload = buildGeminiRequestPayload(candidate, payloadText, instruction)
 
         return Request.Builder()
             .url(url)
@@ -791,14 +896,12 @@ class AiProviderClient(
         candidate: ModelCandidate,
         apiKey: String,
         payloadText: String,
-        instruction: String,
-        trigger: String?
+        instruction: String
     ): Request {
         val payload = buildChatCompletionPayload(
             model = candidate.modelId,
             payloadText = payloadText,
-            instruction = instruction,
-            trigger = trigger
+            instruction = instruction
         )
 
         return Request.Builder()
@@ -813,8 +916,7 @@ class AiProviderClient(
         candidate: ModelCandidate,
         apiKey: String,
         payloadText: String,
-        instruction: String,
-        trigger: String?
+        instruction: String
     ): Request {
         val baseUrl = keyManager.getOpenAiBaseUrl().trimEnd('/')
         val url = "$baseUrl/chat/completions"
@@ -822,8 +924,7 @@ class AiProviderClient(
         val payload = buildChatCompletionPayload(
             model = candidate.modelId,
             payloadText = payloadText,
-            instruction = instruction,
-            trigger = trigger
+            instruction = instruction
         )
 
         return Request.Builder()
@@ -837,11 +938,8 @@ class AiProviderClient(
     private fun buildChatCompletionPayload(
         model: String,
         payloadText: String,
-        instruction: String,
-        trigger: String?
+        instruction: String
     ): JSONObject {
-        val trimmedInstruction = trimInstructionForRequest(instruction)
-        val maxTokens = computeMaxOutputTokens(payloadText, trigger)
         return JSONObject().apply {
             put("model", model)
             put("messages", JSONArray().apply {
@@ -851,17 +949,30 @@ class AiProviderClient(
                 })
                 put(JSONObject().apply {
                     put("role", "user")
-                    put("content", "$trimmedInstruction\n\n---\n\n$payloadText")
+                    put("content", "$instruction\n\n---\n\n$payloadText")
                 })
             })
-            put("temperature", 0.2)
-            put("max_tokens", maxTokens)
+            put("temperature", 0.3)
+            put("max_tokens", 4096)
         }
     }
 
     // ──────────────────────────────────────────────
-    // Response Parsers
+    // Response & Error Parsers
     // ──────────────────────────────────────────────
+
+    private fun isModelUnavailableError(
+        httpCode: Int,
+        errorMsg: String,
+        responseBody: String?
+    ): Boolean {
+        if (httpCode == 404) return true
+        if (httpCode !in 400..499 || httpCode == 401 || httpCode == 403 || httpCode == 429) return false
+        val combined = "$errorMsg ${responseBody.orEmpty()}".lowercase()
+        return "is no longer available" in combined ||
+            "not supported for generatecontent" in combined ||
+            "not found" in combined
+    }
 
     private fun parseGeminiResponse(responseBody: String): String? {
         return try {
@@ -927,20 +1038,93 @@ class AiProviderClient(
         }
     }
 
-    private fun parseErrorMessage(responseBody: String?): String? {
+    internal fun parseErrorMessage(responseBody: String?, apiKey: String? = null): String? {
         if (responseBody.isNullOrBlank()) return null
 
         return try {
             val json = JSONObject(responseBody)
             val errorObj = json.optJSONObject("error")
-            val nestedMessage = errorObj?.optString("message", "")?.takeIf { it.isNotBlank() }
-            if (nestedMessage != null) return nestedMessage
+            if (errorObj != null) {
+                val status = errorObj.optString("status", "").trim().takeIf { it.isNotEmpty() }
+                val message = errorObj.optString("message", "").trim().takeIf { it.isNotEmpty() }
+                val detailParts = extractErrorDetails(errorObj.optJSONArray("details"), message)
+
+                val head = when {
+                    status != null && message != null -> "[$status] $message"
+                    message != null -> message
+                    status != null -> "[$status]"
+                    else -> null
+                }
+
+                val combined = when {
+                    head != null && detailParts.isNotEmpty() -> "$head | ${detailParts.joinToString("; ")}"
+                    head != null -> head
+                    detailParts.isNotEmpty() -> detailParts.joinToString("; ")
+                    else -> null
+                }
+                if (combined != null) {
+                    return sanitizeDiagnosticText(combined, apiKey, MAX_DIAGNOSTIC_ERROR_CHARS)
+                }
+            }
 
             val directError = json.opt("error") as? String
-            directError?.takeIf { it.isNotBlank() } ?: responseBody.take(200)
+            val raw = directError?.takeIf { it.isNotBlank() } ?: responseBody
+            sanitizeDiagnosticText(raw, apiKey, MAX_DIAGNOSTIC_ERROR_CHARS)
         } catch (e: Exception) {
-            responseBody.take(200)
+            sanitizeDiagnosticText(responseBody, apiKey, MAX_DIAGNOSTIC_ERROR_CHARS)
         }
+    }
+
+    private fun extractErrorDetails(details: JSONArray?, baseMessage: String?): List<String> {
+        if (details == null || details.length() == 0) return emptyList()
+        val out = mutableListOf<String>()
+        for (i in 0 until details.length()) {
+            val detail = details.optJSONObject(i) ?: continue
+
+            val fieldViolations = detail.optJSONArray("fieldViolations")
+            if (fieldViolations != null) {
+                for (j in 0 until fieldViolations.length()) {
+                    val fv = fieldViolations.optJSONObject(j) ?: continue
+                    val field = fv.optString("field", "").trim()
+                    val desc = fv.optString("description", "").trim()
+                    val entry = when {
+                        field.isNotEmpty() && desc.isNotEmpty() && desc != baseMessage -> "$field: $desc"
+                        field.isNotEmpty() && desc.isNotEmpty() -> "field=$field"
+                        field.isNotEmpty() -> "field=$field"
+                        desc.isNotEmpty() && desc != baseMessage -> desc
+                        else -> ""
+                    }
+                    if (entry.isNotEmpty()) out.add(entry)
+                }
+            }
+
+            val reason = detail.optString("reason", "").trim()
+            val metadata = detail.optJSONObject("metadata")
+            val metaEntries = mutableListOf<String>()
+            if (metadata != null) {
+                val keys = metadata.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    val kLower = k.lowercase()
+                    if ("key" in kLower || "secret" in kLower || "token" in kLower || "auth" in kLower) {
+                        continue
+                    }
+                    val v = metadata.optString(k, "").trim()
+                    if (v.isNotEmpty()) {
+                        metaEntries.add("$k=$v")
+                    }
+                }
+            }
+            when {
+                reason.isNotEmpty() && metaEntries.isNotEmpty() ->
+                    out.add("reason=$reason (${metaEntries.joinToString(", ")})")
+                reason.isNotEmpty() ->
+                    out.add("reason=$reason")
+                metaEntries.isNotEmpty() ->
+                    out.add("metadata=(${metaEntries.joinToString(", ")})")
+            }
+        }
+        return out
     }
 
     // ──────────────────────────────────────────────

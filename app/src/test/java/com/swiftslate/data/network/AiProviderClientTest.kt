@@ -306,6 +306,131 @@ class AiProviderClientTest {
     }
 
     @Test
+    fun google400WithFieldViolations_logsOffendingFieldAndReasonWithoutLeakingApiKey() = runBlocking {
+        val secretKey = "AIzaSyFakeSecretKeyForRedaction9876"
+        val diagnostics = CopyOnWriteArrayList<Pair<String, String>>()
+        val keyManager = KeyManager.createForTesting(
+            keys = mapOf(Provider.GEMINI to listOf(secretKey))
+        )
+        val client = AiProviderClient(
+            keyManager = keyManager,
+            geminiUrlBuilder = { testUrl() },
+            retryDelayMs = { 0L },
+            onDiagnostic = { tag, detail -> diagnostics.add(tag to detail) }
+        )
+
+        val detailed400Body = """
+            {
+              "error": {
+                "code": 400,
+                "message": "Invalid JSON payload received for key=$secretKey",
+                "status": "INVALID_ARGUMENT",
+                "details": [
+                  {
+                    "@type": "type.googleapis.com/google.rpc.BadRequest",
+                    "fieldViolations": [
+                      {
+                        "field": "generationConfig.thinkingConfig.thinkingBudget",
+                        "description": "thinkingBudget is not supported for this model"
+                      }
+                    ]
+                  },
+                  {
+                    "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                    "reason": "UNSUPPORTED_FIELD",
+                    "metadata": {
+                      "service": "generativelanguage.googleapis.com",
+                      "apiKey": "$secretKey"
+                    }
+                  }
+                ]
+              }
+            }
+        """.trimIndent()
+        server.enqueue(MockResponse().setResponseCode(400).setBody(detailed400Body))
+
+        val result = client.transform("hello", "Fix")
+        assertTrue(result is AiResult.Error)
+        val err = result as AiResult.Error
+        assertEquals(400, err.code)
+        assertEquals(AiErrorKind.BAD_REQUEST, err.kind)
+        assertEquals("400 must never retry", 1, server.requestCount)
+
+        val httpDiag = diagnostics.firstOrNull { it.first == "NET_HTTP_ERR" }
+        assertTrue("Expected NET_HTTP_ERR diagnostic, got $diagnostics", httpDiag != null)
+        val detail = httpDiag!!.second
+        assertTrue("Diagnostic must include INVALID_ARGUMENT: $detail", detail.contains("INVALID_ARGUMENT"))
+        assertTrue(
+            "Diagnostic must include offending field: $detail",
+            detail.contains("generationConfig.thinkingConfig.thinkingBudget")
+        )
+        assertTrue(
+            "Diagnostic must include field description or reason: $detail",
+            detail.contains("thinkingBudget is not supported") || detail.contains("UNSUPPORTED_FIELD")
+        )
+        assertFalse("Diagnostic must NEVER leak full API key: $detail", detail.contains(secretKey))
+        assertFalse("Error message must NEVER leak full API key: ${err.message}", err.message.contains(secretKey))
+        assertFalse("Diagnostic must NEVER leak AIza prefix: $detail", detail.contains("AIzaSyFake"))
+    }
+
+    @Test
+    fun freeTierLimitZero429_treatedAsDailyQuota_zeroRetriesAndMarksExhausted() = runBlocking {
+        val keyManager = KeyManager.createForTesting(
+            keys = mapOf(Provider.GEMINI to listOf("test-gemini-key-0000"))
+        )
+        val quotaTracker = com.swiftslate.engine.QuotaTracker.createForTesting()
+        val modelPreferences = com.swiftslate.engine.ModelPreferences.createForTesting(
+            speedMode = com.swiftslate.engine.SpeedMode.QUALITY,
+            pinnedModels = mapOf(Provider.GEMINI to "gemini-3.5-pro")
+        )
+        val backoffCalls = CopyOnWriteArrayList<Int>()
+        val client = AiProviderClient(
+            keyManager = keyManager,
+            quotaTracker = quotaTracker,
+            modelPreferences = modelPreferences,
+            geminiModelUrlBuilder = { modelId, _ ->
+                server.url("/v1beta/models/$modelId:generateContent").toString()
+            },
+            retryDelayMs = { attempt ->
+                backoffCalls.add(attempt)
+                0L
+            }
+        )
+
+        val limitZero429 = """
+            {
+              "error": {
+                "code": 429,
+                "message": "Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: 0, model: gemini-3.5-pro",
+                "status": "RESOURCE_EXHAUSTED",
+                "details": [
+                  {
+                    "@type": "type.googleapis.com/google.rpc.QuotaFailure",
+                    "violations": [
+                      {
+                        "quotaMetric": "generativelanguage.googleapis.com/generate_content_free_tier_requests",
+                        "quotaId": "GenerateRequestsPerMinutePerProjectPerModel-FreeTier",
+                        "quotaValue": "0"
+                      }
+                    ]
+                  }
+                ]
+              }
+            }
+        """.trimIndent()
+        server.enqueue(MockResponse().setResponseCode(429).setBody(limitZero429))
+
+        val result = client.transform("hello", "Fix")
+        assertTrue("Expected Error, got $result", result is AiResult.Error)
+        val err = result as AiResult.Error
+        assertEquals(AiErrorKind.DAILY_QUOTA_EXHAUSTED, err.kind)
+        assertEquals(429, err.code)
+        assertEquals("Limit-0 429 must fail fast with 0 retries (1 HTTP call)", 1, server.requestCount)
+        assertTrue("Limit-0 429 must NOT trigger retry backoff", backoffCalls.isEmpty())
+        assertTrue("Limit-0 model must be marked exhausted", quotaTracker.isExhausted("gemini-3.5-pro"))
+    }
+
+    @Test
     fun multiKey401_rotatesToSecondKeyAndSucceeds() = runBlocking {
         val keyManager = KeyManager.createForTesting(
             keys = mapOf(Provider.GEMINI to listOf("bad-key-1", "good-key-2")),

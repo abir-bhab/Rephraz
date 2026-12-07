@@ -9,6 +9,7 @@ import com.swiftslate.data.secure.KeyManager
 enum class AiErrorKind {
     DAILY_QUOTA_EXHAUSTED,
     RATE_LIMITED,
+    MODEL_UNAVAILABLE,
     AUTH_INVALID,
     NETWORK,
     TIMEOUT,
@@ -32,15 +33,17 @@ sealed class AiResult {
      * @param text The replacement text to inject into the text field.
      * @param modelUsed The concrete model ID that produced the response.
      * @param providerUsed The provider that produced the response.
-     * @param switchedFromModel Non-null when an automatic fallback switched away from a daily-exhausted model.
-     * @param exhaustedResetTimeMs Reset epoch ms of [switchedFromModel] when a fallback switch occurred.
+     * @param switchedFromModel Non-null when an automatic fallback switched away from an exhausted or unavailable model.
+     * @param exhaustedResetTimeMs Reset epoch ms of [switchedFromModel] when a daily-quota fallback switch occurred.
+     * @param switchedBecauseUnavailable True when the automatic switch occurred because [switchedFromModel] was unavailable (404) for the key.
      */
     data class Success(
         val text: String,
         val modelUsed: String? = null,
         val providerUsed: KeyManager.Provider? = null,
         val switchedFromModel: String? = null,
-        val exhaustedResetTimeMs: Long? = null
+        val exhaustedResetTimeMs: Long? = null,
+        val switchedBecauseUnavailable: Boolean = false
     ) : AiResult()
 
     /**

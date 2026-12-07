@@ -41,13 +41,23 @@ object QuotaErrorClassifier {
         "tpm"
     )
 
+    private val ZERO_LIMIT_REGEX = Regex("""\blimit\s*:\s*0\b""")
+    private val ZERO_QUOTA_VALUE_REGEX = Regex(""""quotavalue"\s*:\s*"?0"?""")
+
     fun classify429(
         responseBody: String?,
         retryAfterHeader: String? = null,
         rateLimitResetHeader: String? = null
     ): RateLimitType {
-        // 1. Inspect structured Google Gemini QuotaFailure details first (most authoritative)
+        // 0. Zero-quota / free-tier disabled models (e.g., Pro with limit: 0 or quotaValue: "0")
+        //    will never succeed on retry -> treat immediately as DAILY_QUOTA (0 retries, mark exhausted).
         if (!responseBody.isNullOrBlank()) {
+            val bodyLower = responseBody.lowercase()
+            if (isZeroLimitBody(bodyLower)) {
+                return RateLimitType.DAILY_QUOTA
+            }
+
+            // 1. Inspect structured Google Gemini QuotaFailure details first (most authoritative)
             val structured = inspectStructuredQuotaDetails(responseBody)
             if (structured != null) return structured
         }
@@ -105,6 +115,11 @@ object QuotaErrorClassifier {
         }
     }
 
+    private fun isZeroLimitBody(bodyLower: String): Boolean {
+        return ZERO_LIMIT_REGEX.containsMatchIn(bodyLower) ||
+            ZERO_QUOTA_VALUE_REGEX.containsMatchIn(bodyLower)
+    }
+
     private fun inspectStructuredQuotaDetails(responseBody: String): RateLimitType? {
         return runCatching {
             val json = JSONObject(responseBody)
@@ -116,6 +131,10 @@ object QuotaErrorClassifier {
                 val violations = detail.optJSONArray("violations") ?: continue
                 for (j in 0 until violations.length()) {
                     val v = violations.optJSONObject(j) ?: continue
+                    val quotaValue = v.optString("quotaValue", "").trim()
+                    if (quotaValue == "0") {
+                        return RateLimitType.DAILY_QUOTA
+                    }
                     val quotaId = v.optString("quotaId", "").lowercase()
                     val quotaMetric = v.optString("quotaMetric", "").lowercase()
                     val combined = "$quotaId $quotaMetric"

@@ -6,6 +6,7 @@ import androidx.lifecycle.viewModelScope
 import com.swiftslate.data.network.AiProviderClient
 import com.swiftslate.data.secure.KeyManager
 import com.swiftslate.data.secure.KeyManager.Provider
+import com.swiftslate.engine.ModelCatalog
 import com.swiftslate.engine.ModelDescriptor
 import com.swiftslate.engine.ModelPreferences
 import com.swiftslate.engine.ModelQuotaInfo
@@ -20,7 +21,8 @@ import kotlinx.coroutines.launch
  * ViewModel for the API Keys & Models screen.
  *
  * Manages API key CRUD, active provider selection, Speed Mode (Fast/Balanced/Quality),
- * model selection/pinning, live Google/provider model list fetching, and today's quota counts.
+ * model selection/pinning, live Google/provider model list fetching, model search filtering,
+ * per-key unavailability state, and today's quota counts.
  */
 class KeyManagerViewModel(
     private val keyManager: KeyManager,
@@ -44,6 +46,10 @@ class KeyManagerViewModel(
     val pinnedModels: StateFlow<Map<Provider, String?>> = modelPreferences.pinnedModelsFlow
     val availableModels: StateFlow<Map<Provider, List<ModelDescriptor>>> = modelPreferences.availableModelsFlow
     val quotaState: StateFlow<Map<String, ModelQuotaInfo>> = quotaTracker.quotaState
+    val unavailableState: StateFlow<Map<String, Set<String>>> = quotaTracker.unavailableState
+
+    private val _modelSearchQuery = MutableStateFlow("")
+    val modelSearchQuery: StateFlow<String> = _modelSearchQuery.asStateFlow()
 
     private val _isFetchingModels = MutableStateFlow(false)
     val isFetchingModels: StateFlow<Boolean> = _isFetchingModels.asStateFlow()
@@ -65,6 +71,64 @@ class KeyManagerViewModel(
 
     fun clearToast() {
         _toastMessage.value = null
+    }
+
+    // ── Model Search Filter ──
+
+    fun updateModelSearchQuery(query: String) {
+        _modelSearchQuery.value = query
+    }
+
+    fun clearModelSearchQuery() {
+        _modelSearchQuery.value = ""
+    }
+
+    /**
+     * Filter [models] case-insensitively by model `id` or `displayName`.
+     * Returns ALL matching models with no truncation cap.
+     */
+    fun filterModels(
+        models: List<ModelDescriptor>,
+        query: String = _modelSearchQuery.value
+    ): List<ModelDescriptor> {
+        val trimmed = query.trim()
+        if (trimmed.isEmpty()) return models
+        return models.filter { desc ->
+            desc.id.contains(trimmed, ignoreCase = true) ||
+                desc.displayName.contains(trimmed, ignoreCase = true)
+        }
+    }
+
+    /**
+     * Return all available models for [provider] matching [query] (case-insensitive on id/displayName).
+     */
+    fun filteredModelsFor(
+        provider: Provider,
+        modelsByProvider: Map<Provider, List<ModelDescriptor>> = availableModels.value,
+        query: String = _modelSearchQuery.value
+    ): List<ModelDescriptor> = filterModels(modelsByProvider[provider].orEmpty(), query)
+
+    /**
+     * Return the set of normalized model IDs marked unavailable for [provider]'s active key.
+     */
+    fun unavailableModelsFor(
+        provider: Provider,
+        unavailableByKey: Map<String, Set<String>> = unavailableState.value
+    ): Set<String> {
+        val fingerprint = keyManager.getActiveKeyFingerprint(provider) ?: return emptySet()
+        return unavailableByKey[fingerprint].orEmpty()
+    }
+
+    /**
+     * Returns true iff [modelId] is marked unavailable for [provider]'s active key.
+     */
+    fun isModelUnavailable(
+        provider: Provider,
+        modelId: String,
+        unavailableByKey: Map<String, Set<String>> = unavailableState.value
+    ): Boolean {
+        val normalized = ModelCatalog.normalizeModelId(modelId)
+        return normalized in unavailableModelsFor(provider, unavailableByKey)
     }
 
     // ── Form Actions ──
@@ -108,6 +172,9 @@ class KeyManagerViewModel(
     }
 
     fun setActiveProvider(provider: Provider) {
+        if (keyManager.getActiveProvider() != provider) {
+            _modelSearchQuery.value = ""
+        }
         keyManager.setActiveProvider(provider)
         _toastMessage.value = "${provider.displayName} set as active"
     }

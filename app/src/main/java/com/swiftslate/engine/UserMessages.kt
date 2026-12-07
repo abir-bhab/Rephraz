@@ -24,6 +24,8 @@ object UserMessages {
     const val SERVER_ERROR = "AI service temporarily unavailable — try again shortly."
     const val EMPTY_RESPONSE = "Couldn't transform text — empty response from AI."
     const val BAD_REQUEST = "Request couldn't be processed — try again or switch model."
+    const val MODEL_UNAVAILABLE_PINNED = "This model isn't available with your key — pick another in TextFix."
+    const val MODEL_UNAVAILABLE_ALL = "No available Gemini models for your key — open TextFix to refresh models."
     const val WRITE_FAILED = "Couldn't replace text in this app."
     const val FIELD_CHANGED = "Text changed — replacement skipped."
     const val UNEXPECTED = "Something went wrong — please try again."
@@ -67,6 +69,9 @@ object UserMessages {
         return "Daily limit reached for all available models — resets ~$resetLabel."
     }
 
+    fun modelUnavailableSwitched(fromModel: String, toModel: String): String =
+        "$fromModel isn't available with your key. Switched to $toModel."
+
     /**
      * Format a plain-language user message for an [AiResult.Error].
      */
@@ -81,6 +86,9 @@ object UserMessages {
                 dailyLimitAllExhausted(error.resetTimeMs, zoneId)
             }
         }
+        AiErrorKind.MODEL_UNAVAILABLE -> {
+            if (error.isPinnedModel) MODEL_UNAVAILABLE_PINNED else MODEL_UNAVAILABLE_ALL
+        }
         AiErrorKind.RATE_LIMITED -> RATE_LIMITED
         AiErrorKind.AUTH_INVALID -> AUTH_INVALID
         AiErrorKind.TIMEOUT -> REQUEST_TIMED_OUT
@@ -92,6 +100,7 @@ object UserMessages {
             error.isTimeout -> REQUEST_TIMED_OUT
             error.code == 0 -> NETWORK_PROBLEM
             error.code == 401 || error.code == 403 -> AUTH_INVALID
+            error.code == 404 -> if (error.isPinnedModel) MODEL_UNAVAILABLE_PINNED else MODEL_UNAVAILABLE_ALL
             error.code == 429 -> RATE_LIMITED
             error.code != null && error.code in 500..599 -> SERVER_ERROR
             error.code == 400 -> BAD_REQUEST
@@ -101,7 +110,8 @@ object UserMessages {
 
     /**
      * Returns a user-visible notification message for any [AiResult] that needs user feedback
-     * (all errors, no-key states, and automatic daily-limit model switches). Returns null on normal success.
+     * (all errors, no-key states, and automatic daily-limit/unavailable model switches).
+     * Returns null on normal success.
      */
     fun forAiResult(
         result: AiResult,
@@ -113,7 +123,11 @@ object UserMessages {
             val from = result.switchedFromModel
             val to = result.modelUsed
             if (!from.isNullOrBlank() && !to.isNullOrBlank() && from != to) {
-                dailyLimitSwitched(from, to, result.exhaustedResetTimeMs, zoneId)
+                if (result.switchedBecauseUnavailable) {
+                    modelUnavailableSwitched(from, to)
+                } else {
+                    dailyLimitSwitched(from, to, result.exhaustedResetTimeMs, zoneId)
+                }
             } else {
                 null
             }

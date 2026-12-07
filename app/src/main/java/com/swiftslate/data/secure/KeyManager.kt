@@ -75,6 +75,15 @@ class KeyManager private constructor(
             initialOpenAiBaseUrl = openAiBaseUrl
         )
 
+        /**
+         * Compute a non-reversible fingerprint for [apiKey] suitable for keying
+         * per-key persisted state (e.g., unavailable models) without storing the raw key.
+         */
+        fun keyFingerprint(apiKey: String): String {
+            val trimmed = apiKey.trim()
+            return "${trimmed.length}:${trimmed.hashCode()}:${trimmed.takeLast(4)}"
+        }
+
         private fun createEncryptedPrefs(appContext: Context): SharedPreferences {
             val masterKey = MasterKey.Builder(appContext)
                 .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
@@ -347,6 +356,15 @@ class KeyManager private constructor(
      */
     fun getPrimaryKeyLast4(provider: Provider = getActiveProvider()): String? = synchronized(lock) {
         formatLast4(cachedKeys[provider].orEmpty().firstOrNull())
+    }
+
+    /**
+     * Return a non-reversible fingerprint for the primary/first configured key of [provider],
+     * or null if no keys are configured. Never exposes the raw API key.
+     */
+    fun getActiveKeyFingerprint(provider: Provider = getActiveProvider()): String? = synchronized(lock) {
+        val first = cachedKeys[provider].orEmpty().firstOrNull()?.trim()
+        if (first.isNullOrEmpty()) null else keyFingerprint(first)
     }
 
     /**

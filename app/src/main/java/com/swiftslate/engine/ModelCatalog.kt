@@ -38,7 +38,18 @@ enum class ModelClass {
 }
 
 /**
- * Metadata for an available model, including its fallback class and known free-tier daily limit.
+ * Model family classification used for per-family request shaping (e.g., thinkingConfig rules).
+ */
+enum class ModelFamily {
+    GEMINI_3,
+    GEMINI_2_5,
+    GEMINI_LEGACY,
+    GEMMA,
+    OTHER
+}
+
+/**
+ * Metadata for an available model, including its fallback class, family, and known free-tier daily limit.
  * [dailyFreeLimit] is null for unknown models (UI shows count only, no total).
  */
 data class ModelDescriptor(
@@ -47,7 +58,8 @@ data class ModelDescriptor(
     val displayName: String,
     val modelClass: ModelClass,
     val dailyFreeLimit: Int?,
-    val supportsThinkingControl: Boolean
+    val supportsThinkingControl: Boolean,
+    val family: ModelFamily = ModelCatalog.modelFamily(id, provider)
 )
 
 /**
@@ -79,10 +91,13 @@ object ModelCatalog {
         "gemini-2.5-flash-lite" to 1000,
         "gemini-2.0-flash-lite" to 1000,
         "gemini-3.5-flash" to 250,
+        "gemini-3.6-flash" to 250,
+        "gemini-3.8-flash" to 250,
         "gemini-2.5-flash" to 250,
         "gemini-2.0-flash" to 200,
-        "gemini-3.5-pro" to 100,
-        "gemini-2.5-pro" to 100,
+        "gemini-3.5-pro" to 0,
+        "gemini-3.1-pro" to 0,
+        "gemini-2.5-pro" to 0,
         "gemma-3-27b-it" to 14400,
         "gemma-3-12b-it" to 14400,
         "llama-3.1-8b-instant" to 14400,
@@ -96,23 +111,8 @@ object ModelCatalog {
             displayName = "Gemini 3.5 Flash-Lite",
             modelClass = ModelClass.LITE,
             dailyFreeLimit = KNOWN_DAILY_LIMITS["gemini-3.5-flash-lite"],
-            supportsThinkingControl = true
-        ),
-        ModelDescriptor(
-            id = "gemini-2.5-flash-lite",
-            provider = Provider.GEMINI,
-            displayName = "Gemini 2.5 Flash-Lite",
-            modelClass = ModelClass.LITE,
-            dailyFreeLimit = KNOWN_DAILY_LIMITS["gemini-2.5-flash-lite"],
-            supportsThinkingControl = true
-        ),
-        ModelDescriptor(
-            id = "gemini-2.0-flash-lite",
-            provider = Provider.GEMINI,
-            displayName = "Gemini 2.0 Flash-Lite",
-            modelClass = ModelClass.LITE,
-            dailyFreeLimit = KNOWN_DAILY_LIMITS["gemini-2.0-flash-lite"],
-            supportsThinkingControl = false
+            supportsThinkingControl = true,
+            family = ModelFamily.GEMINI_3
         ),
         ModelDescriptor(
             id = "gemini-3.5-flash",
@@ -120,23 +120,17 @@ object ModelCatalog {
             displayName = "Gemini 3.5 Flash",
             modelClass = ModelClass.FLASH,
             dailyFreeLimit = KNOWN_DAILY_LIMITS["gemini-3.5-flash"],
-            supportsThinkingControl = true
+            supportsThinkingControl = true,
+            family = ModelFamily.GEMINI_3
         ),
         ModelDescriptor(
-            id = "gemini-2.5-flash",
+            id = "gemini-3.8-flash",
             provider = Provider.GEMINI,
-            displayName = "Gemini 2.5 Flash",
+            displayName = "Gemini 3.8 Flash",
             modelClass = ModelClass.FLASH,
-            dailyFreeLimit = KNOWN_DAILY_LIMITS["gemini-2.5-flash"],
-            supportsThinkingControl = true
-        ),
-        ModelDescriptor(
-            id = "gemini-2.0-flash",
-            provider = Provider.GEMINI,
-            displayName = "Gemini 2.0 Flash",
-            modelClass = ModelClass.FLASH,
-            dailyFreeLimit = KNOWN_DAILY_LIMITS["gemini-2.0-flash"],
-            supportsThinkingControl = false
+            dailyFreeLimit = KNOWN_DAILY_LIMITS["gemini-3.8-flash"],
+            supportsThinkingControl = true,
+            family = ModelFamily.GEMINI_3
         ),
         ModelDescriptor(
             id = "gemini-3.5-pro",
@@ -144,15 +138,17 @@ object ModelCatalog {
             displayName = "Gemini 3.5 Pro",
             modelClass = ModelClass.PRO,
             dailyFreeLimit = KNOWN_DAILY_LIMITS["gemini-3.5-pro"],
-            supportsThinkingControl = true
+            supportsThinkingControl = true,
+            family = ModelFamily.GEMINI_3
         ),
         ModelDescriptor(
-            id = "gemini-2.5-pro",
+            id = "gemini-3.1-pro",
             provider = Provider.GEMINI,
-            displayName = "Gemini 2.5 Pro",
+            displayName = "Gemini 3.1 Pro",
             modelClass = ModelClass.PRO,
-            dailyFreeLimit = KNOWN_DAILY_LIMITS["gemini-2.5-pro"],
-            supportsThinkingControl = true
+            dailyFreeLimit = KNOWN_DAILY_LIMITS["gemini-3.1-pro"],
+            supportsThinkingControl = true,
+            family = ModelFamily.GEMINI_3
         ),
         ModelDescriptor(
             id = "gemma-3-27b-it",
@@ -160,7 +156,8 @@ object ModelCatalog {
             displayName = "Gemma 3 27B",
             modelClass = ModelClass.GEMMA,
             dailyFreeLimit = KNOWN_DAILY_LIMITS["gemma-3-27b-it"],
-            supportsThinkingControl = false
+            supportsThinkingControl = false,
+            family = ModelFamily.GEMMA
         ),
         ModelDescriptor(
             id = "gemma-3-12b-it",
@@ -168,7 +165,8 @@ object ModelCatalog {
             displayName = "Gemma 3 12B",
             modelClass = ModelClass.GEMMA,
             dailyFreeLimit = KNOWN_DAILY_LIMITS["gemma-3-12b-it"],
-            supportsThinkingControl = false
+            supportsThinkingControl = false,
+            family = ModelFamily.GEMMA
         )
     )
 
@@ -179,7 +177,8 @@ object ModelCatalog {
             displayName = "Llama 3.1 8B Instant",
             modelClass = ModelClass.LITE,
             dailyFreeLimit = KNOWN_DAILY_LIMITS[DEFAULT_GROQ_MODEL],
-            supportsThinkingControl = false
+            supportsThinkingControl = false,
+            family = ModelFamily.OTHER
         ),
         ModelDescriptor(
             id = "llama-3.3-70b-versatile",
@@ -187,7 +186,8 @@ object ModelCatalog {
             displayName = "Llama 3.3 70B Versatile",
             modelClass = ModelClass.FLASH,
             dailyFreeLimit = KNOWN_DAILY_LIMITS["llama-3.3-70b-versatile"],
-            supportsThinkingControl = false
+            supportsThinkingControl = false,
+            family = ModelFamily.OTHER
         )
     )
 
@@ -198,7 +198,8 @@ object ModelCatalog {
             displayName = "Llama 3 (Default)",
             modelClass = ModelClass.FLASH,
             dailyFreeLimit = null,
-            supportsThinkingControl = false
+            supportsThinkingControl = false,
+            family = ModelFamily.OTHER
         )
     )
 
@@ -219,13 +220,36 @@ object ModelCatalog {
     fun isGemmaModel(modelId: String): Boolean =
         normalizeModelId(modelId).startsWith("gemma", ignoreCase = true)
 
-    fun supportsThinkingControl(modelId: String, provider: Provider): Boolean {
-        if (provider != Provider.GEMINI) return false
+    /**
+     * Classify [modelId] on [provider] into its [ModelFamily] for per-family request shaping.
+     * For [ModelFamily.GEMINI_3] (modern Gemini 3+/4+ models), never send `thinkingBudget`.
+     */
+    fun modelFamily(modelId: String, provider: Provider): ModelFamily {
+        if (provider != Provider.GEMINI) return ModelFamily.OTHER
         val id = normalizeModelId(modelId).lowercase()
-        if (id.startsWith("gemma")) return false
-        if (id.startsWith("gemini-1.") || id.startsWith("gemini-2.0")) return false
-        return id.startsWith("gemini-2.5") || id.startsWith("gemini-3") || id.contains("thinking")
+        return when {
+            id.startsWith("gemma") -> ModelFamily.GEMMA
+            id.startsWith("gemini-2.5") -> ModelFamily.GEMINI_2_5
+            id.startsWith("gemini-3") ||
+                id.startsWith("gemini-4") ||
+                id == "gemini-flash-latest" ||
+                id == "gemini-pro-latest" ||
+                id == "gemini-flash-lite-latest" -> ModelFamily.GEMINI_3
+            id.startsWith("gemini-1.") || id.startsWith("gemini-2.0") -> ModelFamily.GEMINI_LEGACY
+            else -> ModelFamily.OTHER
+        }
     }
+
+    fun supportsThinkingControl(modelId: String, provider: Provider): Boolean {
+        return when (modelFamily(modelId, provider)) {
+            ModelFamily.GEMINI_2_5, ModelFamily.GEMINI_3 -> true
+            ModelFamily.GEMINI_LEGACY, ModelFamily.GEMMA, ModelFamily.OTHER -> false
+        }
+    }
+
+    private val MINI_TOKEN_REGEX = Regex("""(?:^|[-_/.])mini(?:$|[-_/.])""")
+    private val PRO_TOKEN_REGEX = Regex("""(?:^|[-_/.])pro(?:$|[-_/.])""")
+    private val ULTRA_TOKEN_REGEX = Regex("""(?:^|[-_/.])ultra(?:$|[-_/.])""")
 
     fun classifyModel(
         rawId: String,
@@ -236,17 +260,23 @@ object ModelCatalog {
         val lower = id.lowercase()
         val modelClass = when {
             lower.startsWith("gemma") -> ModelClass.GEMMA
-            lower.contains("lite") || lower.contains("instant") || lower.contains("8b") || lower.contains("mini") -> ModelClass.LITE
-            lower.contains("pro") || lower.contains("ultra") -> ModelClass.PRO
+            lower.contains("lite") ||
+                lower.contains("instant") ||
+                lower.contains("8b") ||
+                MINI_TOKEN_REGEX.containsMatchIn(lower) -> ModelClass.LITE
+            PRO_TOKEN_REGEX.containsMatchIn(lower) ||
+                ULTRA_TOKEN_REGEX.containsMatchIn(lower) -> ModelClass.PRO
             else -> ModelClass.FLASH
         }
+        val family = modelFamily(id, provider)
         return ModelDescriptor(
             id = id,
             provider = provider,
             displayName = displayName?.takeIf { it.isNotBlank() } ?: id,
             modelClass = modelClass,
             dailyFreeLimit = knownDailyLimit(id),
-            supportsThinkingControl = supportsThinkingControl(id, provider)
+            supportsThinkingControl = supportsThinkingControl(id, provider),
+            family = family
         )
     }
 
@@ -320,8 +350,9 @@ object ModelCatalog {
     /**
      * Compute deterministic model fallback order for [provider] and [speedMode].
      *
-     * On [SpeedMode.FAST] for Gemini, order strictly follows P5:
-     * default Lite (`gemini-3.5-flash-lite`) -> other Lite -> Flash -> Gemma.
+     * On [SpeedMode.FAST] for Gemini, effective order is 3.x-first:
+     * `gemini-3.5-flash-lite` -> other Lite -> Flash (`gemini-3.5-flash` -> `gemini-3.8-flash` -> other Flash)
+     * -> Gemma (`gemma-3-27b-it` -> `gemma-3-12b-it`), never ranking limit-0 Pro models into FAST fallback.
      */
     fun fallbackOrderFor(
         provider: Provider,
@@ -348,8 +379,7 @@ object ModelCatalog {
         }
 
         for (targetClass in classPriority) {
-            // Within FAST mode, keep Pro out of routine daily-quota fallback chain when Lite/Flash/Gemma exist
-            // unless nothing else is available; actually P5 says: other Lite -> Flash -> Gemma-class.
+            // Within FAST mode, keep Pro out of routine daily-quota/unavailable fallback chain
             if (speedMode == SpeedMode.FAST && targetClass == ModelClass.PRO) continue
 
             val classModels = pool
@@ -361,9 +391,14 @@ object ModelCatalog {
             }
         }
 
-        // If pool only contained Pro models on FAST mode, include them as last resort
+        // If pool only contained Pro models on FAST mode, never rank limit-0 Pro models into FAST fallback
         if (ordered.isEmpty()) {
-            ordered.addAll(pool)
+            val eligibleFallback = if (speedMode == SpeedMode.FAST) {
+                pool.filterNot { it.modelClass == ModelClass.PRO && it.dailyFreeLimit == 0 }
+            } else {
+                pool
+            }
+            ordered.addAll(eligibleFallback.sortedWith(modelPreferenceComparator(provider)))
         }
 
         return ordered
@@ -379,8 +414,8 @@ object ModelCatalog {
     }
 
     /**
-     * Sort models within the same class so newer stable versions (3.5 > 2.5 > 2.0 > 1.5)
-     * and non-preview/non-exp models rank ahead of older or experimental variants.
+     * Sort models within the same class so built-in 3.x-first models rank first, followed by
+     * newer stable versions and non-preview/non-exp models ahead of older or experimental variants.
      */
     private fun modelPreferenceComparator(provider: Provider): Comparator<ModelDescriptor> {
         val builtInOrder = builtInModels(provider).mapIndexed { idx, d -> d.id to idx }.toMap()
@@ -404,10 +439,18 @@ object ModelCatalog {
     }
 
     private fun extractVersionScore(modelId: String): Int {
-        val match = Regex("(\\d+)\\.(\\d+)").find(modelId) ?: return 0
-        val major = match.groupValues[1].toIntOrNull() ?: 0
-        val minor = match.groupValues[2].toIntOrNull() ?: 0
-        return major * 100 + minor
+        val dotMatch = Regex("(\\d+)\\.(\\d+)").find(modelId)
+        if (dotMatch != null) {
+            val major = dotMatch.groupValues[1].toIntOrNull() ?: 0
+            val minor = dotMatch.groupValues[2].toIntOrNull() ?: 0
+            return major * 100 + minor
+        }
+        val singleMatch = Regex("(?:gemini|gemma)-(\\d+)", RegexOption.IGNORE_CASE).find(modelId)
+        if (singleMatch != null) {
+            val major = singleMatch.groupValues[1].toIntOrNull() ?: 0
+            return major * 100
+        }
+        return 0
     }
 
     private fun isPreviewOrExp(modelId: String): Boolean {
