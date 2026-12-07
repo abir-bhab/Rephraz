@@ -1,16 +1,16 @@
 # proguard-rules.pro
 
 # Keep Room entities and DAOs
--keep class com.swiftslate.data.local.entity.** { *; }
--keep class com.swiftslate.data.local.dao.** { *; }
+-keep class com.abirhasanakib.fixpop.data.local.entity.** { *; }
+-keep class com.abirhasanakib.fixpop.data.local.dao.** { *; }
 
 # Keep enum names serialized to EncryptedSharedPreferences / looked up by name
--keepclassmembers enum com.swiftslate.data.secure.KeyManager$Provider {
+-keepclassmembers enum com.abirhasanakib.fixpop.data.secure.KeyManager$Provider {
     public static **[] values();
     public static ** valueOf(java.lang.String);
     public static final <fields>;
 }
--keepclassmembers enum com.swiftslate.data.network.AiCommand {
+-keepclassmembers enum com.abirhasanakib.fixpop.data.network.AiCommand {
     public static **[] values();
     public static ** valueOf(java.lang.String);
     public static final <fields>;

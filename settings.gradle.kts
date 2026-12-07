@@ -20,5 +20,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "TextFix"
+rootProject.name = "FixPop"
 include(":app")
