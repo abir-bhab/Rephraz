@@ -6,6 +6,8 @@ import androidx.lifecycle.viewModelScope
 import com.abirhasanakib.fixpop.data.network.AiProviderClient
 import com.abirhasanakib.fixpop.data.secure.KeyManager
 import com.abirhasanakib.fixpop.data.secure.KeyManager.Provider
+import com.abirhasanakib.fixpop.engine.EngineStateRepository
+import com.abirhasanakib.fixpop.engine.KeyStatus
 import com.abirhasanakib.fixpop.engine.ModelCatalog
 import com.abirhasanakib.fixpop.engine.ModelDescriptor
 import com.abirhasanakib.fixpop.engine.ModelPreferences
@@ -18,17 +20,17 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 
 /**
- * ViewModel for the API Keys & Models screen.
+ * ViewModel for the API Keys screen (and model/quota helpers).
  *
- * Manages API key CRUD, active provider selection, Speed Mode (Fast/Balanced/Quality),
- * model selection/pinning, live Google/provider model list fetching, model search filtering,
- * per-key unavailability state, and today's quota counts.
+ * Manages encrypted API key CRUD via [KeyManager], live key validation via
+ * [AiProviderClient.fetchAvailableModels], active provider switching, and model filtering.
  */
 class KeyManagerViewModel(
     private val keyManager: KeyManager,
     private val modelPreferences: ModelPreferences,
     private val quotaTracker: QuotaTracker,
-    private val aiProviderClient: AiProviderClient
+    private val aiProviderClient: AiProviderClient,
+    private val engineStateRepository: EngineStateRepository? = null
 ) : ViewModel() {
 
     data class KeyFormState(
@@ -47,6 +49,12 @@ class KeyManagerViewModel(
     val availableModels: StateFlow<Map<Provider, List<ModelDescriptor>>> = modelPreferences.availableModelsFlow
     val quotaState: StateFlow<Map<String, ModelQuotaInfo>> = quotaTracker.quotaState
     val unavailableState: StateFlow<Map<String, Set<String>>> = quotaTracker.unavailableState
+
+    private val _providerKeyStatuses = MutableStateFlow<Map<Provider, KeyStatus>>(emptyMap())
+    val providerKeyStatuses: StateFlow<Map<Provider, KeyStatus>> = _providerKeyStatuses.asStateFlow()
+
+    private val _testingProvider = MutableStateFlow<Provider?>(null)
+    val testingProvider: StateFlow<Provider?> = _testingProvider.asStateFlow()
 
     private val _modelSearchQuery = MutableStateFlow("")
     val modelSearchQuery: StateFlow<String> = _modelSearchQuery.asStateFlow()
@@ -69,8 +77,49 @@ class KeyManagerViewModel(
     private val _toastMessage = MutableStateFlow<String?>(null)
     val toastMessage: StateFlow<String?> = _toastMessage.asStateFlow()
 
+    init {
+        refreshKeyStatuses()
+        engineStateRepository?.let { repo ->
+            viewModelScope.launch {
+                repo.state.collect { snap ->
+                    val current = _providerKeyStatuses.value.toMutableMap()
+                    current[snap.activeProvider] = snap.keyStatus
+                    for (provider in Provider.entries) {
+                        if (!keyManager.hasKeys(provider)) {
+                            current[provider] = KeyStatus.NONE
+                        } else if (provider != snap.activeProvider && current[provider] == null) {
+                            current[provider] = KeyStatus.UNVERIFIED
+                        }
+                    }
+                    _providerKeyStatuses.value = current
+                }
+            }
+        }
+    }
+
     fun clearToast() {
         _toastMessage.value = null
+    }
+
+    fun keyStatusFor(provider: Provider): KeyStatus {
+        if (!keyManager.hasKeys(provider)) return KeyStatus.NONE
+        val snap = engineStateRepository?.state?.value
+        if (snap != null && snap.activeProvider == provider) {
+            return snap.keyStatus
+        }
+        return _providerKeyStatuses.value[provider] ?: KeyStatus.UNVERIFIED
+    }
+
+    private fun refreshKeyStatuses() {
+        val snap = engineStateRepository?.snapshot()
+        val map = Provider.entries.associateWith { provider ->
+            when {
+                !keyManager.hasKeys(provider) -> KeyStatus.NONE
+                snap != null && snap.activeProvider == provider -> snap.keyStatus
+                else -> _providerKeyStatuses.value[provider] ?: KeyStatus.UNVERIFIED
+            }
+        }
+        _providerKeyStatuses.value = map
     }
 
     // ── Model Search Filter ──
@@ -152,23 +201,33 @@ class KeyManagerViewModel(
         val key = current.newKeyText.trim()
 
         if (key.isEmpty()) {
-            _formState.value = current.copy(error = "API key cannot be empty")
+            _formState.value = current.copy(error = "Paste an API key first")
             return
         }
 
         if (key.length < 8) {
-            _formState.value = current.copy(error = "API key seems too short")
+            _formState.value = current.copy(error = "API key looks too short")
             return
         }
 
+        if (current.selectedProvider == Provider.OPENAI && current.customBaseUrl.isNotBlank()) {
+            keyManager.setOpenAiBaseUrl(current.customBaseUrl.trim())
+        }
+
+        val activeHadNoKeys = !keyManager.hasKeys(keyManager.getActiveProvider())
         keyManager.addKey(current.selectedProvider, key)
+        if (activeHadNoKeys) {
+            keyManager.setActiveProvider(current.selectedProvider)
+        }
         _formState.value = current.copy(newKeyText = "", error = null)
-        _toastMessage.value = "Key added to ${current.selectedProvider.displayName}"
+        refreshKeyStatuses()
+        _toastMessage.value = "Key added for ${current.selectedProvider.displayName}"
     }
 
     fun removeKey(provider: Provider, apiKey: String) {
         keyManager.removeKey(provider, apiKey)
-        _toastMessage.value = "Key removed from ${provider.displayName}"
+        refreshKeyStatuses()
+        _toastMessage.value = "Key removed"
     }
 
     fun setActiveProvider(provider: Provider) {
@@ -176,6 +235,7 @@ class KeyManagerViewModel(
             _modelSearchQuery.value = ""
         }
         keyManager.setActiveProvider(provider)
+        refreshKeyStatuses()
         _toastMessage.value = "${provider.displayName} set as active"
     }
 
@@ -183,7 +243,41 @@ class KeyManagerViewModel(
         val url = _formState.value.customBaseUrl.trim()
         if (url.isNotEmpty()) {
             keyManager.setOpenAiBaseUrl(url)
-            _toastMessage.value = "Base URL saved"
+            _toastMessage.value = "Server URL saved"
+        }
+    }
+
+    /**
+     * Validate the configured key for [provider] against the provider's live `/models` endpoint.
+     * Never exposes the raw key; updates [EngineStateRepository] key status (Working / Invalid).
+     */
+    fun testKey(provider: Provider) {
+        if (!keyManager.hasKeys(provider)) {
+            _toastMessage.value = "Add a ${provider.displayName} key first"
+            return
+        }
+        if (_testingProvider.value != null) return
+        _testingProvider.value = provider
+        viewModelScope.launch {
+            try {
+                aiProviderClient.fetchAvailableModels(provider)
+                val snap = engineStateRepository?.refresh()
+                val status = if (snap != null && snap.activeProvider == provider) {
+                    snap.keyStatus
+                } else {
+                    _providerKeyStatuses.value[provider] ?: KeyStatus.UNVERIFIED
+                }
+                _providerKeyStatuses.value = _providerKeyStatuses.value.toMutableMap().apply {
+                    put(provider, status)
+                }
+                _toastMessage.value = when (status) {
+                    KeyStatus.WORKING -> "${provider.displayName} key is working"
+                    KeyStatus.INVALID -> "${provider.displayName} key was rejected"
+                    else -> "Finished checking ${provider.displayName} key"
+                }
+            } finally {
+                _testingProvider.value = null
+            }
         }
     }
 
@@ -191,15 +285,17 @@ class KeyManagerViewModel(
 
     fun setSpeedMode(mode: SpeedMode) {
         modelPreferences.setSpeedMode(mode)
-        _toastMessage.value = "Speed mode: ${mode.displayName}"
+        engineStateRepository?.refresh()
+        _toastMessage.value = "Speed: ${mode.displayName}"
     }
 
     fun selectModel(provider: Provider, modelId: String?) {
         modelPreferences.setPinnedModel(provider, modelId)
+        engineStateRepository?.refresh()
         _toastMessage.value = if (modelId == null) {
             "Model set to Auto (${modelPreferences.getEffectiveModel(provider)})"
         } else {
-            "Pinned model: $modelId"
+            "Model set to $modelId"
         }
     }
 
@@ -209,7 +305,7 @@ class KeyManagerViewModel(
     fun fetchModelsForActiveProvider() {
         val provider = keyManager.getActiveProvider()
         if (!keyManager.hasKeys(provider)) {
-            _toastMessage.value = "Add a ${provider.displayName} key first to fetch live models"
+            _toastMessage.value = "Add a ${provider.displayName} key first to load models"
             return
         }
         if (_isFetchingModels.value) return
@@ -217,6 +313,8 @@ class KeyManagerViewModel(
         viewModelScope.launch {
             try {
                 val models = aiProviderClient.fetchAvailableModels(provider)
+                engineStateRepository?.refresh()
+                refreshKeyStatuses()
                 _toastMessage.value = "Loaded ${models.size} models for ${provider.displayName}"
             } finally {
                 _isFetchingModels.value = false
@@ -225,11 +323,17 @@ class KeyManagerViewModel(
     }
 
     /**
-     * Mask an API key for display showing only the last 4 characters.
+     * Mask an API key showing ONLY the last 4 characters.
      */
     fun maskKey(key: String): String {
         val trimmed = key.trim()
         if (trimmed.length <= 4) return "••••"
-        return "••••••••…${trimmed.takeLast(4)}"
+        return "•••••••• ${trimmed.takeLast(4)}"
+    }
+
+    fun providerKeyPortalUrl(provider: Provider): String = when (provider) {
+        Provider.GEMINI -> "https://aistudio.google.com/apikey"
+        Provider.GROQ -> "https://console.groq.com/keys"
+        Provider.OPENAI -> "https://platform.openai.com/api-keys"
     }
 }

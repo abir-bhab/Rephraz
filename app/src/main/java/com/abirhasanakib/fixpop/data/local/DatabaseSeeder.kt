@@ -54,29 +54,7 @@ object DatabaseSeeder {
                 }
 
                 val jsonString = appContext.assets.open(SEED_FILE).bufferedReader().use { it.readText() }
-                val jsonArray = JSONArray(jsonString)
-                val builtInCommands = mutableListOf<SnippetEntity>()
-
-                for (i in 0 until jsonArray.length()) {
-                    val obj = jsonArray.getJSONObject(i)
-                    val trigger = obj.getString("trigger").trim()
-                    val prompt = TriggerEngine.sanitizePrompt(obj.getString("prompt"))
-                    val type = obj.optString("type", "AI")
-                    val isAi = type.equals("AI", ignoreCase = true)
-
-                    val cleanName = trigger.trimStart('?', '/').replaceFirstChar {
-                        if (it.isLowerCase()) it.titlecase() else it.toString()
-                    }
-
-                    builtInCommands.add(
-                        SnippetEntity(
-                            trigger = trigger,
-                            body = prompt,
-                            label = cleanName,
-                            isAi = isAi
-                        )
-                    )
-                }
+                val builtInCommands = parseSeedCommandsJson(jsonString)
 
                 if (existingCount == 0) {
                     snippetDao.insertAll(builtInCommands)
@@ -132,5 +110,65 @@ object DatabaseSeeder {
                 ServiceDiagnostics.log("DB_SEED_ERR", "${e.javaClass.simpleName}: ${e.message}")
             }
         }
+    }
+
+    /**
+     * Explicit user-triggered restore of missing built-in/default commands from [SEED_FILE].
+     * Re-inserts any default commands the user previously deleted WITHOUT modifying or removing
+     * the user's custom commands, snippets, or API keys.
+     *
+     * @return number of built-in default commands restored.
+     */
+    suspend fun restoreDefaultCommands(context: Context, snippetDao: SnippetDao): Int {
+        return seedMutex.withLock {
+            val appContext = context.applicationContext
+            val jsonString = appContext.assets.open(SEED_FILE).bufferedReader().use { it.readText() }
+            val restored = restoreDefaultCommandsFromJson(jsonString, snippetDao)
+            if (restored > 0) {
+                ServiceDiagnostics.log("DB_RESTORED", "restored=$restored")
+            }
+            restored
+        }
+    }
+
+    internal fun parseSeedCommandsJson(jsonString: String): List<SnippetEntity> {
+        val jsonArray = JSONArray(jsonString)
+        val builtInCommands = mutableListOf<SnippetEntity>()
+        for (i in 0 until jsonArray.length()) {
+            val obj = jsonArray.getJSONObject(i)
+            val trigger = obj.getString("trigger").trim()
+            val prompt = TriggerEngine.sanitizePrompt(obj.getString("prompt"))
+            val type = obj.optString("type", "AI")
+            val isAi = type.equals("AI", ignoreCase = true)
+
+            val cleanName = trigger.trimStart('?', '/').replaceFirstChar {
+                if (it.isLowerCase()) it.titlecase() else it.toString()
+            }
+
+            builtInCommands.add(
+                SnippetEntity(
+                    trigger = trigger,
+                    body = prompt,
+                    label = cleanName,
+                    isAi = isAi
+                )
+            )
+        }
+        return builtInCommands
+    }
+
+    internal suspend fun restoreDefaultCommandsFromJson(
+        jsonString: String,
+        snippetDao: SnippetDao
+    ): Int {
+        val builtInCommands = parseSeedCommandsJson(jsonString)
+        val existingByTrigger = snippetDao.getAll().associateBy { it.trigger.trim().lowercase() }
+        val missing = builtInCommands.filter { builtIn ->
+            builtIn.trigger.trim().lowercase() !in existingByTrigger
+        }
+        if (missing.isNotEmpty()) {
+            snippetDao.insertAll(missing)
+        }
+        return missing.size
     }
 }

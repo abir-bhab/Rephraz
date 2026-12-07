@@ -2,12 +2,39 @@
 package com.abirhasanakib.fixpop.ui.navigation
 
 /**
- * Sealed class defining all navigation routes in the app.
- * Each route has a unique [route] string used by the NavHost.
+ * Navigation destinations for FixPop.
+ *
+ * Primary 4 bottom-nav tabs: Home, Commands, Keys, Settings.
+ * Full-screen contextual routes (bottom bar hidden): Onboarding, OnboardingStep2, History, AddSnippet.
  */
 sealed class NavRoutes(val route: String) {
-    data object Dashboard : NavRoutes("dashboard")
-    data object SnippetManager : NavRoutes("snippet_manager")
-    data object KeyManager : NavRoutes("key_manager")
-    data object Blacklist : NavRoutes("blacklist")
+    data object Home : NavRoutes("home")
+    data object Commands : NavRoutes("commands")
+    data object Keys : NavRoutes("keys")
+    data object Settings : NavRoutes("settings")
+
+    data object Onboarding : NavRoutes("onboarding")
+    data object OnboardingStep2 : NavRoutes("onboarding_step2")
+    data object History : NavRoutes("history")
+
+    data object AddSnippet : NavRoutes("add_snippet?snippetId={snippetId}") {
+        const val ARG_SNIPPET_ID = "snippetId"
+
+        fun createRoute(snippetId: Long? = null): String {
+            return if (snippetId != null && snippetId > 0L) {
+                "add_snippet?snippetId=$snippetId"
+            } else {
+                "add_snippet?snippetId=-1"
+            }
+        }
+    }
+
+    companion object {
+        val bottomBarRoutes: Set<String> = setOf(
+            Home.route,
+            Commands.route,
+            Keys.route,
+            Settings.route
+        )
+    }
 }
