@@ -8,9 +8,16 @@ import android.os.ParcelFileDescriptor
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import com.swiftslate.SwiftSlateApp
 import com.swiftslate.data.network.AiProviderClient
 import com.swiftslate.data.secure.KeyManager
 import com.swiftslate.debug.TestEditorActivity
+import com.swiftslate.engine.ModelCatalog
+import com.swiftslate.engine.ModelPreferences
+import com.swiftslate.engine.QuotaTracker
+import com.swiftslate.engine.SettingsIntents
+import com.swiftslate.engine.SetupManager
+import com.swiftslate.engine.SpeedMode
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -35,20 +42,13 @@ import java.util.concurrent.TimeUnit
  * [TextReplaceService] AccessibilityService, real Android [android.widget.EditText],
  * real `ACTION_SET_TEXT` + `ACTION_SET_SELECTION`, real [ClipboardManager], and real
  * [AiProviderClient] over loopback HTTP against [MockWebServer].
- *
- * Verifies:
- * - No premature trigger firing before Space (eliminates prefix collisions like ?hum/?human, ?red/?redo).
- * - 20+ consecutive end-to-end replacements (?fix, ?human, ?slang, ?imp, ?shorten, ?undo, ?redo, ?cut, etc.)
- *   never die after 2–3 uses.
- * - Transient HTTP 503 retry and full server timeout recovery mid-sequence without losing service health.
- * - Cursor always lands at text end (`selectionStart == selectionEnd == text.length`).
- * - Instruction prompt text NEVER leaks into the EditText at any intermediate point.
- * - Live Diagnostics records timestamped milestones, recovery, and counters.
  */
 @RunWith(AndroidJUnit4::class)
 class TextFixEmulatorStressTest {
 
     private lateinit var mockWebServer: MockWebServer
+    private lateinit var testQuotaTracker: QuotaTracker
+    private lateinit var testModelPreferences: ModelPreferences
     private var previousEnabledServices: String = ""
     private var previousAccessibilityEnabled: String = ""
 
@@ -97,11 +97,15 @@ class TextFixEmulatorStressTest {
         mockWebServer.start(InetAddress.getByName("127.0.0.1"), 0)
 
         val keyManager = KeyManager.createForTesting(
-            keys = mapOf(KeyManager.Provider.GEMINI to listOf("emulator-test-key")),
+            keys = mapOf(KeyManager.Provider.GEMINI to listOf("emulator-test-key-4321")),
             activeProvider = KeyManager.Provider.GEMINI
         )
+        testQuotaTracker = QuotaTracker.createForTesting()
+        testModelPreferences = ModelPreferences.createForTesting(speedMode = SpeedMode.FAST)
         val testClient = AiProviderClient(
             keyManager = keyManager,
+            quotaTracker = testQuotaTracker,
+            modelPreferences = testModelPreferences,
             clientFactory = {
                 OkHttpClient.Builder()
                     .connectTimeout(2, TimeUnit.SECONDS)
@@ -111,8 +115,8 @@ class TextFixEmulatorStressTest {
                     .retryOnConnectionFailure(true)
                     .build()
             },
-            geminiUrlBuilder = {
-                mockWebServer.url("/v1beta/models/gemini-3.5-flash:generateContent").toString()
+            geminiModelUrlBuilder = { modelId, _ ->
+                mockWebServer.url("/v1beta/models/$modelId:generateContent").toString()
             },
             retryDelayMs = { 50L },
             onDiagnostic = { tag, detail -> ServiceDiagnostics.log(tag, detail) }
@@ -288,6 +292,137 @@ class TextFixEmulatorStressTest {
             assertTrue("Diagnostics must record CUT", logs.any { it.contains("CUT") })
             assertTrue("Expected at least 16 successful AI cycles, got ${health.successCount}", health.successCount >= 16)
             assertTrue("Expected at least 1 NET_RESET, got ${health.netResetCount}", health.netResetCount >= 1)
+            assertTrue(
+                "Default Lite model quota counter must track requests",
+                testQuotaTracker.getModelQuota(ModelCatalog.DEFAULT_GEMINI_MODEL).todayCount >= 16
+            )
+        }
+    }
+
+    @Test
+    fun dailyQuotaFallback_setupDetection_andEngineSnapshot_onRealEmulator() {
+        val targetContext = InstrumentationRegistry.getInstrumentation().targetContext
+        val targetPackage = targetContext.packageName
+
+        // Verify Rule B Settings deep links resolve on API 34 and SetupManager detects running service
+        val appInfoIntent = SettingsIntents.createRestrictedSettingsIntent(targetPackage)
+        assertNotNull(
+            "Restricted settings App Info intent must resolve on API 34",
+            appInfoIntent.resolveActivity(targetContext.packageManager)
+        )
+        val a11yIntent = SettingsIntents.createAccessibilitySettingsIntent(targetPackage)
+        assertNotNull(
+            "Accessibility settings intent must resolve on API 34",
+            a11yIntent.resolveActivity(targetContext.packageManager)
+        )
+        val setupManager = SetupManager(targetContext)
+        val setupSnap = setupManager.currentState()
+        assertTrue("Setup must auto-detect completion when TextReplaceService is connected", setupSnap.isSetupComplete)
+        assertTrue(setupSnap.isAccessibilityRunning)
+
+        ActivityScenario.launch(TestEditorActivity::class.java).use { scenario ->
+            var lastNudgeMs = System.currentTimeMillis()
+            waitUntil(timeoutMs = 15_000L, description = "TestEditorActivity focus for fallback test") {
+                var hasWinFocus = false
+                var hasEditFocus = false
+                scenario.onActivity { activity ->
+                    if (!activity.editText.hasFocus()) activity.editText.requestFocus()
+                    hasWinFocus = activity.hasWindowFocus()
+                    hasEditFocus = activity.editText.hasFocus()
+                }
+                if (hasWinFocus && hasEditFocus) return@waitUntil true
+                val now = System.currentTimeMillis()
+                if (!hasWinFocus && now - lastNudgeMs >= 2_000L) {
+                    lastNudgeMs = now
+                    runShell("input keyevent KEYCODE_WAKEUP")
+                    runShell("wm dismiss-keyguard")
+                    runShell("cmd statusbar collapse")
+                }
+                false
+            }
+
+            // 1. Primary default model (gemini-3.5-flash-lite) hits daily-quota 429 -> 0 retries -> auto-falls back to gemini-3.5-flash!
+            val daily429Body = """
+                {
+                  "error": {
+                    "code": 429,
+                    "message": "Quota exceeded for metric: generate_content_free_tier_requests per day",
+                    "status": "RESOURCE_EXHAUSTED",
+                    "details": [
+                      {
+                        "@type": "type.googleapis.com/google.rpc.QuotaFailure",
+                        "violations": [
+                          {"quotaId": "GenerateRequestsPerDayPerProjectPerModel-FreeTier"}
+                        ]
+                      }
+                    ]
+                  }
+                }
+            """.trimIndent()
+            mockWebServer.enqueue(MockResponse().setResponseCode(429).setBody(daily429Body))
+            mockWebServer.enqueue(geminiSuccessResponse("Fallback 3.5 Flash succeeded"))
+
+            setEditorText(scenario, "daily quota test ?fix ")
+            awaitReplacement(scenario, "Fallback 3.5 Flash succeeded", "Daily 429 automatic 3.x Flash fallback")
+
+            val req1 = mockWebServer.takeRequest(2, TimeUnit.SECONDS)!!
+            val req2 = mockWebServer.takeRequest(2, TimeUnit.SECONDS)!!
+            assertEquals("/v1beta/models/gemini-3.5-flash-lite:generateContent", req1.path)
+            assertEquals("/v1beta/models/gemini-3.5-flash:generateContent", req2.path)
+
+            val req1Body = req1.body.readUtf8()
+            val req2Body = req2.body.readUtf8()
+            assertFalse("Gemini 3.5 Flash-Lite must NEVER send thinkingBudget", req1Body.contains("thinkingBudget"))
+            assertFalse("Gemini 3.5 Flash-Lite must NEVER send thinkingConfig", JSONObject(req1Body).getJSONObject("generationConfig").has("thinkingConfig"))
+            assertFalse("Gemini 3.5 Flash must NEVER send thinkingBudget", req2Body.contains("thinkingBudget"))
+            assertFalse("Gemini 3.5 Flash must NEVER send thinkingConfig", JSONObject(req2Body).getJSONObject("generationConfig").has("thinkingConfig"))
+            assertTrue("Primary model must be marked exhausted locally", testQuotaTracker.isExhausted("gemini-3.5-flash-lite"))
+
+            // 2. Subsequent command MUST skip exhausted gemini-3.5-flash-lite; if gemini-3.5-flash returns 404 (unavailable),
+            //    0 retries -> marks unavailable for key -> auto-switches to gemini-3.8-flash!
+            val model404Body = """
+                {
+                  "error": {
+                    "code": 404,
+                    "message": "models/gemini-3.5-flash is not found for API version v1beta",
+                    "status": "NOT_FOUND"
+                  }
+                }
+            """.trimIndent()
+            mockWebServer.enqueue(MockResponse().setResponseCode(404).setBody(model404Body))
+            mockWebServer.enqueue(geminiSuccessResponse("Fallback 3.8 Flash after 404"))
+            setEditorText(scenario, "model unavailable 404 test ?fix ")
+            awaitReplacement(scenario, "Fallback 3.8 Flash after 404", "HTTP 404 automatic 3.8 Flash fallback")
+
+            val req3 = mockWebServer.takeRequest(2, TimeUnit.SECONDS)!!
+            val req4 = mockWebServer.takeRequest(2, TimeUnit.SECONDS)!!
+            assertEquals("/v1beta/models/gemini-3.5-flash:generateContent", req3.path)
+            assertEquals("/v1beta/models/gemini-3.8-flash:generateContent", req4.path)
+            assertFalse("Gemini 3.8 Flash must NEVER send thinkingBudget", req4.body.readUtf8().contains("thinkingBudget"))
+
+            val keyFp = KeyManager.keyFingerprint("emulator-test-key-4321")
+            assertTrue(
+                "404 model must be persisted unavailable for active key",
+                testQuotaTracker.isUnavailableForKey(keyFp, "gemini-3.5-flash")
+            )
+
+            // 3. Subsequent command MUST skip BOTH exhausted 3.5-flash-lite AND unavailable 3.5-flash -> direct to gemini-3.8-flash (1 HTTP call)!
+            mockWebServer.enqueue(geminiSuccessResponse("Direct to 3.8 Flash"))
+            setEditorText(scenario, "third test ?fix ")
+            awaitReplacement(scenario, "Direct to 3.8 Flash", "Skip exhausted and 404 unavailable models")
+
+            val req5 = mockWebServer.takeRequest(2, TimeUnit.SECONDS)!!
+            assertEquals("/v1beta/models/gemini-3.8-flash:generateContent", req5.path)
+            assertEquals("Exactly 5 HTTP requests total (0 retries on 429/404, cached skips)", 5, mockWebServer.requestCount)
+
+            // 4. Verify EngineStateRepository snapshot reflects live connected service, history, last replacement & weekly usage
+            val app = targetContext.applicationContext as SwiftSlateApp
+            val engineSnap = app.container.engineStateRepository.snapshot()
+            assertTrue("EngineState must show service running", engineSnap.isServiceRunning)
+            assertNotNull("EngineState must record lastSuccessfulReplacement", engineSnap.lastSuccessfulReplacement)
+            assertEquals(targetPackage, engineSnap.lastSuccessfulReplacement?.packageName)
+            assertTrue("EngineState must record history entries", engineSnap.historyEntries.isNotEmpty())
+            assertTrue("EngineState must record weekly ?fix usage", (engineSnap.weeklyCommandUsageCounts["?fix"] ?: 0) >= 3)
         }
     }
 

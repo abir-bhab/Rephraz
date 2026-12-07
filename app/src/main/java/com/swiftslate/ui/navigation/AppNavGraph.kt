@@ -43,7 +43,7 @@ fun AppNavGraph(
                 factory = object : androidx.lifecycle.ViewModelProvider.Factory {
                     @Suppress("UNCHECKED_CAST")
                     override fun <T : androidx.lifecycle.ViewModel> create(modelClass: Class<T>): T {
-                        return DashboardViewModel(container.appContext) as T
+                        return DashboardViewModel(container) as T
                     }
                 }
             )
@@ -83,7 +83,12 @@ fun AppNavGraph(
                 factory = object : androidx.lifecycle.ViewModelProvider.Factory {
                     @Suppress("UNCHECKED_CAST")
                     override fun <T : androidx.lifecycle.ViewModel> create(modelClass: Class<T>): T {
-                        return KeyManagerViewModel(container.keyManager) as T
+                        return KeyManagerViewModel(
+                            keyManager = container.keyManager,
+                            modelPreferences = container.modelPreferences,
+                            quotaTracker = container.quotaTracker,
+                            aiProviderClient = container.aiProviderClient
+                        ) as T
                     }
                 }
             )

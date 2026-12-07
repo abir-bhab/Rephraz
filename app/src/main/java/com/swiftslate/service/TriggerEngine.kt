@@ -452,12 +452,14 @@ object ServiceDiagnostics {
         val timeoutCount: Int = 0,
         val watchdogResetCount: Int = 0,
         val netResetCount: Int = 0,
+        val skipReplacingCount: Int = 0,
+        val skipCooldownCount: Int = 0,
         val undoDepth: Int = 0,
         val redoDepth: Int = 0,
         val lastTrigger: String? = null,
         val lastPackage: String? = null,
         val lastDropReason: String? = null,
-        val providerSummary: String = "GEMINI"
+        val providerSummary: String = "GEMINI no key"
     ) {
         fun formatOneLine(nowMs: Long = System.currentTimeMillis()): String {
             val repStr = if (isReplacing && replacingSinceMs > 0L) {
@@ -468,7 +470,7 @@ object ServiceDiagnostics {
             }
             val dropStr = lastDropReason?.let { " | drop=$it" } ?: ""
             return "state=$serviceState | replacing=$repStr | cmds=$aiCommandCount AI/$staticSnippetCount static\n" +
-                "ok=$successCount err=$errorCount timeout=$timeoutCount wd=$watchdogResetCount netRst=$netResetCount | undo=$undoDepth redo=$redoDepth | $providerSummary$dropStr"
+                "ok=$successCount err=$errorCount timeout=$timeoutCount wd=$watchdogResetCount netRst=$netResetCount skipRep=$skipReplacingCount skipCd=$skipCooldownCount | undo=$undoDepth redo=$redoDepth | $providerSummary$dropStr"
         }
     }
 
@@ -480,6 +482,38 @@ object ServiceDiagnostics {
 
     @Volatile
     private var health: HealthSnapshot = HealthSnapshot()
+
+    /**
+     * Increment the SKIP_REPLACING header counter and optionally append a milestone line
+     * (at most once per command episode to eliminate diagnostics spam, P8).
+     */
+    fun recordSkipReplacing(detail: String, logMilestone: Boolean) {
+        updateHealth {
+            it.copy(
+                skipReplacingCount = it.skipReplacingCount + 1,
+                lastDropReason = "SKIP_REPLACING:$detail".take(48)
+            )
+        }
+        if (logMilestone) {
+            log("SKIP_REPLACING $detail")
+        }
+    }
+
+    /**
+     * Increment the SKIP_COOLDOWN header counter and optionally append a milestone line
+     * (at most once per cooldown episode to eliminate diagnostics spam, P8).
+     */
+    fun recordSkipCooldown(detail: String, logMilestone: Boolean) {
+        updateHealth {
+            it.copy(
+                skipCooldownCount = it.skipCooldownCount + 1,
+                lastDropReason = "SKIP_COOLDOWN:$detail".take(48)
+            )
+        }
+        if (logMilestone) {
+            log("SKIP_COOLDOWN $detail")
+        }
+    }
 
     fun log(tag: String, detail: String) {
         val message = if (detail.isBlank()) tag else "$tag $detail"
@@ -493,7 +527,19 @@ object ServiceDiagnostics {
             "API_ERR", "EXEC_ERR" -> updateHealth { it.copy(errorCount = it.errorCount + 1) }
             "CONNECTED", "UNBOUND", "INTERRUPTED", "DESTROYED", "OS_KILLED_DETECTED" ->
                 updateHealth { it.copy(serviceState = tag) }
-            "SKIP_COOLDOWN", "SKIP_REPLACING", "SKIP_BLACKLIST", "SKIP_EMPTY", "SKIP_CHANGED" ->
+            "SKIP_COOLDOWN" -> updateHealth {
+                it.copy(
+                    skipCooldownCount = it.skipCooldownCount + 1,
+                    lastDropReason = "$tag:$detail".take(48)
+                )
+            }
+            "SKIP_REPLACING" -> updateHealth {
+                it.copy(
+                    skipReplacingCount = it.skipReplacingCount + 1,
+                    lastDropReason = "$tag:$detail".take(48)
+                )
+            }
+            "SKIP_BLACKLIST", "SKIP_EMPTY", "SKIP_CHANGED" ->
                 updateHealth { it.copy(lastDropReason = "$tag:$detail".take(48)) }
         }
         log(message)
@@ -578,6 +624,8 @@ object ServiceDiagnostics {
                 timeoutCount = 0,
                 watchdogResetCount = 0,
                 netResetCount = 0,
+                skipReplacingCount = 0,
+                skipCooldownCount = 0,
                 lastDropReason = null
             )
         }

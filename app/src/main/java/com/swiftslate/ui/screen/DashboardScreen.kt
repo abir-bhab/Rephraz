@@ -1,3 +1,4 @@
+// app/src/main/java/com/swiftslate/ui/screen/DashboardScreen.kt
 package com.swiftslate.ui.screen
 
 import android.content.ClipData
@@ -16,9 +17,9 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.outlined.TextSnippet
 import androidx.compose.material.icons.outlined.Block
 import androidx.compose.material.icons.outlined.Key
-import androidx.compose.material.icons.outlined.TextSnippet
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -32,6 +33,10 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.swiftslate.engine.SettingsIntents
+import com.swiftslate.engine.SetupState
+import com.swiftslate.engine.SetupStep
+import com.swiftslate.engine.SetupStepId
 import com.swiftslate.ui.theme.*
 import com.swiftslate.ui.viewmodel.DashboardViewModel
 
@@ -87,17 +92,27 @@ fun DashboardScreen(
                 ServiceStatusCard(
                     isAccessibilityEnabled = state.isAccessibilityEnabled,
                     isServiceConnected = state.isServiceConnected,
-                    isBatteryOptimizationIgnored = state.isBatteryOptimizationIgnored,
-                    isSideloaded = state.isSideloaded,
-                    sdkVersion = state.sdkVersion,
-                    onOpenSettings = {
-                        context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                    setupState = state.setupState,
+                    activeModelSummary = "${state.engineState.activeProvider.displayName} • ${state.engineState.effectiveModel} (${state.engineState.speedMode.displayName})",
+                    keySourceSummary = state.engineState.keySourceLabel,
+                    onOpenRestrictedSettings = {
+                        viewModel.markRestrictedSettingsOpened()
+                        context.startActivity(SettingsIntents.createRestrictedSettingsIntent(context.packageName))
+                    },
+                    onRestrictedSettingsNotOnPhone = {
+                        viewModel.markRestrictedSettingsNotOnPhone()
+                    },
+                    onOpenAccessibilitySettings = {
+                        try {
+                            context.startActivity(SettingsIntents.createAccessibilitySettingsIntent(context.packageName))
+                        } catch (_: Exception) {
+                            context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                        }
                     },
                     onOpenBatterySettings = {
-                        val intent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
                         try {
-                            context.startActivity(intent)
-                        } catch (e: Exception) {
+                            context.startActivity(SettingsIntents.createBatteryOptimizationIntent())
+                        } catch (_: Exception) {
                             context.startActivity(
                                 Intent(
                                     Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
@@ -107,25 +122,7 @@ fun DashboardScreen(
                         }
                     },
                     onOpenAppInfo = {
-                        context.startActivity(
-                            Intent(
-                                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                                Uri.parse("package:${context.packageName}")
-                            )
-                        )
-                    }
-                )
-            }
-
-            item {
-                OverlayPermissionCard(
-                    isOverlayPermissionGranted = state.isOverlayPermissionGranted,
-                    onGrantPermission = {
-                        val intent = Intent(
-                            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                            Uri.parse("package:${context.packageName}")
-                        )
-                        context.startActivity(intent)
+                        context.startActivity(SettingsIntents.createRestrictedSettingsIntent(context.packageName))
                     }
                 )
             }
@@ -143,10 +140,10 @@ fun DashboardScreen(
             item {
                 NavigationCard(
                     title = "Snippet Manager",
-                    description = "Manage AI commands & static text triggers",
+                    description = "Manage AI commands & offline static text triggers",
                     icon = {
                         Icon(
-                            imageVector = Icons.Outlined.TextSnippet,
+                            imageVector = Icons.AutoMirrored.Outlined.TextSnippet,
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.primary
                         )
@@ -157,8 +154,8 @@ fun DashboardScreen(
 
             item {
                 NavigationCard(
-                    title = "API Key Manager",
-                    description = "Configure AI provider keys",
+                    title = "API Keys & Models",
+                    description = "Configure keys, speed mode, and model selector",
                     icon = {
                         Icon(
                             imageVector = Icons.Outlined.Key,
@@ -213,14 +210,16 @@ fun DashboardScreen(
 private fun ServiceStatusCard(
     isAccessibilityEnabled: Boolean,
     isServiceConnected: Boolean,
-    isBatteryOptimizationIgnored: Boolean,
-    isSideloaded: Boolean,
-    sdkVersion: Int,
-    onOpenSettings: () -> Unit,
+    setupState: SetupState,
+    activeModelSummary: String,
+    keySourceSummary: String,
+    onOpenRestrictedSettings: () -> Unit,
+    onRestrictedSettingsNotOnPhone: () -> Unit,
+    onOpenAccessibilitySettings: () -> Unit,
     onOpenBatterySettings: () -> Unit,
     onOpenAppInfo: () -> Unit
 ) {
-    val isHealthy = isAccessibilityEnabled && isServiceConnected
+    val isHealthy = setupState.isSetupComplete
     val isOsKilled = isAccessibilityEnabled && !isServiceConnected
     val statusColor = when {
         isHealthy -> Success
@@ -229,8 +228,8 @@ private fun ServiceStatusCard(
     }
     val statusLabel = when {
         isHealthy -> "Active & connected"
-        isOsKilled -> "Enabled in Settings, but KILLED/UNBOUND by OS"
-        else -> "Not enabled in Accessibility Settings"
+        isOsKilled -> "Enabled in Settings, but stopped by OS"
+        else -> "Setup required (${setupState.totalSteps} step${if (setupState.totalSteps == 1) "" else "s"})"
     }
 
     Card(
@@ -262,30 +261,14 @@ private fun ServiceStatusCard(
                 )
             }
 
-            if (isHealthy && !isBatteryOptimizationIgnored) {
-                Spacer(modifier = Modifier.height(10.dp))
-                Text(
-                    text = "Tip (Xiaomi/MIUI/HyperOS): Set Battery Saver to 'No restrictions' and enable Autostart so the OS won't stop TextFix in the background.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = OnSurfaceVariant
-                )
-                Spacer(modifier = Modifier.height(8.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(
-                        onClick = onOpenBatterySettings,
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Text("Battery Settings", fontSize = 12.sp)
-                    }
-                    OutlinedButton(
-                        onClick = onOpenAppInfo,
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Text("App Info / Autostart", fontSize = 12.sp)
-                    }
-                }
-            }
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = "$activeModelSummary • $keySourceSummary",
+                style = MaterialTheme.typography.bodySmall,
+                color = OnSurfaceVariant
+            )
 
+            // Systems Check recovery ONLY when the phone actually stopped/killed the app (Rule B)
             if (isOsKilled) {
                 Spacer(modifier = Modifier.height(12.dp))
                 Card(
@@ -305,7 +288,7 @@ private fun ServiceStatusCard(
                         Text(
                             text = "1. Tap 'Re-enable Accessibility' -> toggle TextFix OFF then ON\n" +
                                 "2. Tap 'App Info / Autostart' -> enable Autostart & set Battery to 'No restrictions'\n" +
-                                "3. Lock TextFix in Recents so MIUI doesn't kill it",
+                                "3. Lock TextFix in Recents so the OS doesn't kill it",
                             style = MaterialTheme.typography.bodySmall,
                             color = OnSurfaceVariant
                         )
@@ -313,7 +296,7 @@ private fun ServiceStatusCard(
                 }
                 Spacer(modifier = Modifier.height(10.dp))
                 Button(
-                    onClick = onOpenSettings,
+                    onClick = onOpenAccessibilitySettings,
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text("Re-enable Accessibility Service")
@@ -335,40 +318,26 @@ private fun ServiceStatusCard(
                 }
             }
 
-            if (!isAccessibilityEnabled) {
-                Spacer(modifier = Modifier.height(14.dp))
-
-                if (sdkVersion >= 33 && isSideloaded) {
-                    Card(
-                        shape = RoundedCornerShape(8.dp),
-                        colors = CardDefaults.cardColors(containerColor = SurfaceContainerHigh),
-                        border = BorderStroke(1.dp, Warning),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(bottom = 12.dp)
-                    ) {
-                        Column(modifier = Modifier.padding(12.dp)) {
-                            Text(
-                                text = "This app was installed outside the Play Store. Android 13+ requires allowing restricted settings:",
-                                style = MaterialTheme.typography.bodySmall,
-                                fontWeight = FontWeight.Bold,
-                                color = Warning
-                            )
-                            Spacer(modifier = Modifier.height(6.dp))
-                            Text(
-                                text = "1. Open App Info below\n2. Tap ⋮ (menu) → 'Allow restricted settings'\n3. Return here and enable TextFix in Accessibility Settings",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = OnSurfaceVariant
-                            )
+            // Adaptive 1- or 2-step Guided Setup (Rule B: never asks for Display or Battery)
+            if (!isHealthy && !isOsKilled) {
+                Spacer(modifier = Modifier.height(12.dp))
+                setupState.steps.forEach { step ->
+                    GuidedSetupStepRow(
+                        step = step,
+                        totalSteps = setupState.totalSteps,
+                        onStepAction = {
+                            when (step.id) {
+                                SetupStepId.ALLOW_RESTRICTED_SETTINGS -> onOpenRestrictedSettings()
+                                SetupStepId.ENABLE_ACCESSIBILITY -> onOpenAccessibilitySettings()
+                            }
+                        },
+                        onEscapeLinkClick = if (step.escapeLinkLabel != null) {
+                            onRestrictedSettingsNotOnPhone
+                        } else {
+                            null
                         }
-                    }
-                }
-
-                OutlinedButton(
-                    onClick = onOpenSettings,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text("Open Accessibility Settings")
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
                 }
             }
         }
@@ -376,45 +345,53 @@ private fun ServiceStatusCard(
 }
 
 @Composable
-private fun OverlayPermissionCard(
-    isOverlayPermissionGranted: Boolean,
-    onGrantPermission: () -> Unit
+private fun GuidedSetupStepRow(
+    step: SetupStep,
+    totalSteps: Int,
+    onStepAction: () -> Unit,
+    onEscapeLinkClick: (() -> Unit)?
 ) {
     Card(
-        shape = RoundedCornerShape(12.dp),
-        colors = CardDefaults.cardColors(containerColor = SurfaceContainer),
+        shape = RoundedCornerShape(8.dp),
+        colors = CardDefaults.cardColors(containerColor = SurfaceContainerHigh),
+        border = BorderStroke(
+            width = 1.dp,
+            color = when {
+                step.isCompleted -> Success
+                step.isUnlocked -> MaterialTheme.colorScheme.primary
+                else -> OnSurfaceVariant.copy(alpha = 0.3f)
+            }
+        ),
         modifier = Modifier.fillMaxWidth()
     ) {
-        Column(modifier = Modifier.padding(16.dp)) {
+        Column(modifier = Modifier.padding(12.dp)) {
+            val prefix = if (totalSteps > 1) "Step ${step.stepNumber} of $totalSteps: " else ""
             Text(
-                text = "Overlay Permission",
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.Bold
+                text = "$prefix${step.title}",
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.Bold,
+                color = if (step.isCompleted) Success else MaterialTheme.colorScheme.onSurface
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = step.description,
+                style = MaterialTheme.typography.bodySmall,
+                color = OnSurfaceVariant
             )
             Spacer(modifier = Modifier.height(8.dp))
-
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Box(
-                    modifier = Modifier
-                        .size(10.dp)
-                        .clip(CircleShape)
-                        .background(if (isOverlayPermissionGranted) Success else Warning)
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-                Text(
-                    text = if (isOverlayPermissionGranted) "Overlay permission granted" else "Optional: enables visual overlay indicators",
-                    color = if (isOverlayPermissionGranted) Success else OnSurfaceVariant,
-                    style = MaterialTheme.typography.bodyMedium
-                )
+            Button(
+                onClick = onStepAction,
+                enabled = step.isUnlocked,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(if (step.isCompleted) "${step.buttonLabel} (Done)" else step.buttonLabel)
             }
-
-            if (!isOverlayPermissionGranted) {
-                Spacer(modifier = Modifier.height(12.dp))
-                OutlinedButton(
-                    onClick = onGrantPermission,
-                    modifier = Modifier.fillMaxWidth()
+            if (step.escapeLinkLabel != null && onEscapeLinkClick != null && !step.isCompleted) {
+                TextButton(
+                    onClick = onEscapeLinkClick,
+                    modifier = Modifier.align(Alignment.End)
                 ) {
-                    Text("Grant Overlay Permission")
+                    Text(step.escapeLinkLabel, fontSize = 12.sp)
                 }
             }
         }
