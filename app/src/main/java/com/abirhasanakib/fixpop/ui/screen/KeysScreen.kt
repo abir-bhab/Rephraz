@@ -236,7 +236,7 @@ fun KeysScreen(
                     keyInput = formState.newKeyText,
                     baseUrl = formState.customBaseUrl,
                     errorText = formState.error,
-                    onSelectOption = ::selectProviderOption,
+                    onSelectOption = { option -> selectProviderOption(option) },
                     onKeyInputChange = viewModel::updateNewKeyText,
                     onBaseUrlChange = viewModel::updateCustomBaseUrl,
                     onSubmitKey = {
@@ -323,9 +323,14 @@ fun KeysScreen(
         }
 
         // Calm floating feedback banner for ViewModel toast messages
+        val openAiSlotLabel = if (isOllamaBaseUrl(formState.customBaseUrl)) {
+            ProviderOption.OLLAMA.label
+        } else {
+            ProviderOption.OPENAI.label
+        }
         val displayToast = toastMessage?.replace(
             Provider.OPENAI.displayName,
-            selectedOption.label
+            openAiSlotLabel
         )
         AnimatedVisibility(
             visible = !displayToast.isNullOrBlank(),
@@ -775,7 +780,7 @@ private fun ReplaceKeyDialog(
         confirmButton = {
             FixPopPrimaryButton(
                 text = "Save",
-                onClick = ::submitReplacement,
+                onClick = { submitReplacement() },
                 contentPadding = PaddingValues(
                     horizontal = FixPopSpacing.GutterLg,
                     vertical = FixPopSpacing.GutterSm
