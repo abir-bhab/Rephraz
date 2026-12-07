@@ -1,4 +1,4 @@
-name: Build TextFix APK
+name: Build FixPop APK
 
 on:
   push:
@@ -183,6 +183,40 @@ jobs:
           set -o pipefail
           ./gradlew assembleDebug connectedDebugAndroidTest --no-daemon 2>&1 | tee /tmp/android-test-gradle.log
           status=$?
+          if [ $status -eq 0 ]; then
+            (
+              set -e
+              echo "=== Same-ID Upgrade Proof: Fresh install -> Seed -> Reinstall (-r) -> Verify ==="
+              adb uninstall com.abirhasanakib.fixpop.debug >/dev/null 2>&1 || true
+              adb install app/build/outputs/apk/debug/app-debug.apk
+              adb install -r app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+
+              echo "--- Step 1: Seed dummy key + custom AI command + text snippet on fresh install ---"
+              STEP1_OUT=$(adb shell am instrument -w \
+                -e class com.abirhasanakib.fixpop.SameIdUpgradeProofTest#step1_seedKeyCustomCommandAndSnippet \
+                com.abirhasanakib.fixpop.debug.test/androidx.test.runner.AndroidJUnitRunner 2>&1) || true
+              echo "$STEP1_OUT"
+              if ! echo "$STEP1_OUT" | grep -q "OK (1 test)"; then
+                echo "FAIL: Same-ID upgrade proof step1 failed"
+                exit 1
+              fi
+
+              echo "--- Reinstalling SAME APK over existing install (adb install -r) ---"
+              adb install -r app/build/outputs/apk/debug/app-debug.apk
+
+              echo "--- Step 2: Verify dummy key + custom AI command + text snippet survived same-ID upgrade ---"
+              STEP2_OUT=$(adb shell am instrument -w \
+                -e class com.abirhasanakib.fixpop.SameIdUpgradeProofTest#step2_verifyKeyCustomCommandAndSnippetSurviveUpgrade \
+                com.abirhasanakib.fixpop.debug.test/androidx.test.runner.AndroidJUnitRunner 2>&1) || true
+              echo "$STEP2_OUT"
+              if ! echo "$STEP2_OUT" | grep -q "OK (1 test)"; then
+                echo "FAIL: Same-ID upgrade proof step2 failed"
+                exit 1
+              fi
+              echo "=== PASS: Same-ID Upgrade Proof verified (key + custom command + snippet survived adb install -r) ==="
+            ) 2>&1 | tee /tmp/upgrade-proof.log
+            status=$?
+          fi
           if [ $status -ne 0 ]; then
             adb logcat -d -t 80 > /tmp/android-logcat.log 2>&1 || true
           fi
@@ -219,6 +253,7 @@ jobs:
           XML_GLOB: app/build/outputs/androidTest-results/**/*.xml
           GRADLE_LOG: /tmp/android-test-gradle.log
           LOGCAT_LOG: /tmp/android-logcat.log
+          UPGRADE_LOG: /tmp/upgrade-proof.log
           RUN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           python3 - <<'PY'
@@ -294,6 +329,17 @@ jobs:
                       if tail:
                           lines.append(f"\n**{label}:**\n```\n{tail[-1600:]}\n```")
 
+          upgrade_log = os.environ.get("UPGRADE_LOG", "")
+          if upgrade_log and os.path.exists(upgrade_log):
+              with open(upgrade_log, "r", errors="replace") as fh:
+                  ulines = [ln.rstrip() for ln in fh.readlines() if ln.strip()]
+              if ulines:
+                  last_line = ulines[-1]
+                  if "=== PASS:" in last_line:
+                      lines.append(f"\n**Same-ID Upgrade Proof:** `{last_line}`")
+                  else:
+                      lines.append("\n**Same-ID Upgrade Proof (failed):**\n```\n" + "\n".join(ulines[-25:])[-1200:] + "\n```")
+
           summary = redact("\n".join(lines))
           if len(summary) > MAX_LEN:
               summary = summary[:MAX_LEN - 20] + "\n... (truncated)\n```" if summary[:MAX_LEN - 20].count("```") % 2 == 1 else summary[:MAX_LEN - 16] + "\n... (truncated)"
@@ -307,5 +353,5 @@ jobs:
       - name: Upload Final Debug APK
         uses: actions/upload-artifact@v4
         with:
-          name: TextFix-Debug-APK
+          name: FixPop-Debug-APK
           path: app/build/outputs/apk/debug/app-debug.apk

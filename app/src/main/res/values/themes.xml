@@ -2,7 +2,7 @@
 <resources>
     <!-- Base theme used only for splash / process text activity. 
          Compose handles its own Material 3 theming. -->
-    <style name="Theme.TextFix" parent="android:Theme.Material.NoActionBar">
+    <style name="Theme.FixPop" parent="android:Theme.Material.NoActionBar">
         <item name="android:windowBackground">@android:color/black</item>
         <item name="android:statusBarColor">@android:color/black</item>
         <item name="android:navigationBarColor">@android:color/black</item>

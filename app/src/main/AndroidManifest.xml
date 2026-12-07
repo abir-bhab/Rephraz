@@ -21,20 +21,20 @@
     </queries>
 
     <application
-        android:name=".SwiftSlateApp"
+        android:name=".FixPopApp"
         android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:label="@string/app_name"
         android:supportsRtl="true"
-        android:theme="@style/Theme.TextFix"
+        android:theme="@style/Theme.FixPop"
         tools:targetApi="34">
 
         <!-- Main Activity (Compose UI host) -->
         <activity
             android:name=".ui.MainActivity"
             android:exported="true"
-            android:theme="@style/Theme.TextFix">
+            android:theme="@style/Theme.FixPop">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
