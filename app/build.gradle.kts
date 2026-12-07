@@ -7,11 +7,11 @@ plugins {
 }
 
 android {
-    namespace = "com.swiftslate"
+    namespace = "com.abirhasanakib.fixpop"
     compileSdk = 34
 
     defaultConfig {
-        applicationId = "com.swiftslate"
+        applicationId = "com.abirhasanakib.fixpop"
         minSdk = 26
         targetSdk = 34
         versionCode = 1
