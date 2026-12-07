@@ -60,185 +60,189 @@ class SameIdUpgradeProofTest {
     }
 
     @Test
-    fun step1_seedKeyCustomCommandAndSnippet() = runBlocking {
-        val targetContext = InstrumentationRegistry.getInstrumentation().targetContext
-        assertEquals(
-            "Target package must match FixPop debug applicationId",
-            EXPECTED_DEBUG_PACKAGE,
-            targetContext.packageName
-        )
-
-        val app = targetContext.applicationContext as FixPopApp
-        val container = app.container
-
-        // Ensure built-in commands are seeded before adding user items
-        DatabaseSeeder.seedCommandsIfNeeded(targetContext, container.database.snippetDao())
-
-        // Make step1 idempotent if re-run on an already-seeded device without writing empty
-        // gemini_keys on a fresh install.
-        container.snippetRepository.findByTrigger(CUSTOM_COMMAND_TRIGGER)?.let {
-            container.snippetRepository.delete(it)
-        }
-        container.snippetRepository.findByTrigger(SNIPPET_TRIGGER)?.let {
-            container.snippetRepository.delete(it)
-        }
-        if (DUMMY_TEST_KEY in container.keyManager.getKeys(KeyManager.Provider.GEMINI)) {
-            container.keyManager.removeKey(KeyManager.Provider.GEMINI, DUMMY_TEST_KEY)
-        }
-
-        val sharedPrefsDir = File(targetContext.dataDir, "shared_prefs")
-        val secureFileBeforeAdd = runCatching {
-            File(sharedPrefsDir, SECURE_KEY_PREFS_XML).readText()
-        }.getOrDefault("")
-
-        // 1. Enter dummy API key
-        container.keyManager.setActiveProvider(KeyManager.Provider.GEMINI)
-        container.keyManager.addKey(KeyManager.Provider.GEMINI, DUMMY_TEST_KEY)
-
-        // 2. Enter custom AI command (isAi = true)
-        val cmdRowId = container.snippetRepository.insert(
-            SnippetEntity(
-                trigger = CUSTOM_COMMAND_TRIGGER,
-                body = CUSTOM_COMMAND_BODY,
-                label = CUSTOM_COMMAND_LABEL,
-                isAi = true
-            )
-        )
-        assertTrue("Custom AI command insert must return positive row ID", cmdRowId > 0L)
-
-        // 3. Enter static text snippet (isAi = false)
-        val snippetRowId = container.snippetRepository.insert(
-            SnippetEntity(
-                trigger = SNIPPET_TRIGGER,
-                body = SNIPPET_BODY,
-                label = SNIPPET_LABEL,
-                isAi = false
-            )
-        )
-        assertTrue("Text snippet insert must return positive row ID", snippetRowId > 0L)
-
-        // Wait for KeyManager's asynchronous SharedPreferences.apply() to flush to disk
-        // before process exit / `adb install -r`.
-        awaitKeyPrefsFlushedToDisk(sharedPrefsDir, secureFileBeforeAdd)
-
-        // Confirm all three items and the Room DB file are present prior to reinstall
-        assertTrue(
-            "Room database $EXPECTED_DB_NAME must exist on disk",
-            targetContext.getDatabasePath(EXPECTED_DB_NAME).exists()
-        )
-        assertTrue(
-            "Seeded dummy key (…$DUMMY_KEY_LAST4) must be present in KeyManager",
-            DUMMY_TEST_KEY in container.keyManager.getKeys(KeyManager.Provider.GEMINI)
-        )
-        assertEquals(
-            "Active provider must be GEMINI",
-            KeyManager.Provider.GEMINI,
-            container.keyManager.getActiveProvider()
-        )
-        assertNotNull(
-            "Custom AI command must be persisted in Room DB",
-            container.snippetRepository.findByTrigger(CUSTOM_COMMAND_TRIGGER)
-        )
-        assertNotNull(
-            "Text snippet must be persisted in Room DB",
-            container.snippetRepository.findByTrigger(SNIPPET_TRIGGER)
-        )
-
-        Log.i(
-            TAG,
-            "Step 1 seeded: pkg=${targetContext.packageName}, key=…$DUMMY_KEY_LAST4, " +
-                "cmd=$CUSTOM_COMMAND_TRIGGER, snippet=$SNIPPET_TRIGGER"
-        )
-    }
-
-    @Test
-    fun step2_verifyKeyCustomCommandAndSnippetSurviveUpgrade() = runBlocking {
-        val targetContext = InstrumentationRegistry.getInstrumentation().targetContext
-        assertEquals(
-            "Target package must remain FixPop debug applicationId after upgrade",
-            EXPECTED_DEBUG_PACKAGE,
-            targetContext.packageName
-        )
-
-        val app = targetContext.applicationContext as FixPopApp
-        val container = app.container
-
-        try {
-            // 1. Verify API key survived (read via fresh KeyManager instance directly from disk prefs)
-            val freshKeyManager = KeyManager(targetContext)
+    fun step1_seedKeyCustomCommandAndSnippet() {
+        runBlocking {
+            val targetContext = InstrumentationRegistry.getInstrumentation().targetContext
             assertEquals(
-                "Active provider must survive same-ID upgrade",
-                KeyManager.Provider.GEMINI,
-                freshKeyManager.getActiveProvider()
-            )
-            val persistedKeys = freshKeyManager.getKeys(KeyManager.Provider.GEMINI)
-            assertTrue(
-                "Dummy API key (…$DUMMY_KEY_LAST4) must survive same-ID upgrade",
-                DUMMY_TEST_KEY in persistedKeys
-            )
-            assertEquals(
-                "Key last-4 must match seeded dummy key",
-                DUMMY_KEY_LAST4,
-                freshKeyManager.getPrimaryKeyLast4(KeyManager.Provider.GEMINI)
-            )
-            assertTrue(
-                "AppContainer KeyManager must load persisted key (…$DUMMY_KEY_LAST4)",
-                DUMMY_TEST_KEY in container.keyManager.getKeys(KeyManager.Provider.GEMINI)
+                "Target package must match FixPop debug applicationId",
+                EXPECTED_DEBUG_PACKAGE,
+                targetContext.packageName
             )
 
-            // 2. Verify custom AI command survived
-            val persistedCmd = container.snippetRepository.findByTrigger(CUSTOM_COMMAND_TRIGGER)
-            assertNotNull(
-                "Custom AI command $CUSTOM_COMMAND_TRIGGER must survive same-ID upgrade",
-                persistedCmd
-            )
-            assertEquals(CUSTOM_COMMAND_BODY, persistedCmd!!.body)
-            assertEquals(CUSTOM_COMMAND_LABEL, persistedCmd.label)
-            assertTrue("Custom command must remain an AI command (isAi = true)", persistedCmd.isAi)
+            val app = targetContext.applicationContext as FixPopApp
+            val container = app.container
 
-            // 3. Verify static text snippet survived
-            val persistedSnippet = container.snippetRepository.findByTrigger(SNIPPET_TRIGGER)
-            assertNotNull(
-                "Text snippet $SNIPPET_TRIGGER must survive same-ID upgrade",
-                persistedSnippet
-            )
-            assertEquals(SNIPPET_BODY, persistedSnippet!!.body)
-            assertEquals(SNIPPET_LABEL, persistedSnippet.label)
-            assertFalse("Text snippet must remain static (isAi = false)", persistedSnippet.isAi)
+            // Ensure built-in commands are seeded before adding user items
+            DatabaseSeeder.seedCommandsIfNeeded(targetContext, container.database.snippetDao())
 
-            // 4. Verify Room DB & built-in seeded commands remain intact
+            // Make step1 idempotent if re-run on an already-seeded device without writing empty
+            // gemini_keys on a fresh install.
+            container.snippetRepository.findByTrigger(CUSTOM_COMMAND_TRIGGER)?.let {
+                container.snippetRepository.delete(it)
+            }
+            container.snippetRepository.findByTrigger(SNIPPET_TRIGGER)?.let {
+                container.snippetRepository.delete(it)
+            }
+            if (DUMMY_TEST_KEY in container.keyManager.getKeys(KeyManager.Provider.GEMINI)) {
+                container.keyManager.removeKey(KeyManager.Provider.GEMINI, DUMMY_TEST_KEY)
+            }
+
+            val sharedPrefsDir = File(targetContext.dataDir, "shared_prefs")
+            val secureFileBeforeAdd = runCatching {
+                File(sharedPrefsDir, SECURE_KEY_PREFS_XML).readText()
+            }.getOrDefault("")
+
+            // 1. Enter dummy API key
+            container.keyManager.setActiveProvider(KeyManager.Provider.GEMINI)
+            container.keyManager.addKey(KeyManager.Provider.GEMINI, DUMMY_TEST_KEY)
+
+            // 2. Enter custom AI command (isAi = true)
+            val cmdRowId = container.snippetRepository.insert(
+                SnippetEntity(
+                    trigger = CUSTOM_COMMAND_TRIGGER,
+                    body = CUSTOM_COMMAND_BODY,
+                    label = CUSTOM_COMMAND_LABEL,
+                    isAi = true
+                )
+            )
+            assertTrue("Custom AI command insert must return positive row ID", cmdRowId > 0L)
+
+            // 3. Enter static text snippet (isAi = false)
+            val snippetRowId = container.snippetRepository.insert(
+                SnippetEntity(
+                    trigger = SNIPPET_TRIGGER,
+                    body = SNIPPET_BODY,
+                    label = SNIPPET_LABEL,
+                    isAi = false
+                )
+            )
+            assertTrue("Text snippet insert must return positive row ID", snippetRowId > 0L)
+
+            // Wait for KeyManager's asynchronous SharedPreferences.apply() to flush to disk
+            // before process exit / `adb install -r`.
+            awaitKeyPrefsFlushedToDisk(sharedPrefsDir, secureFileBeforeAdd)
+
+            // Confirm all three items and the Room DB file are present prior to reinstall
             assertTrue(
-                "Room database $EXPECTED_DB_NAME must still exist after upgrade",
+                "Room database $EXPECTED_DB_NAME must exist on disk",
                 targetContext.getDatabasePath(EXPECTED_DB_NAME).exists()
             )
-            val builtInFix = container.snippetRepository.findByTrigger("?fix")
-            assertNotNull("Built-in ?fix command must remain intact after upgrade", builtInFix)
-            assertTrue("Built-in ?fix command must remain AI", builtInFix!!.isAi)
-            val totalRows = container.snippetRepository.count()
             assertTrue(
-                "Expected built-in + custom rows (>= 55) after upgrade, got $totalRows",
-                totalRows >= 55
+                "Seeded dummy key (…$DUMMY_KEY_LAST4) must be present in KeyManager",
+                DUMMY_TEST_KEY in container.keyManager.getKeys(KeyManager.Provider.GEMINI)
+            )
+            assertEquals(
+                "Active provider must be GEMINI",
+                KeyManager.Provider.GEMINI,
+                container.keyManager.getActiveProvider()
+            )
+            assertNotNull(
+                "Custom AI command must be persisted in Room DB",
+                container.snippetRepository.findByTrigger(CUSTOM_COMMAND_TRIGGER)
+            )
+            assertNotNull(
+                "Text snippet must be persisted in Room DB",
+                container.snippetRepository.findByTrigger(SNIPPET_TRIGGER)
             )
 
             Log.i(
                 TAG,
-                "Step 2 PASS: pkg=${targetContext.packageName}, key=…$DUMMY_KEY_LAST4, " +
-                    "cmd=$CUSTOM_COMMAND_TRIGGER(isAi=true), snippet=$SNIPPET_TRIGGER(isAi=false), " +
-                    "db=$EXPECTED_DB_NAME($totalRows rows)"
+                "Step 1 seeded: pkg=${targetContext.packageName}, key=…$DUMMY_KEY_LAST4, " +
+                    "cmd=$CUSTOM_COMMAND_TRIGGER, snippet=$SNIPPET_TRIGGER"
             )
-        } finally {
-            // Clean up upgrade-proof test artifacts so subsequent instrumentation tests see clean state
-            runCatching {
-                container.keyManager.removeKey(KeyManager.Provider.GEMINI, DUMMY_TEST_KEY)
-            }
-            runCatching {
-                container.snippetRepository.findByTrigger(CUSTOM_COMMAND_TRIGGER)?.let {
-                    container.snippetRepository.delete(it)
+        }
+    }
+
+    @Test
+    fun step2_verifyKeyCustomCommandAndSnippetSurviveUpgrade() {
+        runBlocking {
+            val targetContext = InstrumentationRegistry.getInstrumentation().targetContext
+            assertEquals(
+                "Target package must remain FixPop debug applicationId after upgrade",
+                EXPECTED_DEBUG_PACKAGE,
+                targetContext.packageName
+            )
+
+            val app = targetContext.applicationContext as FixPopApp
+            val container = app.container
+
+            try {
+                // 1. Verify API key survived (read via fresh KeyManager instance directly from disk prefs)
+                val freshKeyManager = KeyManager(targetContext)
+                assertEquals(
+                    "Active provider must survive same-ID upgrade",
+                    KeyManager.Provider.GEMINI,
+                    freshKeyManager.getActiveProvider()
+                )
+                val persistedKeys = freshKeyManager.getKeys(KeyManager.Provider.GEMINI)
+                assertTrue(
+                    "Dummy API key (…$DUMMY_KEY_LAST4) must survive same-ID upgrade",
+                    DUMMY_TEST_KEY in persistedKeys
+                )
+                assertEquals(
+                    "Key last-4 must match seeded dummy key",
+                    DUMMY_KEY_LAST4,
+                    freshKeyManager.getPrimaryKeyLast4(KeyManager.Provider.GEMINI)
+                )
+                assertTrue(
+                    "AppContainer KeyManager must load persisted key (…$DUMMY_KEY_LAST4)",
+                    DUMMY_TEST_KEY in container.keyManager.getKeys(KeyManager.Provider.GEMINI)
+                )
+
+                // 2. Verify custom AI command survived
+                val persistedCmd = container.snippetRepository.findByTrigger(CUSTOM_COMMAND_TRIGGER)
+                assertNotNull(
+                    "Custom AI command $CUSTOM_COMMAND_TRIGGER must survive same-ID upgrade",
+                    persistedCmd
+                )
+                assertEquals(CUSTOM_COMMAND_BODY, persistedCmd!!.body)
+                assertEquals(CUSTOM_COMMAND_LABEL, persistedCmd.label)
+                assertTrue("Custom command must remain an AI command (isAi = true)", persistedCmd.isAi)
+
+                // 3. Verify static text snippet survived
+                val persistedSnippet = container.snippetRepository.findByTrigger(SNIPPET_TRIGGER)
+                assertNotNull(
+                    "Text snippet $SNIPPET_TRIGGER must survive same-ID upgrade",
+                    persistedSnippet
+                )
+                assertEquals(SNIPPET_BODY, persistedSnippet!!.body)
+                assertEquals(SNIPPET_LABEL, persistedSnippet.label)
+                assertFalse("Text snippet must remain static (isAi = false)", persistedSnippet.isAi)
+
+                // 4. Verify Room DB & built-in seeded commands remain intact
+                assertTrue(
+                    "Room database $EXPECTED_DB_NAME must still exist after upgrade",
+                    targetContext.getDatabasePath(EXPECTED_DB_NAME).exists()
+                )
+                val builtInFix = container.snippetRepository.findByTrigger("?fix")
+                assertNotNull("Built-in ?fix command must remain intact after upgrade", builtInFix)
+                assertTrue("Built-in ?fix command must remain AI", builtInFix!!.isAi)
+                val totalRows = container.snippetRepository.count()
+                assertTrue(
+                    "Expected built-in + custom rows (>= 55) after upgrade, got $totalRows",
+                    totalRows >= 55
+                )
+
+                Log.i(
+                    TAG,
+                    "Step 2 PASS: pkg=${targetContext.packageName}, key=…$DUMMY_KEY_LAST4, " +
+                        "cmd=$CUSTOM_COMMAND_TRIGGER(isAi=true), snippet=$SNIPPET_TRIGGER(isAi=false), " +
+                        "db=$EXPECTED_DB_NAME($totalRows rows)"
+                )
+            } finally {
+                // Clean up upgrade-proof test artifacts so subsequent instrumentation tests see clean state
+                runCatching {
+                    container.keyManager.removeKey(KeyManager.Provider.GEMINI, DUMMY_TEST_KEY)
                 }
-            }
-            runCatching {
-                container.snippetRepository.findByTrigger(SNIPPET_TRIGGER)?.let {
-                    container.snippetRepository.delete(it)
+                runCatching {
+                    container.snippetRepository.findByTrigger(CUSTOM_COMMAND_TRIGGER)?.let {
+                        container.snippetRepository.delete(it)
+                    }
+                }
+                runCatching {
+                    container.snippetRepository.findByTrigger(SNIPPET_TRIGGER)?.let {
+                        container.snippetRepository.delete(it)
+                    }
                 }
             }
         }
