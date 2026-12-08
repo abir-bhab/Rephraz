@@ -11,6 +11,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
@@ -43,7 +44,7 @@ interface TextFieldPort {
     fun replaceViaClipboardFallback(newText: String): Boolean
 
     /**
-     * Copy [text] to the system clipboard (used by `?cut`).
+     * Copy [text] to the system clipboard (used by `?cut` and failed-write fallback).
      */
     fun copyToClipboard(label: String, text: String): Boolean
 
@@ -51,6 +52,14 @@ interface TextFieldPort {
      * Show a brief status toast to the user.
      */
     fun showToast(message: String, longDuration: Boolean = false)
+
+    /**
+     * Surface a computed replacement result visibly to the user when writing directly into the
+     * target field failed even after retry (Item 4), so results are never silently dropped.
+     */
+    fun surfaceFailedWriteResult(resultText: String, copiedToClipboard: Boolean) {
+        showToast(UserMessages.WRITE_FAILED, longDuration = true)
+    }
 
     /**
      * Called once a dispatched local or async operation completes (success, error, or cancellation)
@@ -62,7 +71,7 @@ interface TextFieldPort {
 /**
  * Pure-Kotlin state machine governing trigger detection, single-flight locking with
  * watchdog recovery, bounded AI timeouts, client reset on failure, pre-write validation,
- * clipboard fallback, and local `?undo` / `?redo` / `?cut` / static snippet execution.
+ * clipboard fallback, write retry + result surfacing, and local undo/redo/cut/static execution.
  */
 class ReplacementCoordinator(
     private val scope: CoroutineScope,
@@ -81,14 +90,17 @@ class ReplacementCoordinator(
         result: String,
         modelUsed: String?,
         providerUsed: KeyManager.Provider?
-    ) -> Unit)? = null
+    ) -> Unit)? = null,
+    private val writeRetryDelayMs: Long = DEFAULT_WRITE_RETRY_DELAY_MS
 ) {
 
     companion object {
-        const val DEFAULT_AI_TIMEOUT_MS = 25_000L
-        const val DEFAULT_WATCHDOG_MS = 28_000L
-        const val DEFAULT_FAILURE_COOLDOWN_MS = 2_500L
+        const val DEFAULT_AI_TIMEOUT_MS = 18_000L
+        const val DEFAULT_WATCHDOG_MS = 22_000L
+        const val DEFAULT_FAILURE_COOLDOWN_MS = 1_200L
         const val DEFAULT_POST_SETTLE_MS = 450L
+        const val DEFAULT_WRITE_RETRY_DELAY_MS = 120L
+        private const val BUSY_TOAST_SAME_SOURCE_THRESHOLD_MS = 1_000L
         private const val MAX_DIAGNOSTIC_ERROR_CHARS = 300
 
         private val API_KEY_TOKEN_REGEX = Regex("""\b(?:AIza[A-Za-z0-9_-]{12,}|gsk_[A-Za-z0-9_-]{12,}|sk-[A-Za-z0-9_-]{12,})\b""")
@@ -133,6 +145,12 @@ class ReplacementCoordinator(
     private var replacingLoggedForRequestId: Long = -1L
 
     @Volatile
+    private var replacingToastedForRequestId: Long = -1L
+
+    @Volatile
+    private var activeSourceNormalized: String? = null
+
+    @Volatile
     private var cooldownText: String? = null
 
     @Volatile
@@ -140,6 +158,12 @@ class ReplacementCoordinator(
 
     @Volatile
     private var cooldownLoggedForText: String? = null
+
+    @Volatile
+    private var lastEmptyPayloadToastKey: String? = null
+
+    @Volatile
+    private var lastEmptyPayloadToastAtMs: Long = 0L
 
     @Volatile
     private var settleUntilMs: Long = 0L
@@ -168,12 +192,16 @@ class ReplacementCoordinator(
         val jobToCancel = activeJob
         activeRequestId = requestIdGen.incrementAndGet()
         replacingLoggedForRequestId = -1L
+        replacingToastedForRequestId = -1L
+        activeSourceNormalized = null
         activeJob = null
         isReplacing = false
         replacingSinceMs = 0L
         cooldownText = null
         cooldownUntilMs = 0L
         cooldownLoggedForText = null
+        lastEmptyPayloadToastKey = null
+        lastEmptyPayloadToastAtMs = 0L
         settleUntilMs = 0L
         lastAppliedNormalized = null
         lastConsumedSourceNormalized = null
@@ -196,6 +224,7 @@ class ReplacementCoordinator(
         val now = clockMs()
         val registry = commandRegistry
         if (registry.sortedTriggers.isEmpty()) return false
+        val activePrefix = registry.activePrefix
 
         // Self-healing watchdog: recover automatically if an async job ever stalls past watchdogTimeoutMs.
         if (isReplacing) {
@@ -204,6 +233,8 @@ class ReplacementCoordinator(
                 val stuckJob = activeJob
                 activeRequestId = requestIdGen.incrementAndGet()
                 replacingLoggedForRequestId = -1L
+                replacingToastedForRequestId = -1L
+                activeSourceNormalized = null
                 activeJob = null
                 isReplacing = false
                 replacingSinceMs = 0L
@@ -213,7 +244,7 @@ class ReplacementCoordinator(
                 syncHealth()
             } else {
                 // P8: Count every suppressed attempt in header; log at most ONE milestone per command episode.
-                val attempted = TriggerEngine.matchBestCandidate(rawCandidates, registry.sortedTriggers)
+                val attempted = registry.matchBestCandidate(rawCandidates)
                 if (attempted != null) {
                     val reqId = activeRequestId
                     val shouldLogMilestone = replacingLoggedForRequestId != reqId
@@ -224,12 +255,42 @@ class ReplacementCoordinator(
                         detail = "trigger=${attempted.second} age=${elapsed}ms",
                         logMilestone = shouldLogMilestone
                     )
+                    // Item 17: Surface a calm notice once per busy episode when a new trigger arrives
+                    // or the user retries after a noticeable wait (ignoring immediate OS echoes of the same text).
+                    val attemptedNorm = TriggerEngine.normalizeForCompare(attempted.first)
+                    val isDifferentInput = activeSourceNormalized == null ||
+                        !attemptedNorm.equals(activeSourceNormalized, ignoreCase = true)
+                    if (replacingToastedForRequestId != reqId &&
+                        (isDifferentInput || elapsed >= BUSY_TOAST_SAME_SOURCE_THRESHOLD_MS)
+                    ) {
+                        replacingToastedForRequestId = reqId
+                        port.showToast(UserMessages.STILL_PROCESSING)
+                    }
                 }
                 return false
             }
         }
 
-        val match = TriggerEngine.matchBestCandidate(rawCandidates, registry.sortedTriggers) ?: return false
+        val match = registry.matchBestCandidate(rawCandidates)
+        if (match == null) {
+            // Item 3: If the user edited or backspaced away from a failed trigger text, clear
+            // cooldown immediately so a deliberately re-typed trigger runs without delay.
+            val failed = cooldownText
+            if (failed != null) {
+                val userEditedField = rawCandidates.any { raw ->
+                    if (raw.isNullOrEmpty()) {
+                        false
+                    } else {
+                        val clean = TriggerEngine.normalizeInput(raw)
+                        clean.isNotEmpty() && (clean != failed || !TriggerEngine.hasTrailingDelimiter(raw))
+                    }
+                }
+                if (userEditedField) {
+                    clearCooldown()
+                }
+            }
+            return false
+        }
         val (cleanString, matchedTrigger) = match
 
         // Post-settle echo filter: ignore echoes of our own ACTION_SET_TEXT AND stale queued
@@ -246,13 +307,14 @@ class ReplacementCoordinator(
         }
 
         // Time-bounded failure cooldown (replaces permanent lastFailedText poison pill).
-        // P8: Count every suppressed attempt in header; log at most ONE milestone per cooldown episode.
+        // P8 / Items 3 & 17: Count every suppressed attempt in header; log & toast ONCE per cooldown episode.
         val failed = cooldownText
         if (failed != null) {
             if (cleanString == failed && now < cooldownUntilMs) {
                 val shouldLogMilestone = cooldownLoggedForText != failed
                 if (shouldLogMilestone) {
                     cooldownLoggedForText = failed
+                    port.showToast(UserMessages.COOLDOWN_WAIT)
                 }
                 val remainMs = (cooldownUntilMs - now).coerceAtLeast(0L)
                 ServiceDiagnostics.recordSkipCooldown(
@@ -262,14 +324,12 @@ class ReplacementCoordinator(
                 return false
             }
             // Either text changed or cooldown elapsed — clear and allow retry.
-            cooldownText = null
-            cooldownUntilMs = 0L
-            cooldownLoggedForText = null
+            clearCooldown()
         }
 
         val textToProcess = TriggerEngine.extractPayload(cleanString, matchedTrigger)
 
-        val isLocalOrStatic = TriggerEngine.isLocalTrigger(matchedTrigger) ||
+        val isLocalOrStatic = TriggerEngine.isLocalTrigger(matchedTrigger, activePrefix) ||
             registry.getStaticSnippet(matchedTrigger) != null
         if (isLocalOrStatic && !isTriggerStillInLiveField(port, cleanString)) {
             ServiceDiagnostics.log("SKIP_STALE", "$matchedTrigger live field changed")
@@ -288,24 +348,24 @@ class ReplacementCoordinator(
             "$matchedTrigger pkg=${port.packageName} payloadLen=${textToProcess.length}"
         )
 
-        // 1. Local ?undo (never touches network or API key, P5)
-        if (TriggerEngine.isUndoTrigger(matchedTrigger)) {
+        // 1. Local <prefix>undo (never touches network or API key, P5)
+        if (TriggerEngine.isUndoTrigger(matchedTrigger, activePrefix)) {
             executeLocalAction(now, port) {
                 performUndo(port, cleanString, textToProcess, matchedTrigger)
             }
             return true
         }
 
-        // 2. Local ?redo (never touches network or API key, P5)
-        if (TriggerEngine.isRedoTrigger(matchedTrigger)) {
+        // 2. Local <prefix>redo (never touches network or API key, P5)
+        if (TriggerEngine.isRedoTrigger(matchedTrigger, activePrefix)) {
             executeLocalAction(now, port) {
                 performRedo(port, cleanString, textToProcess, matchedTrigger)
             }
             return true
         }
 
-        // 3. Local ?cut (never touches network or API key, P5)
-        if (TriggerEngine.isCutTrigger(matchedTrigger)) {
+        // 3. Local <prefix>cut (never touches network or API key, P5)
+        if (TriggerEngine.isCutTrigger(matchedTrigger, activePrefix)) {
             executeLocalAction(now, port) {
                 performCut(port, cleanString, textToProcess, matchedTrigger)
             }
@@ -321,16 +381,25 @@ class ReplacementCoordinator(
             return true
         }
 
-        // 5. AI command requires non-empty payload text before the trigger
+        // 5. AI command requires non-empty payload text before the trigger (Item 17: never silent)
         if (textToProcess.isEmpty()) {
             ServiceDiagnostics.log("SKIP_EMPTY", matchedTrigger)
+            val emptyKey = "${port.packageName}|$cleanString"
+            if (emptyKey != lastEmptyPayloadToastKey || (now - lastEmptyPayloadToastAtMs) >= failureCooldownMs) {
+                lastEmptyPayloadToastKey = emptyKey
+                lastEmptyPayloadToastAtMs = now
+                port.showToast(UserMessages.emptyTriggerPayload(matchedTrigger))
+            }
             return false
         }
 
         // Lock and launch bounded async AI replacement immediately (zero artificial delay, P8)
+        lastEmptyPayloadToastKey = null
         val requestId = requestIdGen.incrementAndGet()
         activeRequestId = requestId
         replacingLoggedForRequestId = -1L
+        replacingToastedForRequestId = -1L
+        activeSourceNormalized = TriggerEngine.normalizeForCompare(cleanString)
         isReplacing = true
         replacingSinceMs = now
         syncHealth()
@@ -352,6 +421,8 @@ class ReplacementCoordinator(
         val requestId = requestIdGen.incrementAndGet()
         activeRequestId = requestId
         replacingLoggedForRequestId = -1L
+        replacingToastedForRequestId = -1L
+        activeSourceNormalized = null
         isReplacing = true
         replacingSinceMs = nowMs
         syncHealth()
@@ -368,16 +439,21 @@ class ReplacementCoordinator(
     private fun performUndo(port: TextFieldPort, cleanSource: String, currentText: String, trigger: String) {
         val original = undoHistory.popMatching(currentText)
         if (original != null) {
-            val applied = applyReplacement(port, original, consumedSource = cleanSource)
+            var applied = applyReplacement(port, original, consumedSource = cleanSource)
+            if (!applied && isTriggerStillInLiveField(port, cleanSource)) {
+                ServiceDiagnostics.log("WRITE_RETRY", "$trigger local undo retry")
+                applied = applyReplacement(port, original, consumedSource = cleanSource)
+            }
             if (applied) {
                 ServiceDiagnostics.log("UNDO", "ok len=${original.length}")
                 onReplacementSuccess?.invoke(trigger, port.packageName, currentText, original, null, null)
                 port.showToast("FixPop: Undone")
             } else {
-                // Put it back on undo stack if setText failed
+                // Put it back on undo stack if setText failed, and surface the restored text
                 undoHistory.popRedoMatching(original)
-                ServiceDiagnostics.log("UNDO", "set_text_failed")
-                port.showToast(UserMessages.WRITE_FAILED, longDuration = true)
+                val copied = runCatching { port.copyToClipboard("FixPop Result", original) }.getOrDefault(false)
+                ServiceDiagnostics.log("UNDO", "set_text_failed copied=$copied")
+                port.surfaceFailedWriteResult(original, copied)
             }
         } else {
             if (isTriggerStillInLiveField(port, cleanSource)) {
@@ -391,16 +467,21 @@ class ReplacementCoordinator(
     private fun performRedo(port: TextFieldPort, cleanSource: String, currentText: String, trigger: String) {
         val redone = undoHistory.popRedoMatching(currentText)
         if (redone != null) {
-            val applied = applyReplacement(port, redone, consumedSource = cleanSource)
+            var applied = applyReplacement(port, redone, consumedSource = cleanSource)
+            if (!applied && isTriggerStillInLiveField(port, cleanSource)) {
+                ServiceDiagnostics.log("WRITE_RETRY", "$trigger local redo retry")
+                applied = applyReplacement(port, redone, consumedSource = cleanSource)
+            }
             if (applied) {
                 ServiceDiagnostics.log("REDO", "ok len=${redone.length}")
                 onReplacementSuccess?.invoke(trigger, port.packageName, currentText, redone, null, null)
                 port.showToast("FixPop: Redone")
             } else {
-                // Restore entry back to redo stack if setText failed
+                // Restore entry back to redo stack if setText failed, and surface the redone text
                 undoHistory.popMatching(redone)
-                ServiceDiagnostics.log("REDO", "set_text_failed")
-                port.showToast(UserMessages.WRITE_FAILED, longDuration = true)
+                val copied = runCatching { port.copyToClipboard("FixPop Result", redone) }.getOrDefault(false)
+                ServiceDiagnostics.log("REDO", "set_text_failed copied=$copied")
+                port.surfaceFailedWriteResult(redone, copied)
             }
         } else {
             if (isTriggerStillInLiveField(port, cleanSource)) {
@@ -424,10 +505,13 @@ class ReplacementCoordinator(
             undoHistory.record(original = payloadText, result = "")
             ServiceDiagnostics.log("CUT", "ok len=${payloadText.length} clip=$copied")
             onReplacementSuccess?.invoke(trigger, port.packageName, payloadText, "", null, null)
-            port.showToast("FixPop: Cut to clipboard")
+            port.showToast(if (copied) "FixPop: Cut to clipboard" else "FixPop: Cleared text")
         } else {
             ServiceDiagnostics.log("CUT", "clear_failed clip=$copied")
-            port.showToast("FixPop: Copied to clipboard")
+            port.showToast(
+                if (copied) "FixPop: Copied to clipboard" else UserMessages.WRITE_FAILED,
+                longDuration = !copied
+            )
         }
     }
 
@@ -442,15 +526,21 @@ class ReplacementCoordinator(
             matchedTrigger = matchedTrigger,
             literalBody = literalBody
         )
-        val applied = applyReplacement(port, expanded, consumedSource = cleanString)
+        var applied = applyReplacement(port, expanded, consumedSource = cleanString)
+        if (!applied && isTriggerStillInLiveField(port, cleanString)) {
+            ServiceDiagnostics.log("WRITE_RETRY", "$matchedTrigger static retry")
+            applied = applyReplacement(port, expanded, consumedSource = cleanString)
+        }
         if (applied) {
+            clearCooldown()
             undoHistory.record(original = original, result = expanded)
             ServiceDiagnostics.log("STATIC", "$matchedTrigger ok len=${expanded.length}")
             onReplacementSuccess?.invoke(matchedTrigger, port.packageName, original, expanded, null, null)
         } else {
             setCooldown(cleanString)
-            ServiceDiagnostics.log("STATIC", "$matchedTrigger set_text_failed")
-            port.showToast(UserMessages.WRITE_FAILED, longDuration = true)
+            val copied = runCatching { port.copyToClipboard("FixPop Result", expanded) }.getOrDefault(false)
+            ServiceDiagnostics.log("STATIC", "$matchedTrigger set_text_failed copied=$copied")
+            port.surfaceFailedWriteResult(expanded, copied)
         }
     }
 
@@ -465,7 +555,12 @@ class ReplacementCoordinator(
     ): Job = scope.launch {
         try {
             val client = clientProvider()
-                ?: throw IllegalStateException("AI client unavailable")
+            if (client == null) {
+                setCooldown(sourceText)
+                ServiceDiagnostics.log("API_ERR", "$trigger AI client unavailable")
+                port.showToast(UserMessages.NO_API_KEY, longDuration = true)
+                return@launch
+            }
 
             val result = withTimeout(aiTimeoutMs) {
                 client.transform(textToProcess, instruction, trigger)
@@ -482,14 +577,62 @@ class ReplacementCoordinator(
                         return@launch
                     }
 
+                    // Item 17: If the model returned text identical to the original payload, strip the
+                    // trigger cleanly from the field and tell the user nothing needed to change.
+                    if (TriggerEngine.normalizeForCompare(newText) == TriggerEngine.normalizeForCompare(textToProcess)) {
+                        var fieldChanged = false
+                        var stripped = withContext(mainDispatcher) {
+                            if (!isFieldStillCompatible(port, sourceText, textToProcess)) {
+                                fieldChanged = true
+                                ServiceDiagnostics.log("SKIP_CHANGED", "$trigger field modified/switched during ${elapsedMs}ms")
+                                return@withContext false
+                            }
+                            applyReplacement(port, textToProcess, consumedSource = sourceText)
+                        }
+                        if (!stripped && !fieldChanged) {
+                            delay(writeRetryDelayMs)
+                            stripped = withContext(mainDispatcher) {
+                                if (!isFieldStillCompatible(port, sourceText, textToProcess)) {
+                                    fieldChanged = true
+                                    return@withContext false
+                                }
+                                applyReplacement(port, textToProcess, consumedSource = sourceText)
+                            }
+                        }
+                        if (fieldChanged) {
+                            setCooldown(sourceText)
+                            port.showToast(UserMessages.FIELD_CHANGED, longDuration = false)
+                        } else {
+                            clearCooldown()
+                            ServiceDiagnostics.log("API_NO_CHANGE", "$trigger ${elapsedMs}ms identical stripped=$stripped")
+                            port.showToast(UserMessages.ALREADY_LOOKS_GOOD, longDuration = false)
+                        }
+                        return@launch
+                    }
+
                     var fieldChanged = false
-                    val applied = withContext(mainDispatcher) {
+                    var applied = withContext(mainDispatcher) {
                         if (!isFieldStillCompatible(port, sourceText, textToProcess)) {
                             fieldChanged = true
                             ServiceDiagnostics.log("SKIP_CHANGED", "$trigger field modified/switched during ${elapsedMs}ms")
                             return@withContext false
                         }
                         applyReplacement(port, newText, consumedSource = sourceText)
+                    }
+
+                    // Item 4: If writing into the field failed and the field did not change,
+                    // retry ONCE after a short delay before surfacing the result to the user.
+                    if (!applied && !fieldChanged) {
+                        ServiceDiagnostics.log("WRITE_RETRY", "$trigger retrying once after ${writeRetryDelayMs}ms")
+                        delay(writeRetryDelayMs)
+                        applied = withContext(mainDispatcher) {
+                            if (!isFieldStillCompatible(port, sourceText, textToProcess)) {
+                                fieldChanged = true
+                                ServiceDiagnostics.log("SKIP_CHANGED", "$trigger field modified/switched before write retry")
+                                return@withContext false
+                            }
+                            applyReplacement(port, newText, consumedSource = sourceText)
+                        }
                     }
 
                     if (applied) {
@@ -510,13 +653,19 @@ class ReplacementCoordinator(
                         if (switchNotice != null) {
                             port.showToast(switchNotice, longDuration = true)
                         }
-                    } else {
-                        // Prevent immediate re-fire loop if replacement failed or field changed
+                    } else if (fieldChanged) {
                         setCooldown(sourceText)
-                        port.showToast(
-                            if (fieldChanged) UserMessages.FIELD_CHANGED else UserMessages.WRITE_FAILED,
-                            longDuration = !fieldChanged
-                        )
+                        port.showToast(UserMessages.FIELD_CHANGED, longDuration = false)
+                    } else {
+                        // Item 4: Write still failed after retry — copy to clipboard and visibly surface result.
+                        setCooldown(sourceText)
+                        val copied = withContext(mainDispatcher) {
+                            runCatching { port.copyToClipboard("FixPop Result", newText) }.getOrDefault(false)
+                        }
+                        ServiceDiagnostics.log("WRITE_SURFACE", "$trigger retry_failed copied=$copied len=${newText.length}")
+                        withContext(mainDispatcher) {
+                            port.surfaceFailedWriteResult(newText, copied)
+                        }
                     }
                 }
 
@@ -567,6 +716,7 @@ class ReplacementCoordinator(
                 activeJob = null
                 isReplacing = false
                 replacingSinceMs = 0L
+                activeSourceNormalized = null
             }
             port.onComplete()
             syncHealth()

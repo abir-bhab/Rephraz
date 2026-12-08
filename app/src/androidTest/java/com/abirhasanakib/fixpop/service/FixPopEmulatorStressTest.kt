@@ -373,9 +373,18 @@ class FixPopEmulatorStressTest {
             val req1Body = req1.body.readUtf8()
             val req2Body = req2.body.readUtf8()
             assertFalse("Gemini 3.5 Flash-Lite must NEVER send thinkingBudget", req1Body.contains("thinkingBudget"))
-            assertFalse("Gemini 3.5 Flash-Lite must NEVER send thinkingConfig", JSONObject(req1Body).getJSONObject("generationConfig").has("thinkingConfig"))
+            assertEquals(
+                "Gemini 3.5 Flash-Lite FAST must send thinkingLevel=minimal",
+                "minimal",
+                JSONObject(req1Body).getJSONObject("generationConfig").getJSONObject("thinkingConfig").getString("thinkingLevel")
+            )
             assertFalse("Gemini 3.5 Flash must NEVER send thinkingBudget", req2Body.contains("thinkingBudget"))
-            assertFalse("Gemini 3.5 Flash must NEVER send thinkingConfig", JSONObject(req2Body).getJSONObject("generationConfig").has("thinkingConfig"))
+            assertEquals(
+                "Gemini 3.5 Flash FAST must send thinkingLevel=minimal",
+                "minimal",
+                JSONObject(req2Body).getJSONObject("generationConfig").getJSONObject("thinkingConfig").getString("thinkingLevel")
+            )
+            assertTrue("Canonical service connection state must be true", TextReplaceService.isServiceConnected())
             assertTrue("Primary model must be marked exhausted locally", testQuotaTracker.isExhausted("gemini-3.5-flash-lite"))
 
             // 2. Subsequent command MUST skip exhausted gemini-3.5-flash-lite; if gemini-3.5-flash returns 404 (unavailable),

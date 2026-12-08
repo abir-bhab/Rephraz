@@ -1,6 +1,8 @@
 // app/src/main/java/com/abirhasanakib/fixpop/service/TriggerEngine.kt
 package com.abirhasanakib.fixpop.service
 
+import com.abirhasanakib.fixpop.data.network.AiCommand
+
 /**
  * Pure-Kotlin trigger normalization, trailing-space & word-boundary matching,
  * static snippet expansion, immutable command registry, bounded undo/redo history,
@@ -11,7 +13,13 @@ package com.abirhasanakib.fixpop.service
  */
 object TriggerEngine {
 
+    const val DEFAULT_PREFIX = "?"
+
     private val DELIMITER_CHARS = charArrayOf(' ', '\n', '\t')
+    private val DYNAMIC_TRANSLATE_LANG_REGEX = Regex("^[A-Za-z][A-Za-z0-9_-]{0,31}$")
+
+    private fun normalizePrefix(activePrefix: String): String =
+        activePrefix.trim().lowercase().ifEmpty { DEFAULT_PREFIX }
 
     /**
      * Strip invisible IME composing artifacts (zero-width spaces, BOM, joiners)
@@ -55,21 +63,32 @@ object TriggerEngine {
         stripInvisibleChars(text).trim()
 
     /**
-     * Return the canonical prefixed trigger forms for registration.
+     * Strip a leading trigger prefix ([activePrefix] or any leading symbol prefix such as `?`, `!`, `/`, `~`, `::`)
+     * from [rawTrigger] and return the bare lowercase trigger body (e.g. `"fix"`, `"undo"`, `"translate:es"`).
+     */
+    fun stripPrefix(rawTrigger: String, activePrefix: String = DEFAULT_PREFIX): String {
+        val clean = rawTrigger.trim().lowercase()
+        if (clean.isEmpty()) return ""
+        val prefix = normalizePrefix(activePrefix)
+        val withoutActive = if (clean.startsWith(prefix)) {
+            clean.substring(prefix.length)
+        } else {
+            clean
+        }
+        return withoutActive.dropWhile { !it.isLetterOrDigit() }
+    }
+
+    /**
+     * Return the canonical prefixed trigger form for registration under [activePrefix].
      * Bare words without a prefix are never returned, so ordinary words like
      * "seen", "left", "covered", or "prefix" never fire rewrites while typing.
+     * Matches strictly [activePrefix] (Item 10).
      */
-    fun prefixedForms(rawTrigger: String): List<String> {
-        val clean = rawTrigger.trim().lowercase()
-        if (clean.isEmpty()) return emptyList()
-        val noPrefix = clean.trimStart('?', '/')
+    fun prefixedForms(rawTrigger: String, activePrefix: String = DEFAULT_PREFIX): List<String> {
+        val noPrefix = stripPrefix(rawTrigger, activePrefix)
         if (noPrefix.isEmpty()) return emptyList()
-        val withQuestion = "?$noPrefix"
-        return if (clean != noPrefix && clean != withQuestion) {
-            listOf(withQuestion, clean)
-        } else {
-            listOf(withQuestion)
-        }
+        val prefix = normalizePrefix(activePrefix)
+        return listOf("$prefix$noPrefix")
     }
 
     /**
@@ -80,16 +99,44 @@ object TriggerEngine {
         triggers.distinct().sortedByDescending { it.length }
 
     /**
-     * Find the first trigger in [sortedTriggers] that matches the end of [cleanString]
-     * (case-insensitive) AND is preceded by start-of-string or whitespace (word boundary).
+     * Match a dynamic `<activePrefix>translate:<lang>` trigger at the end of [cleanString]
+     * preceded by start-of-string or whitespace (Item 15).
+     *
+     * Returns the canonical trigger string (e.g. `"?translate:es"`, `"!translate:fr"`) or null.
+     */
+    fun matchDynamicTranslationTrigger(
+        cleanString: String,
+        activePrefix: String = DEFAULT_PREFIX
+    ): String? {
+        if (cleanString.isEmpty()) return null
+        val prefix = normalizePrefix(activePrefix)
+        val lastSpaceIdx = cleanString.indexOfLast { it.isWhitespace() }
+        val lastToken = if (lastSpaceIdx < 0) cleanString else cleanString.substring(lastSpaceIdx + 1)
+        val lowerToken = lastToken.lowercase()
+        val dynamicHeader = "${prefix}translate:"
+        if (!lowerToken.startsWith(dynamicHeader)) return null
+        val langPart = lowerToken.substring(dynamicHeader.length)
+        if (!DYNAMIC_TRANSLATE_LANG_REGEX.matches(langPart)) return null
+        val bareTrigger = "translate:$langPart"
+        return AiCommand.resolveDynamicTranslationCommand(bareTrigger, prefix)?.trigger
+    }
+
+    /**
+     * Find the first trigger in [sortedTriggers] (or a dynamic `<activePrefix>translate:<lang>` trigger)
+     * that matches the end of [cleanString] (case-insensitive) AND is preceded by start-of-string
+     * or whitespace (word boundary).
      *
      * Note: [cleanString] is already trimmed of trailing whitespace. For live typing events,
      * prefer [matchTriggerWithDelimiter] or [matchBestCandidate] which also require an
      * explicit trailing whitespace delimiter.
      */
-    fun matchSuffixTrigger(cleanString: String, sortedTriggers: List<String>): String? {
+    fun matchSuffixTrigger(
+        cleanString: String,
+        sortedTriggers: List<String>,
+        activePrefix: String = DEFAULT_PREFIX
+    ): String? {
         if (cleanString.isEmpty()) return null
-        return sortedTriggers.firstOrNull { trigger ->
+        val staticMatch = sortedTriggers.firstOrNull { trigger ->
             if (!cleanString.endsWith(trigger, ignoreCase = true)) {
                 false
             } else {
@@ -97,23 +144,27 @@ object TriggerEngine {
                 beforeIndex == 0 || cleanString[beforeIndex - 1].isWhitespace()
             }
         }
+        if (staticMatch != null) return staticMatch
+        return matchDynamicTranslationTrigger(cleanString, activePrefix)
     }
 
     /**
      * Match a registered trigger ONLY when [raw] ends with an explicit trailing delimiter
      * (' ', '\u00A0', '\n', '\t') and the token immediately preceding trailing whitespace
-     * is a registered trigger preceded by start-of-string or whitespace.
+     * is a registered trigger (or dynamic `<activePrefix>translate:<lang>`) preceded by
+     * start-of-string or whitespace.
      *
      * @return Pair of (cleanStringWithoutTrailingWhitespace, matchedTrigger) or null.
      */
     fun matchTriggerWithDelimiter(
         raw: CharSequence,
-        sortedTriggers: List<String>
+        sortedTriggers: List<String>,
+        activePrefix: String = DEFAULT_PREFIX
     ): Pair<String, String>? {
         if (!hasTrailingDelimiter(raw)) return null
         val clean = normalizeInput(raw)
         if (clean.isEmpty()) return null
-        val matched = matchSuffixTrigger(clean, sortedTriggers) ?: return null
+        val matched = matchSuffixTrigger(clean, sortedTriggers, activePrefix) ?: return null
         return clean to matched
     }
 
@@ -124,11 +175,12 @@ object TriggerEngine {
      */
     fun matchBestCandidate(
         rawCandidates: List<CharSequence?>,
-        sortedTriggers: List<String>
+        sortedTriggers: List<String>,
+        activePrefix: String = DEFAULT_PREFIX
     ): Pair<String, String>? {
         for (raw in rawCandidates) {
             if (raw.isNullOrEmpty()) continue
-            val matched = matchTriggerWithDelimiter(raw, sortedTriggers)
+            val matched = matchTriggerWithDelimiter(raw, sortedTriggers, activePrefix)
             if (matched != null) {
                 return matched
             }
@@ -161,29 +213,37 @@ object TriggerEngine {
         return prefix.trimEnd() to (prefix + literalBody)
     }
 
-    /**
-     * Returns true if [trigger] is the local undo command (?undo / /undo).
-     */
-    fun isUndoTrigger(trigger: String): Boolean =
-        trigger.trim().trimStart('?', '/').equals("undo", ignoreCase = true)
+    private fun matchesLocalCommand(trigger: String, commandName: String, activePrefix: String): Boolean {
+        val clean = trigger.trim().lowercase()
+        val prefix = normalizePrefix(activePrefix)
+        return clean == "$prefix$commandName"
+    }
 
     /**
-     * Returns true if [trigger] is the local redo command (?redo / /redo).
+     * Returns true if [trigger] is the local undo command (`<activePrefix>undo`).
      */
-    fun isRedoTrigger(trigger: String): Boolean =
-        trigger.trim().trimStart('?', '/').equals("redo", ignoreCase = true)
+    fun isUndoTrigger(trigger: String, activePrefix: String = DEFAULT_PREFIX): Boolean =
+        matchesLocalCommand(trigger, "undo", activePrefix)
 
     /**
-     * Returns true if [trigger] is the local cut command (?cut / /cut).
+     * Returns true if [trigger] is the local redo command (`<activePrefix>redo`).
      */
-    fun isCutTrigger(trigger: String): Boolean =
-        trigger.trim().trimStart('?', '/').equals("cut", ignoreCase = true)
+    fun isRedoTrigger(trigger: String, activePrefix: String = DEFAULT_PREFIX): Boolean =
+        matchesLocalCommand(trigger, "redo", activePrefix)
 
     /**
-     * Returns true if [trigger] is handled locally without an AI API call.
+     * Returns true if [trigger] is the local cut command (`<activePrefix>cut`).
      */
-    fun isLocalTrigger(trigger: String): Boolean =
-        isUndoTrigger(trigger) || isRedoTrigger(trigger) || isCutTrigger(trigger)
+    fun isCutTrigger(trigger: String, activePrefix: String = DEFAULT_PREFIX): Boolean =
+        matchesLocalCommand(trigger, "cut", activePrefix)
+
+    /**
+     * Returns true if [trigger] is handled locally without an AI API call under [activePrefix].
+     */
+    fun isLocalTrigger(trigger: String, activePrefix: String = DEFAULT_PREFIX): Boolean =
+        isUndoTrigger(trigger, activePrefix) ||
+            isRedoTrigger(trigger, activePrefix) ||
+            isCutTrigger(trigger, activePrefix)
 
     /**
      * Strip stray wrapping quotes or double periods from AI prompts.
@@ -213,7 +273,8 @@ class CommandRegistry private constructor(
     private val staticSnippets: Map<String, String>,
     val sortedTriggers: List<String>,
     val aiTriggerCount: Int,
-    val staticTriggerCount: Int
+    val staticTriggerCount: Int,
+    val activePrefix: String = TriggerEngine.DEFAULT_PREFIX
 ) {
     companion object {
         const val DEFAULT_FALLBACK_INSTRUCTION =
@@ -224,33 +285,46 @@ class CommandRegistry private constructor(
             staticSnippets = emptyMap(),
             sortedTriggers = emptyList(),
             aiTriggerCount = 0,
-            staticTriggerCount = 0
+            staticTriggerCount = 0,
+            activePrefix = TriggerEngine.DEFAULT_PREFIX
         )
     }
 
+    fun matchBestCandidate(rawCandidates: List<CharSequence?>): Pair<String, String>? =
+        TriggerEngine.matchBestCandidate(rawCandidates, sortedTriggers, activePrefix)
+
     fun getInstruction(trigger: String): String {
         val clean = trigger.trim().lowercase()
-        val noPrefix = clean.trimStart('?', '/')
-        return aiInstructions[clean]
-            ?: aiInstructions[noPrefix]
-            ?: aiInstructions["?$noPrefix"]
-            ?: DEFAULT_FALLBACK_INSTRUCTION
+        val noPrefix = TriggerEngine.stripPrefix(clean, activePrefix)
+        val withActive = "$activePrefix$noPrefix"
+        aiInstructions[clean]?.let { return it }
+        aiInstructions[withActive]?.let { return it }
+        aiInstructions[noPrefix]?.let { return it }
+        if (noPrefix.startsWith("translate:")) {
+            AiCommand.resolveDynamicTranslationCommand(noPrefix, activePrefix)?.let { dynamicCmd ->
+                return TriggerEngine.sanitizePrompt(dynamicCmd.instruction)
+            }
+        }
+        return DEFAULT_FALLBACK_INSTRUCTION
     }
 
     fun getStaticSnippet(trigger: String): String? {
         val clean = trigger.trim().lowercase()
-        val noPrefix = clean.trimStart('?', '/')
+        val noPrefix = TriggerEngine.stripPrefix(clean, activePrefix)
+        val withActive = "$activePrefix$noPrefix"
         return staticSnippets[clean]
+            ?: staticSnippets[withActive]
             ?: staticSnippets[noPrefix]
-            ?: staticSnippets["?$noPrefix"]
     }
 
     fun containsTrigger(trigger: String): Boolean {
         val clean = trigger.trim().lowercase()
-        return sortedTriggers.any { it.equals(clean, ignoreCase = true) }
+        if (sortedTriggers.any { it.equals(clean, ignoreCase = true) }) return true
+        return TriggerEngine.matchDynamicTranslationTrigger(clean, activePrefix) != null
     }
 
-    class Builder {
+    class Builder(activePrefix: String = TriggerEngine.DEFAULT_PREFIX) {
+        private val prefix: String = activePrefix.trim().lowercase().ifEmpty { TriggerEngine.DEFAULT_PREFIX }
         private val aiMap = LinkedHashMap<String, String>()
         private val staticMap = LinkedHashMap<String, String>()
         private val triggerSet = LinkedHashSet<String>()
@@ -259,7 +333,7 @@ class CommandRegistry private constructor(
         private val staticCanonicalTriggers = HashSet<String>()
 
         /**
-         * Register a command or snippet into this builder.
+         * Register a command or snippet into this builder under [prefix].
          *
          * @param isBuiltInAi Marks this trigger as a built-in AI command.
          * @param fromDatabase When true, prevents corrupted legacy DB rows (where a built-in AI
@@ -275,24 +349,23 @@ class CommandRegistry private constructor(
         ): Builder {
             val clean = rawTrigger.trim()
             if (clean.isEmpty()) return this
-            val lower = clean.lowercase()
-            val noPrefix = lower.trimStart('?', '/')
+            val noPrefix = TriggerEngine.stripPrefix(clean, prefix)
             if (noPrefix.isEmpty()) return this
-            val withQuestion = "?$noPrefix"
+            val withActive = "$prefix$noPrefix"
 
             if (isBuiltInAi && isAi) {
                 builtInAiNormalized.add(noPrefix)
             }
 
-            // Never allow a local command (?undo/?redo/?cut) to be overwritten as a static snippet
-            if (TriggerEngine.isLocalTrigger(withQuestion)) {
-                triggerSet.addAll(TriggerEngine.prefixedForms(clean))
+            // Never allow a local command (<prefix>undo/<prefix>redo/<prefix>cut) to be overwritten as a static snippet
+            if (TriggerEngine.isLocalTrigger(withActive, prefix)) {
+                triggerSet.addAll(TriggerEngine.prefixedForms(clean, prefix))
                 return this
             }
 
             // Guard against legacy corrupted DB rows where a built-in AI prompt was stored with is_ai = 0
             val effectiveIsAi = if (fromDatabase && !isAi && noPrefix in builtInAiNormalized) {
-                ServiceDiagnostics.log("DB_GUARD", "Blocked static downgrade of built-in AI trigger $withQuestion")
+                ServiceDiagnostics.log("DB_GUARD", "Blocked static downgrade of built-in AI trigger $withActive")
                 true
             } else {
                 isAi
@@ -307,29 +380,27 @@ class CommandRegistry private constructor(
             val targetMap = if (effectiveIsAi) aiMap else staticMap
             val otherMap = if (effectiveIsAi) staticMap else aiMap
 
-            targetMap[lower] = value
+            targetMap[withActive] = value
             targetMap[noPrefix] = value
-            targetMap[withQuestion] = value
 
-            otherMap.remove(lower)
+            otherMap.remove(withActive)
             otherMap.remove(noPrefix)
-            otherMap.remove(withQuestion)
 
             if (effectiveIsAi) {
-                aiCanonicalTriggers.add(withQuestion)
-                staticCanonicalTriggers.remove(withQuestion)
+                aiCanonicalTriggers.add(withActive)
+                staticCanonicalTriggers.remove(withActive)
             } else {
-                staticCanonicalTriggers.add(withQuestion)
-                aiCanonicalTriggers.remove(withQuestion)
+                staticCanonicalTriggers.add(withActive)
+                aiCanonicalTriggers.remove(withActive)
             }
 
-            triggerSet.addAll(TriggerEngine.prefixedForms(clean))
+            triggerSet.addAll(TriggerEngine.prefixedForms(clean, prefix))
             return this
         }
 
         fun registerLocalTriggers(vararg triggers: String): Builder {
             for (trigger in triggers) {
-                triggerSet.addAll(TriggerEngine.prefixedForms(trigger))
+                triggerSet.addAll(TriggerEngine.prefixedForms(trigger, prefix))
             }
             return this
         }
@@ -339,7 +410,8 @@ class CommandRegistry private constructor(
             staticSnippets = staticMap.toMap(),
             sortedTriggers = TriggerEngine.sortTriggers(triggerSet),
             aiTriggerCount = aiCanonicalTriggers.size,
-            staticTriggerCount = staticCanonicalTriggers.size
+            staticTriggerCount = staticCanonicalTriggers.size,
+            activePrefix = prefix
         )
     }
 }

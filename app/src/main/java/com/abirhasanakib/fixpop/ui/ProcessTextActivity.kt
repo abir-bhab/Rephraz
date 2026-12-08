@@ -8,6 +8,8 @@ import android.widget.Toast
 import com.abirhasanakib.fixpop.FixPopApp
 import com.abirhasanakib.fixpop.data.network.AiCommand
 import com.abirhasanakib.fixpop.data.network.AiResult
+import com.abirhasanakib.fixpop.engine.UserMessages
+import com.abirhasanakib.fixpop.service.TriggerEngine
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -31,7 +33,7 @@ import kotlinx.coroutines.withContext
  * Flow:
  * 1. Receives selected text via EXTRA_PROCESS_TEXT
  * 2. Checks if EXTRA_PROCESS_TEXT_READONLY is true (can't replace)
- * 3. Sends the text to AiProviderClient with the ?fix command (default)
+ * 3. Sends the text to AiProviderClient with the trailing command or default `<prefix>fix`
  * 4. Returns the transformed text via setResult() with EXTRA_PROCESS_TEXT
  * 5. The calling app receives the replacement text automatically
  *
@@ -39,6 +41,11 @@ import kotlinx.coroutines.withContext
  * processing, keeping the UX completely non-intrusive.
  */
 class ProcessTextActivity : Activity() {
+
+    private data class ResolvedProcessCommand(
+        val trigger: String,
+        val instruction: String
+    )
 
     private var processingScope: CoroutineScope? = null
 
@@ -62,30 +69,45 @@ class ProcessTextActivity : Activity() {
             return
         }
 
+        val container = (application as? FixPopApp)?.container
+        if (container == null) {
+            Toast.makeText(this, UserMessages.UNEXPECTED, Toast.LENGTH_LONG).show()
+            setResult(RESULT_CANCELED)
+            finish()
+            return
+        }
+
         // Check if the text is read-only (non-editable field)
         val isReadOnly = intent.getBooleanExtra(Intent.EXTRA_PROCESS_TEXT_READONLY, false)
+        val activePrefix = container.modelPreferences.getTriggerPrefix()
 
-        Toast.makeText(this, "Transforming text…", Toast.LENGTH_SHORT).show()
-
-        // Determine the AI command from the text itself or default to ?fix
+        // Determine the AI command from the text itself or default to <prefix>fix
         val trimmedSelected = selectedText.trimEnd()
-        val command = detectTrailingCommand(trimmedSelected)
-        val payloadText = if (command != null) {
+        val detectedCommand = detectTrailingCommand(trimmedSelected, activePrefix)
+        val payloadText = if (detectedCommand != null) {
             trimmedSelected.substring(
                 0,
-                trimmedSelected.length - command.trigger.length
+                trimmedSelected.length - detectedCommand.trigger.length
             ).trimEnd()
         } else {
             trimmedSelected
         }
 
         if (payloadText.isBlank()) {
-            Toast.makeText(this, "No text to transform", Toast.LENGTH_SHORT).show()
+            val emptyMessage = detectedCommand?.let { UserMessages.emptyTriggerPayload(it.trigger) }
+                ?: "No text to transform"
+            Toast.makeText(this, emptyMessage, Toast.LENGTH_SHORT).show()
+            setResult(RESULT_CANCELED)
             finish()
             return
         }
 
-        val effectiveCommand = command ?: AiCommand.FIX
+        Toast.makeText(this, "Transforming text…", Toast.LENGTH_SHORT).show()
+
+        val effectiveCommand = detectedCommand ?: ResolvedProcessCommand(
+            trigger = "${activePrefix}fix",
+            instruction = AiCommand.FIX.instruction
+        )
 
         // Launch the AI transformation
         val scope = CoroutineScope(Dispatchers.Main + Job())
@@ -93,24 +115,59 @@ class ProcessTextActivity : Activity() {
 
         scope.launch {
             try {
-                val container = (application as FixPopApp).container
-                val result = container.aiProviderClient.transform(payloadText, effectiveCommand)
+                val result = container.aiProviderClient.transform(
+                    text = payloadText,
+                    instruction = effectiveCommand.instruction,
+                    trigger = effectiveCommand.trigger
+                )
 
                 when (result) {
                     is AiResult.Success -> {
+                        val newText = result.text.trim()
+                        if (newText.isEmpty()) {
+                            withContext(Dispatchers.Main) {
+                                Toast.makeText(
+                                    this@ProcessTextActivity,
+                                    UserMessages.EMPTY_RESPONSE,
+                                    Toast.LENGTH_LONG
+                                ).show()
+                            }
+                            setResult(RESULT_CANCELED)
+                            return@launch
+                        }
+
+                        if (TriggerEngine.normalizeForCompare(newText) == TriggerEngine.normalizeForCompare(payloadText)) {
+                            if (detectedCommand != null && !isReadOnly) {
+                                val resultIntent = Intent().apply {
+                                    putExtra(Intent.EXTRA_PROCESS_TEXT, payloadText)
+                                }
+                                setResult(RESULT_OK, resultIntent)
+                            } else {
+                                setResult(RESULT_CANCELED)
+                            }
+                            withContext(Dispatchers.Main) {
+                                Toast.makeText(
+                                    this@ProcessTextActivity,
+                                    UserMessages.ALREADY_LOOKS_GOOD,
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                            return@launch
+                        }
+
                         container.engineStateRepository.recordSuccessfulReplacement(
                             trigger = effectiveCommand.trigger,
                             packageName = callingPackage ?: "process_text",
                             originalText = payloadText,
-                            resultText = result.text,
+                            resultText = newText,
                             modelUsed = result.modelUsed,
                             providerUsed = result.providerUsed
                         )
-                        val switchNotice = com.abirhasanakib.fixpop.engine.UserMessages.forAiResult(result)
+                        val switchNotice = UserMessages.forAiResult(result)
                         if (!isReadOnly) {
                             // Return transformed text to the calling app
                             val resultIntent = Intent().apply {
-                                putExtra(Intent.EXTRA_PROCESS_TEXT, result.text)
+                                putExtra(Intent.EXTRA_PROCESS_TEXT, newText)
                             }
                             setResult(RESULT_OK, resultIntent)
                             if (switchNotice != null) {
@@ -128,7 +185,7 @@ class ProcessTextActivity : Activity() {
                                 as android.content.ClipboardManager
                             val clip = android.content.ClipData.newPlainText(
                                 "FixPop Result",
-                                result.text
+                                newText
                             )
                             clipboard.setPrimaryClip(clip)
 
@@ -146,7 +203,7 @@ class ProcessTextActivity : Activity() {
                         withContext(Dispatchers.Main) {
                             Toast.makeText(
                                 this@ProcessTextActivity,
-                                com.abirhasanakib.fixpop.engine.UserMessages.forError(result),
+                                UserMessages.forError(result),
                                 Toast.LENGTH_LONG
                             ).show()
                         }
@@ -157,7 +214,7 @@ class ProcessTextActivity : Activity() {
                         withContext(Dispatchers.Main) {
                             Toast.makeText(
                                 this@ProcessTextActivity,
-                                com.abirhasanakib.fixpop.engine.UserMessages.NO_API_KEY,
+                                UserMessages.NO_API_KEY,
                                 Toast.LENGTH_LONG
                             ).show()
                         }
@@ -168,7 +225,7 @@ class ProcessTextActivity : Activity() {
                 withContext(Dispatchers.Main) {
                     Toast.makeText(
                         this@ProcessTextActivity,
-                        com.abirhasanakib.fixpop.engine.UserMessages.UNEXPECTED,
+                        UserMessages.UNEXPECTED,
                         Toast.LENGTH_LONG
                     ).show()
                 }
@@ -180,22 +237,39 @@ class ProcessTextActivity : Activity() {
     }
 
     /**
-     * Detect if the selected text ends with a known AI command trigger.
-     * e.g., "Some text ?formal" → returns AiCommand.FORMAL
-     *
-     * This allows users to append a trigger to their selection before
-     * invoking PROCESS_TEXT to control which transformation is applied.
-     * If no trigger is detected, the default ?fix is used.
+     * Detect if the selected text ends with a known AI command trigger or dynamic
+     * `<activePrefix>translate:<lang>` trigger using the active [activePrefix].
+     * e.g., "Some text ?formal" or "Some text !translate:es"
      */
-    private fun detectTrailingCommand(text: String): AiCommand? {
+    private fun detectTrailingCommand(
+        text: String,
+        activePrefix: String
+    ): ResolvedProcessCommand? {
         val trimmed = text.trimEnd()
-        val lastSpace = trimmed.lastIndexOf(' ')
+        val lastSpace = trimmed.indexOfLast { it.isWhitespace() }
         if (lastSpace < 0) {
-            // Entire text might be a trigger — but that makes no sense for transformation
             return null
         }
         val lastWord = trimmed.substring(lastSpace + 1)
-        return AiCommand.fromTrigger(lastWord)
+        val prefix = activePrefix.trim().ifEmpty { TriggerEngine.DEFAULT_PREFIX }
+        if (!lastWord.startsWith(prefix, ignoreCase = true)) {
+            return null
+        }
+        val bare = TriggerEngine.stripPrefix(lastWord, prefix)
+        if (bare.isEmpty()) return null
+
+        AiCommand.resolveDynamicTranslationCommand(bare, prefix)?.let { dynamicCmd ->
+            return ResolvedProcessCommand(
+                trigger = lastWord,
+                instruction = TriggerEngine.sanitizePrompt(dynamicCmd.instruction)
+            )
+        }
+
+        val command = AiCommand.fromTrigger(bare) ?: return null
+        return ResolvedProcessCommand(
+            trigger = lastWord,
+            instruction = TriggerEngine.sanitizePrompt(command.instruction)
+        )
     }
 
     override fun onDestroy() {
