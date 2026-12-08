@@ -257,25 +257,30 @@ class TimingBatteryAndBanglaContractTest {
         modelPreferences.setPinnedModel(Provider.GEMINI, null)
         modelPreferences.setSpeedMode(SpeedMode.FAST)
 
-        // Separate RETRY + FALLBACK timing battery (503 -> 1 retry -> 503 -> fallback succeeds)
+        // Separate SAME-MODEL RETRY timing battery (503 -> 1 same-model retry -> 200 OK on the same model)
         repeat(runsPerCell) { idx ->
             server.enqueue(MockResponse().setResponseCode(503).setBody("""{"error":{"message":"Overloaded"}}"""))
-            server.enqueue(MockResponse().setResponseCode(503).setBody("""{"error":{"message":"Still overloaded"}}"""))
-            server.enqueue(geminiSuccessResponse("Recovered on fallback #$idx", bodyDelayMs = 10L))
+            server.enqueue(geminiSuccessResponse("Recovered on same-model retry #$idx", bodyDelayMs = 10L))
             val t0 = System.nanoTime()
             val res = client.transform("retry battery input $idx", AiCommand.FIX)
             val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
-            assertTrue("Expected retry+fallback success, got $res", res is AiResult.Success)
+            assertTrue("Expected same-model retry success, got $res", res is AiResult.Success)
+            assertEquals("gemini-3.5-flash-lite", (res as AiResult.Success).modelUsed)
             retrySamplesMs.add(elapsedMs)
-            repeat(3) { server.takeRequest(2, TimeUnit.SECONDS) }
+            repeat(2) {
+                assertEquals(
+                    "/v1beta/models/gemini-3.5-flash-lite:generateContent",
+                    server.takeRequest(2, TimeUnit.SECONDS)!!.path
+                )
+            }
         }
         val retryMedian = median(retrySamplesMs)
         val retryWorst = retrySamplesMs.max()
         println(
-            "RETRY+FB  | mode=FAST     | 503x2->fallback | n=${retrySamplesMs.size} | " +
+            "RETRY     | mode=FAST     | 503->same-model | n=${retrySamplesMs.size} | " +
                 "median=${retryMedian}ms | worst=${retryWorst}ms"
         )
-        assertTrue("Retry + fallback worst case must stay well under 25s: ${retryWorst}ms", retryWorst < 5_000L)
+        assertTrue("Same-model retry worst case must stay well under 25s: ${retryWorst}ms", retryWorst < 5_000L)
     }
 
     @Test
@@ -511,108 +516,100 @@ class TimingBatteryAndBanglaContractTest {
     }
 
     // ──────────────────────────────────────────────
-    // Items 3 & 12: Pinned Fallback across ALL failure modes + Honest QuotaTracker Telemetry
+    // Manual Selection Failure Modes + Honest QuotaTracker Telemetry (no fallback)
     // ──────────────────────────────────────────────
 
     @Test
-    fun item3_item12_pinnedFallback_404_daily429_503_unsupportedType_unreachable_andRecovery() = runBlocking {
-        // 1. Pinned 404 -> falls back to Auto, fires onPinnedFallback, records MODEL_GONE
+    fun manualSelection_404_daily429_503_unsupportedType_unreachable_failHonestlyWithoutFallback() = runBlocking {
+        // 1. Selected 404 -> 0 retries, no fallback, records MODEL_GONE
         run {
             val km = KeyManager.createForTesting(keys = mapOf(Provider.GEMINI to listOf("pin-404-key")))
             val qt = QuotaTracker.createForTesting()
             val mp = ModelPreferences.createForTesting(pinnedModels = mapOf(Provider.GEMINI to "gemma-3-27b-it"))
-            val fallbacks = mutableListOf<Pair<String, String>>()
             val client = AiProviderClient(
                 keyManager = km,
                 quotaTracker = qt,
                 modelPreferences = mp,
                 geminiModelUrlBuilder = { id, _ -> server.url("/v1beta/models/$id:generateContent").toString() },
-                retryDelayMs = { 0L },
-                onPinnedFallback = { from, to -> fallbacks.add(from to to) }
+                retryDelayMs = { 0L }
             )
+            val before = server.requestCount
             server.enqueue(notFound404("gemma-3-27b-it"))
-            server.enqueue(geminiSuccessResponse("Rescued from 404 pin"))
 
-            val res = client.transform("test", AiCommand.FIX) as AiResult.Success
-            assertEquals("gemini-3.5-flash-lite", res.modelUsed)
-            assertTrue(res.switchedFromPinnedModel)
-            assertTrue(res.switchedBecauseUnavailable)
-            assertEquals(listOf("gemma-3-27b-it" to "gemini-3.5-flash-lite"), fallbacks)
+            val res = client.transform("test", AiCommand.FIX) as AiResult.Error
+            assertEquals(AiErrorKind.MODEL_UNAVAILABLE, res.kind)
+            assertEquals("gemma-3-27b-it", res.modelId)
+            assertEquals(1, server.requestCount - before)
             assertEquals(0, qt.getModelQuota("gemma-3-27b-it").successCount)
             assertEquals(1, qt.getModelQuota("gemma-3-27b-it").failedCount)
             assertEquals(ModelFailureKind.MODEL_GONE, qt.getModelQuota("gemma-3-27b-it").lastFailureKind)
-            assertEquals(1, qt.getModelQuota("gemini-3.5-flash-lite").successCount)
-            repeat(2) { server.takeRequest(2, TimeUnit.SECONDS) }
+            assertEquals(0, qt.getModelQuota("gemini-3.5-flash-lite").todayCount)
+            assertEquals("/v1beta/models/gemma-3-27b-it:generateContent", server.takeRequest(2, TimeUnit.SECONDS)!!.path)
         }
 
-        // 2. Pinned daily-429 -> 0 retries, falls back, records QUOTA_OVER
+        // 2. Selected daily-429 -> 0 retries, no fallback, records QUOTA_OVER
         run {
             val km = KeyManager.createForTesting(keys = mapOf(Provider.GEMINI to listOf("pin-429-key")))
             val qt = QuotaTracker.createForTesting()
             val mp = ModelPreferences.createForTesting(pinnedModels = mapOf(Provider.GEMINI to "gemini-3.5-flash"))
-            val fallbacks = mutableListOf<Pair<String, String>>()
             val retries = mutableListOf<Int>()
             val client = AiProviderClient(
                 keyManager = km,
                 quotaTracker = qt,
                 modelPreferences = mp,
                 geminiModelUrlBuilder = { id, _ -> server.url("/v1beta/models/$id:generateContent").toString() },
-                retryDelayMs = { a -> retries.add(a); 0L },
-                onPinnedFallback = { from, to -> fallbacks.add(from to to) }
+                retryDelayMs = { a -> retries.add(a); 0L }
             )
+            val before = server.requestCount
             server.enqueue(daily429("gemini-3.5-flash"))
-            server.enqueue(geminiSuccessResponse("Rescued from daily 429 pin"))
 
-            val res = client.transform("test", AiCommand.FIX) as AiResult.Success
-            assertEquals("gemini-3.5-flash-lite", res.modelUsed)
-            assertTrue(res.switchedFromPinnedModel)
+            val res = client.transform("test", AiCommand.FIX) as AiResult.Error
+            assertEquals(AiErrorKind.DAILY_QUOTA_EXHAUSTED, res.kind)
+            assertEquals("gemini-3.5-flash", res.modelId)
             assertTrue("Daily 429 must have 0 retries", retries.isEmpty())
-            assertEquals(listOf("gemini-3.5-flash" to "gemini-3.5-flash-lite"), fallbacks)
+            assertEquals(1, server.requestCount - before)
             assertEquals(ModelFailureKind.QUOTA_OVER, qt.getModelQuota("gemini-3.5-flash").lastFailureKind)
             assertEquals(0, qt.getModelQuota("gemini-3.5-flash").successCount)
             assertEquals(1, qt.getModelQuota("gemini-3.5-flash").failedCount)
-            repeat(2) { server.takeRequest(2, TimeUnit.SECONDS) }
+            assertEquals("/v1beta/models/gemini-3.5-flash:generateContent", server.takeRequest(2, TimeUnit.SECONDS)!!.path)
         }
 
-        // 3. Pinned 503 -> bounded 1 retry -> falls back, then recovers -> fires onPinnedRecovered
+        // 3. Selected 503 -> bounded 1 same-model retry (attempt 1/2 + 2/2) -> fails honestly, then recovers on next command
         run {
             val km = KeyManager.createForTesting(keys = mapOf(Provider.GEMINI to listOf("pin-503-key")))
             val qt = QuotaTracker.createForTesting()
             val mp = ModelPreferences.createForTesting(pinnedModels = mapOf(Provider.GEMINI to "gemini-3.5-flash"))
-            val fallbacks = mutableListOf<Pair<String, String>>()
-            var recoveries = 0
             val client = AiProviderClient(
                 keyManager = km,
                 quotaTracker = qt,
                 modelPreferences = mp,
                 geminiModelUrlBuilder = { id, _ -> server.url("/v1beta/models/$id:generateContent").toString() },
-                retryDelayMs = { 0L },
-                onPinnedFallback = { from, to -> fallbacks.add(from to to) },
-                onPinnedRecovered = { recoveries++ }
+                retryDelayMs = { 0L }
             )
+            val before = server.requestCount
             server.enqueue(MockResponse().setResponseCode(503).setBody("""{"error":{"message":"Unavailable"}}"""))
             server.enqueue(MockResponse().setResponseCode(503).setBody("""{"error":{"message":"Unavailable"}}"""))
-            server.enqueue(geminiSuccessResponse("Rescued from 503 pin"))
 
-            val res1 = client.transform("test", AiCommand.FIX) as AiResult.Success
-            assertEquals("gemini-3.5-flash-lite", res1.modelUsed)
-            assertTrue(res1.switchedFromPinnedModel)
-            assertEquals(listOf("gemini-3.5-flash" to "gemini-3.5-flash-lite"), fallbacks)
+            val res1 = client.transform("test", AiCommand.FIX) as AiResult.Error
+            assertEquals(AiErrorKind.SERVER_ERROR, res1.kind)
+            assertEquals("gemini-3.5-flash", res1.modelId)
+            assertEquals("Same-model retry = 2 requests, zero fallback", 2, server.requestCount - before)
             assertEquals(ModelFailureKind.SERVER_BUSY, qt.getModelQuota("gemini-3.5-flash").lastFailureKind)
             assertEquals(2, qt.getModelQuota("gemini-3.5-flash").failedCount)
+            assertEquals(0, qt.getModelQuota("gemini-3.5-flash-lite").todayCount)
 
-            // Recovery: pinned model works again -> onPinnedRecovered fires!
-            server.enqueue(geminiSuccessResponse("Pinned recovered"))
+            // Recovery: selected model works again on next command -> clears lastFailureKind
+            server.enqueue(geminiSuccessResponse("Selected model recovered"))
             val res2 = client.transform("test 2", AiCommand.FIX) as AiResult.Success
             assertEquals("gemini-3.5-flash", res2.modelUsed)
-            assertFalse(res2.switchedFromPinnedModel)
-            assertEquals(1, recoveries)
             assertEquals(1, qt.getModelQuota("gemini-3.5-flash").successCount)
             assertNull("Successful call clears lastFailureKind", qt.getModelQuota("gemini-3.5-flash").lastFailureKind)
-            repeat(4) { server.takeRequest(2, TimeUnit.SECONDS) }
+            repeat(3) {
+                assertEquals("/v1beta/models/gemini-3.5-flash:generateContent", server.takeRequest(2, TimeUnit.SECONDS)!!.path)
+            }
         }
 
-        // 4. Pinned UNSUPPORTED_MODEL_TYPE -> 0 retries, NOT daily quota, falls back, records UNSUPPORTED_MODEL_TYPE
+        // 4. Selected UNSUPPORTED_MODEL_TYPE -> 0 retries, NOT daily quota, no fallback, records UNSUPPORTED_MODEL_TYPE
         run {
             val km = KeyManager.createForTesting(
                 keys = mapOf(Provider.GROQ to listOf("pin-unsupported-key")),
@@ -622,32 +619,30 @@ class TimingBatteryAndBanglaContractTest {
             val mp = ModelPreferences.createForTesting(
                 pinnedModels = mapOf(Provider.GROQ to "custom/nonchat-model-v1")
             )
-            val fallbacks = mutableListOf<Pair<String, String>>()
             val client = AiProviderClient(
                 keyManager = km,
                 quotaTracker = qt,
                 modelPreferences = mp,
                 groqChatUrl = server.url("/openai/v1/chat/completions").toString(),
-                retryDelayMs = { 0L },
-                onPinnedFallback = { from, to -> fallbacks.add(from to to) }
+                retryDelayMs = { 0L }
             )
+            val before = server.requestCount
             server.enqueue(
                 MockResponse()
                     .setResponseCode(400)
                     .setBody("""{"error":{"message":"Model does not support text generation (audio modalities only)"}}""")
             )
-            server.enqueue(openAiSuccessResponse("Rescued from unsupported model"))
 
-            val res = client.transform("test", AiCommand.FIX) as AiResult.Success
-            assertEquals(ModelCatalog.DEFAULT_GROQ_MODEL, res.modelUsed)
-            assertTrue(res.switchedFromPinnedModel)
-            assertEquals(listOf("custom/nonchat-model-v1" to ModelCatalog.DEFAULT_GROQ_MODEL), fallbacks)
+            val res = client.transform("test", AiCommand.FIX) as AiResult.Error
+            assertEquals(AiErrorKind.UNSUPPORTED_MODEL_TYPE, res.kind)
+            assertEquals("custom/nonchat-model-v1", res.modelId)
+            assertEquals(1, server.requestCount - before)
             assertFalse("Unsupported model must NEVER be marked daily-exhausted", qt.isExhausted("custom/nonchat-model-v1"))
             assertEquals(ModelFailureKind.UNSUPPORTED_MODEL_TYPE, qt.getModelQuota("custom/nonchat-model-v1").lastFailureKind)
-            repeat(2) { server.takeRequest(2, TimeUnit.SECONDS) }
+            server.takeRequest(2, TimeUnit.SECONDS)
         }
 
-        // 5. Pinned SERVER_UNREACHABLE -> 0 retries, falls back to another configured provider, records SERVER_UNREACHABLE
+        // 5. Selected SERVER_UNREACHABLE -> 0 retries, NO cross-provider fallback, records SERVER_UNREACHABLE
         run {
             val closedPort = ServerSocket(0).use { it.localPort }
             val km = KeyManager.createForTesting(
@@ -662,24 +657,19 @@ class TimingBatteryAndBanglaContractTest {
             val mp = ModelPreferences.createForTesting(
                 pinnedModels = mapOf(Provider.OPENAI to "llama3")
             )
-            val fallbacks = mutableListOf<Pair<String, String>>()
             val client = AiProviderClient(
                 keyManager = km,
                 quotaTracker = qt,
                 modelPreferences = mp,
                 geminiModelUrlBuilder = { id, _ -> server.url("/v1beta/models/$id:generateContent").toString() },
-                retryDelayMs = { 0L },
-                onPinnedFallback = { from, to -> fallbacks.add(from to to) }
+                retryDelayMs = { 0L }
             )
-            server.enqueue(geminiSuccessResponse("Rescued from unreachable Ollama"))
-
-            val res = client.transform("test", AiCommand.FIX) as AiResult.Success
-            assertEquals(Provider.GEMINI, res.providerUsed)
-            assertEquals("gemini-3.5-flash-lite", res.modelUsed)
-            assertTrue(res.switchedFromPinnedModel)
-            assertEquals(listOf("llama3" to "gemini-3.5-flash-lite"), fallbacks)
+            val before = server.requestCount
+            val res = client.transform("test", AiCommand.FIX) as AiResult.Error
+            assertEquals(AiErrorKind.SERVER_UNREACHABLE, res.kind)
+            assertEquals("llama3", res.modelId)
+            assertEquals("Must NOT fall back to Gemini when Ollama is unreachable", 0, server.requestCount - before)
             assertEquals(ModelFailureKind.SERVER_UNREACHABLE, qt.getModelQuota("llama3").lastFailureKind)
-            server.takeRequest(2, TimeUnit.SECONDS)
         }
 
         // 6. Verify QuotaErrorClassifier directly for speech/TTS and unreachable exceptions

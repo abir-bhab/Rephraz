@@ -144,25 +144,32 @@ class AiProviderClientTest {
             onDiagnostic = { tag, detail -> diagnostics.add(tag to detail) }
         )
 
-        // Attempt 1 on primary -> 429 RPM -> 1 bounded retry -> 503 -> fallback candidate -> 200 OK
+        // 1. Per-minute 429 -> 1 same-model retry -> 200 OK (exact 2 requests, no fallback)
         server.enqueue(
             MockResponse()
                 .setResponseCode(429)
                 .setBody("""{"error":{"message":"Resource exhausted"}}""")
         )
+        server.enqueue(geminiSuccessResponse("succeeded after 429 retry"))
+
+        val res429 = client.transform("hello world", "Fix grammar")
+        assertTrue("Expected Success after same-model 429 retry, got $res429", res429 is AiResult.Success)
+        assertEquals("succeeded after 429 retry", (res429 as AiResult.Success).text)
+
+        // 2. Server 503 -> 1 same-model retry -> 200 OK (exact 2 requests, no fallback)
         server.enqueue(
             MockResponse()
                 .setResponseCode(503)
                 .setBody("""{"error":{"message":"Service temporarily unavailable"}}""")
         )
-        server.enqueue(geminiSuccessResponse("succeeded after bounded retry and fallback"))
+        server.enqueue(geminiSuccessResponse("succeeded after 503 retry"))
 
-        val result = client.transform("hello world", "Fix grammar")
+        val res503 = client.transform("hello again", "Fix grammar")
+        assertTrue("Expected Success after same-model 503 retry, got $res503", res503 is AiResult.Success)
+        assertEquals("succeeded after 503 retry", (res503 as AiResult.Success).text)
 
-        assertTrue("Expected Success after retry + fallback, got $result", result is AiResult.Success)
-        assertEquals("succeeded after bounded retry and fallback", (result as AiResult.Success).text)
-        assertEquals(listOf(1), backoffAttempts)
-        assertEquals(3, server.requestCount)
+        assertEquals(listOf(1, 1), backoffAttempts)
+        assertEquals(4, server.requestCount)
         assertTrue(diagnostics.any { it.first == "NET_RETRY" })
     }
 
@@ -457,13 +464,14 @@ class AiProviderClientTest {
     }
 
     @Test
-    fun unsupportedModelType400_zeroRetries_neverMarkedDailyQuota_andFallsBackToTextModel() = runBlocking {
+    fun unsupportedModelType400_zeroRetries_neverMarkedDailyQuota_andAttemptsNoFallbackModel() = runBlocking {
         val keyManager = KeyManager.createForTesting(
             keys = mapOf(Provider.GROQ to listOf("test-groq-key-1234")),
             activeProvider = Provider.GROQ
         )
         val quotaTracker = com.abirhasanakib.fixpop.engine.QuotaTracker.createForTesting()
         val modelPreferences = com.abirhasanakib.fixpop.engine.ModelPreferences.createForTesting(
+            pinnedModels = mapOf(Provider.GROQ to "exotic/nonchat-v1"),
             fetchedModels = mapOf(
                 Provider.GROQ to listOf(
                     com.abirhasanakib.fixpop.engine.ModelCatalog.classifyModel("exotic/nonchat-v1", Provider.GROQ),
@@ -490,18 +498,18 @@ class AiProviderClientTest {
         )
         val okJson = JSONObject().apply {
             put("choices", JSONArray().apply {
-                put(JSONObject().put("message", JSONObject().put("content", "Recovered via Llama")))
+                put(JSONObject().put("message", JSONObject().put("content", "Should never be requested")))
             })
         }.toString()
         server.enqueue(MockResponse().setResponseCode(200).setBody(okJson))
 
         val res = client.transform("hello", "Fix grammar")
-        assertTrue("Expected fallback to Llama to succeed, got $res", res is AiResult.Success)
-        val ok = res as AiResult.Success
-        assertEquals("llama-3.1-8b-instant", ok.modelUsed)
-        assertEquals("exotic/nonchat-v1", ok.switchedFromModel)
+        assertTrue("Expected honest UNSUPPORTED_MODEL_TYPE error without fallback, got $res", res is AiResult.Error)
+        val err = res as AiResult.Error
+        assertEquals(AiErrorKind.UNSUPPORTED_MODEL_TYPE, err.kind)
+        assertEquals("exotic/nonchat-v1", err.modelId)
         assertTrue("Unsupported model type must NEVER retry", backoffCalls.isEmpty())
-        assertEquals(2, server.requestCount)
+        assertEquals("Must attempt ONLY the selected model (1 request total)", 1, server.requestCount)
         assertFalse(
             "Unsupported model type must NEVER be marked daily-quota exhausted",
             quotaTracker.isExhausted("exotic/nonchat-v1")
@@ -511,19 +519,18 @@ class AiProviderClientTest {
         assertEquals(1, badQuota.failedCount)
         assertEquals(com.abirhasanakib.fixpop.engine.ModelFailureKind.UNSUPPORTED_MODEL_TYPE, badQuota.lastFailureKind)
 
-        val goodQuota = quotaTracker.getModelQuota("llama-3.1-8b-instant")
-        assertEquals(1, goodQuota.successCount)
-        assertEquals(0, goodQuota.failedCount)
+        val otherQuota = quotaTracker.getModelQuota("llama-3.1-8b-instant")
+        assertEquals(0, otherQuota.todayCount)
     }
 
     @Test
-    fun serverUnreachable_zeroRetries_fallsBackToOtherConfiguredProvider() = runBlocking {
+    fun serverUnreachable_zeroRetries_failsHonestlyWithoutCrossProviderFallback() = runBlocking {
         // Reserve a local port and immediately close it so ConnectException is deterministic and instant
         val closedPort = java.net.ServerSocket(0).use { it.localPort }
         val keyManager = KeyManager.createForTesting(
             keys = mapOf(
                 Provider.OPENAI to listOf("ollama-local-key"),
-                Provider.GEMINI to listOf("test-gemini-fallback-key")
+                Provider.GEMINI to listOf("test-gemini-backup-key")
             ),
             activeProvider = Provider.OPENAI,
             openAiBaseUrl = "http://127.0.0.1:$closedPort/v1"
@@ -542,14 +549,13 @@ class AiProviderClientTest {
             }
         )
 
-        server.enqueue(geminiSuccessResponse("Fallback from unreachable Ollama to Gemini"))
+        server.enqueue(geminiSuccessResponse("Backup Gemini must never be called"))
 
         val res = client.transform("hello", "Fix grammar")
-        assertTrue("Expected cross-provider fallback to Gemini, got $res", res is AiResult.Success)
-        val ok = res as AiResult.Success
-        assertEquals(Provider.GEMINI, ok.providerUsed)
-        assertEquals("gemini-3.5-flash-lite", ok.modelUsed)
-        assertEquals("Fallback from unreachable Ollama to Gemini", ok.text)
+        assertTrue("Expected honest SERVER_UNREACHABLE error without cross-provider fallback, got $res", res is AiResult.Error)
+        val err = res as AiResult.Error
+        assertEquals(AiErrorKind.SERVER_UNREACHABLE, err.kind)
+        assertEquals(0, server.requestCount)
         assertTrue("Unreachable server must fail fast with 0 retries", backoffCalls.isEmpty())
         assertEquals(
             com.abirhasanakib.fixpop.engine.ModelFailureKind.SERVER_UNREACHABLE,
