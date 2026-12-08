@@ -204,10 +204,10 @@ class StartupDefensiveStateTest {
         // OpenAI truncated JSON falls back safely to built-in catalog
         assertEquals(listOf(ModelCatalog.DEFAULT_OPENAI_MODEL), modelPrefs.getAvailableModels(Provider.OPENAI).map { it.id })
 
-        // getEffectiveModel is non-blank for every provider
+        // getEffectiveModel & getSelectedModel are non-blank for every provider
         for (provider in Provider.entries) {
             assertTrue(modelPrefs.getEffectiveModel(provider).isNotBlank())
-            assertTrue(modelPrefs.getAutoModel(provider).isNotBlank())
+            assertTrue(modelPrefs.getSelectedModel(provider).isNotBlank())
         }
 
         // Discard events logged in diagnostics

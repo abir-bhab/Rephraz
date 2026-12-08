@@ -333,7 +333,7 @@ class EngineStateAndSetupTest {
     }
 
     @Test
-    fun item3_item9_item10_pinnedFallbackStateAutoModelAndTriggerPrefixOnSnapshot() {
+    fun manualModelSelectionAndTriggerPrefixOnSnapshot() {
         val keyManager = KeyManager.createForTesting(
             keys = mapOf(Provider.GEMINI to listOf("test-key-1111")),
             activeProvider = Provider.GEMINI
@@ -348,38 +348,20 @@ class EngineStateAndSetupTest {
 
         val initial = repo.snapshot()
         assertEquals("gemma-3-27b-it", initial.pinnedModel)
-        assertEquals("gemini-3.5-flash-lite", initial.autoModel)
-        assertEquals("gemma-3-27b-it", initial.activeRuntimeModel)
-        assertFalse(initial.isPinnedFallbackActive)
+        assertEquals("gemma-3-27b-it", initial.effectiveModel)
         assertEquals("?", initial.triggerPrefix)
 
-        // Pinned fallback activates -> activeRuntimeModel switches to fallback model
-        repo.recordPinnedFallback("gemma-3-27b-it", "gemini-3.5-flash-lite")
-        val fallbackSnap = repo.snapshot()
-        assertTrue(fallbackSnap.isPinnedFallbackActive)
-        assertEquals("gemini-3.5-flash-lite", fallbackSnap.activeRuntimeModel)
-        assertEquals("gemma-3-27b-it", fallbackSnap.pinnedModel)
+        // Switching selected model updates effectiveModel on snapshot immediately
+        modelPreferences.setSelectedModel(Provider.GEMINI, "gemini-3.5-flash")
+        val switchedSnap = repo.refresh()
+        assertEquals("gemini-3.5-flash", switchedSnap.pinnedModel)
+        assertEquals("gemini-3.5-flash", switchedSnap.effectiveModel)
 
-        // Pinned model succeeding clears fallback state automatically
-        repo.recordSuccessfulReplacement(
-            trigger = "?fix",
-            packageName = "com.whatsapp",
-            originalText = "hi",
-            resultText = "Hi.",
-            modelUsed = "gemma-3-27b-it",
-            providerUsed = Provider.GEMINI
-        )
-        val recoveredSnap = repo.snapshot()
-        assertFalse(recoveredSnap.isPinnedFallbackActive)
-        assertEquals("gemma-3-27b-it", recoveredSnap.activeRuntimeModel)
-
-        // Re-activate fallback, then changing pin or unpinning clears fallback automatically
-        repo.recordPinnedFallback("gemma-3-27b-it", "gemini-3.5-flash")
-        assertTrue(repo.snapshot().isPinnedFallbackActive)
+        // Clearing explicit selection resolves back to provider starter default
         modelPreferences.setPinnedModel(Provider.GEMINI, null)
-        val unpinnedSnap = repo.refresh()
-        assertFalse(unpinnedSnap.isPinnedFallbackActive)
-        assertEquals("gemini-3.5-flash-lite", unpinnedSnap.activeRuntimeModel)
+        val defaultSnap = repo.refresh()
+        assertNull(defaultSnap.pinnedModel)
+        assertEquals(ModelCatalog.DEFAULT_GEMINI_MODEL, defaultSnap.effectiveModel)
 
         // Changing trigger prefix refreshes snapshot
         modelPreferences.setTriggerPrefix("!")
