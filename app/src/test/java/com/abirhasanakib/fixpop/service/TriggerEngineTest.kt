@@ -39,9 +39,14 @@ class TriggerEngineTest {
     fun prefixedForms_neverRegistersBareWords() {
         assertEquals(listOf("?fix"), TriggerEngine.prefixedForms("?fix"))
         assertEquals(listOf("?fix"), TriggerEngine.prefixedForms("fix"))
-        assertEquals(listOf("?sig", "/sig"), TriggerEngine.prefixedForms("/sig"))
+        // Item 10: strictly registers only the active prefix (default '?'), not dual '?' + '/'
+        assertEquals(listOf("?sig"), TriggerEngine.prefixedForms("/sig"))
+        assertEquals(listOf("/sig"), TriggerEngine.prefixedForms("/sig", activePrefix = "/"))
+        assertEquals(listOf("!sig"), TriggerEngine.prefixedForms("?sig", activePrefix = "!"))
+        assertEquals(listOf(">>sig"), TriggerEngine.prefixedForms("sig", activePrefix = ">>"))
         assertTrue(TriggerEngine.prefixedForms("   ").isEmpty())
         assertTrue(TriggerEngine.prefixedForms("?").isEmpty())
+        assertTrue(TriggerEngine.prefixedForms("!", activePrefix = "!").isEmpty())
     }
 
     @Test
@@ -124,18 +129,30 @@ class TriggerEngineTest {
     }
 
     @Test
-    fun localTriggers_recognizeUndoRedoCutWithPrefixesAndCase() {
+    fun localTriggers_recognizeUndoRedoCutWithActivePrefixAndCase() {
         assertTrue(TriggerEngine.isUndoTrigger("?undo"))
         assertTrue(TriggerEngine.isUndoTrigger("?UNDO"))
-        assertTrue(TriggerEngine.isUndoTrigger("/undo"))
+        assertFalse("Slash must not match when active prefix is '?'", TriggerEngine.isUndoTrigger("/undo"))
+        assertTrue(TriggerEngine.isUndoTrigger("/undo", activePrefix = "/"))
+        assertTrue(TriggerEngine.isUndoTrigger("!undo", activePrefix = "!"))
+        assertTrue(TriggerEngine.isUndoTrigger(">>UNDO", activePrefix = ">>"))
+
         assertTrue(TriggerEngine.isRedoTrigger("?redo"))
-        assertTrue(TriggerEngine.isRedoTrigger("/REDO"))
+        assertFalse(TriggerEngine.isRedoTrigger("/REDO"))
+        assertTrue(TriggerEngine.isRedoTrigger("/REDO", activePrefix = "/"))
+        assertTrue(TriggerEngine.isRedoTrigger("!Redo", activePrefix = "!"))
+
         assertTrue(TriggerEngine.isCutTrigger("?cut"))
-        assertTrue(TriggerEngine.isCutTrigger("/Cut"))
+        assertFalse(TriggerEngine.isCutTrigger("/Cut"))
+        assertTrue(TriggerEngine.isCutTrigger("/Cut", activePrefix = "/"))
+        assertTrue(TriggerEngine.isCutTrigger("~cut", activePrefix = "~"))
+
         assertTrue(TriggerEngine.isLocalTrigger("?undo"))
         assertTrue(TriggerEngine.isLocalTrigger("?redo"))
         assertTrue(TriggerEngine.isLocalTrigger("?cut"))
         assertFalse(TriggerEngine.isLocalTrigger("?fix"))
+        assertFalse(TriggerEngine.isLocalTrigger("!undo", activePrefix = "?"))
+        assertTrue(TriggerEngine.isLocalTrigger("!undo", activePrefix = "!"))
     }
 
     @Test
@@ -261,5 +278,130 @@ class TriggerEngineTest {
         ServiceDiagnostics.clear()
         assertTrue(ServiceDiagnostics.snapshot().isEmpty())
         assertTrue(ServiceDiagnostics.traceSnapshot().isEmpty())
+    }
+
+    @Test
+    fun item10_commandRegistryMatchesOnlyActivePrefixAcrossPresetsCustomSnippetsAndLocalCommands() {
+        val prefixes = listOf("?", "!", "/", "~", ">>")
+        for (prefix in prefixes) {
+            val registry = CommandRegistry.Builder(activePrefix = prefix)
+                .registerLocalTriggers("undo", "redo", "cut")
+                .register("?fix", AiCommand.FIX.instruction, isAi = true, isBuiltInAi = true)
+                .register("?mycustom", "Custom rewrite prompt.", isAi = true, fromDatabase = true)
+                .register("?sig", "Best regards, Abir", isAi = false, fromDatabase = true)
+                .build()
+
+            assertEquals(prefix, registry.activePrefix)
+
+            // Active prefix matches AI preset, custom command, static snippet, and local commands
+            assertEquals(
+                "hello ${prefix}fix" to "${prefix}fix",
+                registry.matchBestCandidate(listOf("hello ${prefix}fix "))
+            )
+            assertEquals(
+                "hello ${prefix}mycustom" to "${prefix}mycustom",
+                registry.matchBestCandidate(listOf("hello ${prefix}mycustom "))
+            )
+            assertEquals(
+                "Thanks, ${prefix}sig" to "${prefix}sig",
+                registry.matchBestCandidate(listOf("Thanks, ${prefix}sig "))
+            )
+            assertEquals(
+                "some text ${prefix}undo" to "${prefix}undo",
+                registry.matchBestCandidate(listOf("some text ${prefix}undo "))
+            )
+            assertEquals(
+                "some text ${prefix}redo" to "${prefix}redo",
+                registry.matchBestCandidate(listOf("some text ${prefix}redo "))
+            )
+            assertEquals(
+                "some text ${prefix}cut" to "${prefix}cut",
+                registry.matchBestCandidate(listOf("some text ${prefix}cut "))
+            )
+
+            assertEquals("Custom rewrite prompt.", registry.getInstruction("${prefix}mycustom"))
+            assertEquals("Best regards, Abir", registry.getStaticSnippet("${prefix}sig"))
+
+            // Non-selected prefixes MUST NOT trigger!
+            for (other in prefixes) {
+                if (other == prefix) continue
+                assertNull(
+                    "Prefix '$other' must not trigger when active prefix is '$prefix'",
+                    registry.matchBestCandidate(listOf("hello ${other}fix "))
+                )
+                assertNull(
+                    "Local command '$other' must not trigger when active prefix is '$prefix'",
+                    registry.matchBestCandidate(listOf("hello ${other}undo "))
+                )
+                assertNull(
+                    "Snippet '$other' must not trigger when active prefix is '$prefix'",
+                    registry.matchBestCandidate(listOf("hello ${other}sig "))
+                )
+            }
+        }
+    }
+
+    @Test
+    fun item15_dynamicTranslateTriggerMatchesAnyLanguageAndActivePrefixWithWordBoundary() {
+        val qRegistry = CommandRegistry.Builder("?")
+            .register("?fix", AiCommand.FIX.instruction, isAi = true, isBuiltInAi = true)
+            .build()
+
+        assertEquals(
+            "Good morning ?translate:es" to "?translate:es",
+            qRegistry.matchBestCandidate(listOf("Good morning ?translate:es "))
+        )
+        assertEquals(
+            "Hello world ?translate:japanese" to "?translate:japanese",
+            qRegistry.matchBestCandidate(listOf("Hello world ?translate:japanese "))
+        )
+        assertTrue(qRegistry.containsTrigger("?translate:fr"))
+        val spanishInstruction = qRegistry.getInstruction("?translate:es")
+        assertTrue(
+            "Dynamic instruction should target Spanish, got: $spanishInstruction",
+            spanishInstruction.contains("Spanish", ignoreCase = true)
+        )
+        assertFalse(
+            "Dynamic instruction must not fall back to generic default",
+            spanishInstruction == CommandRegistry.DEFAULT_FALLBACK_INSTRUCTION
+        )
+
+        // Word boundary & malformed guards
+        assertNull(qRegistry.matchBestCandidate(listOf("https://example.com?translate:es ")))
+        assertNull(qRegistry.matchBestCandidate(listOf("hello ?translate: ")))
+        assertNull(qRegistry.matchBestCandidate(listOf("hello !translate:es ")))
+
+        // Non-default prefix ('!') works for dynamic translate and rejects '?'
+        val bangRegistry = CommandRegistry.Builder("!")
+            .register("?fix", AiCommand.FIX.instruction, isAi = true, isBuiltInAi = true)
+            .build()
+        assertEquals(
+            "Hello world !translate:fr" to "!translate:fr",
+            bangRegistry.matchBestCandidate(listOf("Hello world !translate:fr "))
+        )
+        assertNull(bangRegistry.matchBestCandidate(listOf("Hello world ?translate:fr ")))
+        val frenchInstruction = bangRegistry.getInstruction("!translate:fr")
+        assertTrue(
+            "Dynamic instruction should target French, got: $frenchInstruction",
+            frenchInstruction.contains("French", ignoreCase = true)
+        )
+    }
+
+    @Test
+    fun item8_isServiceConnectedReflectsCanonicalDiagnosticsState() {
+        ServiceDiagnostics.resetAll()
+        assertFalse(TextReplaceService.isServiceConnected())
+
+        ServiceDiagnostics.log("CONNECTED", "SDK=34")
+        assertTrue(TextReplaceService.isServiceConnected())
+
+        ServiceDiagnostics.log("UNBOUND", "OS unbound service")
+        assertFalse(TextReplaceService.isServiceConnected())
+
+        ServiceDiagnostics.log("CONNECTED", "SDK=34")
+        assertTrue(TextReplaceService.isServiceConnected())
+
+        ServiceDiagnostics.log("DESTROYED", "service destroyed")
+        assertFalse(TextReplaceService.isServiceConnected())
     }
 }

@@ -4,6 +4,7 @@ package com.abirhasanakib.fixpop.service
 import com.abirhasanakib.fixpop.data.network.AiCommand
 import com.abirhasanakib.fixpop.data.network.AiResult
 import com.abirhasanakib.fixpop.data.network.TextTransformClient
+import com.abirhasanakib.fixpop.engine.UserMessages
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -34,7 +35,11 @@ class TextReplaceFlowStressTest {
         var clipboard: String? = null
         var sameTarget: Boolean = true
         var failDirectSetText: Boolean = false
+        var failDirectSetTextRemaining: Int = 0
+        var failClipboardFallback: Boolean = false
+        var failClipboardFallbackRemaining: Int = 0
         val toasts = mutableListOf<String>()
+        val surfacedResults = mutableListOf<Pair<String, Boolean>>()
         val observedTexts = mutableListOf<String>()
         var setTextCalls = 0
         var fallbackPasteCalls = 0
@@ -52,6 +57,10 @@ class TextReplaceFlowStressTest {
         override fun setTextAndMoveCursorToEnd(newText: String): Boolean {
             setTextCalls++
             if (failDirectSetText) return false
+            if (failDirectSetTextRemaining > 0) {
+                failDirectSetTextRemaining--
+                return false
+            }
             text = newText
             selectionStart = newText.length
             selectionEnd = newText.length
@@ -61,6 +70,11 @@ class TextReplaceFlowStressTest {
 
         override fun replaceViaClipboardFallback(newText: String): Boolean {
             fallbackPasteCalls++
+            if (failClipboardFallback) return false
+            if (failClipboardFallbackRemaining > 0) {
+                failClipboardFallbackRemaining--
+                return false
+            }
             val previousClip = clipboard
             clipboard = newText
             text = newText
@@ -80,6 +94,10 @@ class TextReplaceFlowStressTest {
 
         override fun showToast(message: String, longDuration: Boolean) {
             toasts.add(message)
+        }
+
+        override fun surfaceFailedWriteResult(resultText: String, copiedToClipboard: Boolean) {
+            surfacedResults.add(resultText to copiedToClipboard)
         }
     }
 
@@ -565,5 +583,266 @@ class TextReplaceFlowStressTest {
         )
         assertEquals("", port.text)
         assertEquals("cut this exact text", port.clipboard)
+    }
+
+    @Test
+    fun item4_failedWriteRetriesOnceAndSucceedsOnSecondAttempt() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val nowMs = 1_000L
+        val client = ScriptedTransformClient { _, _, _ ->
+            AiResult.Success("Fixed on retry")
+        }
+        val coordinator = ReplacementCoordinator(
+            scope = this,
+            clientProvider = { client },
+            clockMs = { nowMs },
+            mainDispatcher = dispatcher,
+            writeRetryDelayMs = 120L
+        )
+        coordinator.updateRegistry(loadFullProductionRegistry())
+
+        val port = FakeTextFieldPort().apply {
+            failDirectSetTextRemaining = 1
+            failClipboardFallbackRemaining = 1
+        }
+        port.type("broken sentence ?fix ")
+        assertTrue(coordinator.onTextCandidates(listOf(port.text), port))
+        advanceUntilIdle()
+
+        assertEquals("Fixed on retry", port.text)
+        assertEquals(2, port.setTextCalls)
+        assertEquals(1, port.fallbackPasteCalls)
+        assertTrue("Should not surface failed-write fallback when retry succeeded", port.surfacedResults.isEmpty())
+        assertTrue(ServiceDiagnostics.snapshot().any { it.contains("WRITE_RETRY") })
+    }
+
+    @Test
+    fun item4_failedWriteAfterRetrySurfacesComputedResultAndCopiesToClipboard() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val nowMs = 1_000L
+        val client = ScriptedTransformClient { _, _, _ ->
+            AiResult.Success("Exact computed replacement")
+        }
+        val coordinator = ReplacementCoordinator(
+            scope = this,
+            clientProvider = { client },
+            clockMs = { nowMs },
+            mainDispatcher = dispatcher,
+            writeRetryDelayMs = 120L
+        )
+        coordinator.updateRegistry(loadFullProductionRegistry())
+
+        val port = FakeTextFieldPort().apply {
+            failDirectSetText = true
+            failClipboardFallback = true
+        }
+        port.type("broken sentence ?fix ")
+        assertTrue(coordinator.onTextCandidates(listOf(port.text), port))
+        advanceUntilIdle()
+
+        // Retried exactly ONCE (initial + 1 retry = 2 calls each)
+        assertEquals(2, port.setTextCalls)
+        assertEquals(2, port.fallbackPasteCalls)
+        // Result is never dropped silently: copied to clipboard AND surfaced visibly
+        assertEquals("Exact computed replacement", port.clipboard)
+        assertEquals(listOf("Exact computed replacement" to true), port.surfacedResults)
+        assertTrue(ServiceDiagnostics.snapshot().any { it.contains("WRITE_SURFACE") })
+    }
+
+    @Test
+    fun item3_timeoutCapUnder25s_cooldownSurfacesToastAndReTypedTriggerRunsImmediately() = runTest {
+        assertTrue(
+            "DEFAULT_AI_TIMEOUT_MS must be well under 25s",
+            ReplacementCoordinator.DEFAULT_AI_TIMEOUT_MS < 25_000L
+        )
+        assertEquals(1_200L, ReplacementCoordinator.DEFAULT_FAILURE_COOLDOWN_MS)
+
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        var nowMs = 5_000L
+        val client = ScriptedTransformClient { idx, text, _ ->
+            if (idx == 1) {
+                AiResult.Error("Server busy", code = 503)
+            } else {
+                AiResult.Success("Fixed #$idx: $text")
+            }
+        }
+        val coordinator = ReplacementCoordinator(
+            scope = this,
+            clientProvider = { client },
+            clockMs = { nowMs },
+            mainDispatcher = dispatcher
+        )
+        coordinator.updateRegistry(loadFullProductionRegistry())
+
+        val port = FakeTextFieldPort()
+        port.type("retry me ?fix ")
+        assertTrue(coordinator.onTextCandidates(listOf(port.text), port))
+        advanceUntilIdle()
+        assertEquals(1, client.callCount.get())
+
+        // Untouched duplicate event within 1.2s cooldown skips with SKIP_COOLDOWN AND shows COOLDOWN_WAIT once
+        nowMs += 300L
+        assertFalse(coordinator.onTextCandidates(listOf(port.text), port))
+        assertEquals(1, port.toasts.count { it == UserMessages.COOLDOWN_WAIT })
+        nowMs += 100L
+        assertFalse(coordinator.onTextCandidates(listOf(port.text), port))
+        assertEquals("Cooldown toast must be rate-limited once per episode", 1, port.toasts.count { it == UserMessages.COOLDOWN_WAIT })
+
+        // User backspaces the trailing space and re-types Space -> cooldown clears and trigger runs IMMEDIATELY!
+        nowMs += 100L
+        port.type("retry me ?fix")
+        assertFalse(coordinator.onTextCandidates(listOf(port.text), port))
+        nowMs += 50L
+        port.type("retry me ?fix ")
+        assertTrue("Re-typed trigger after edit must run immediately", coordinator.onTextCandidates(listOf(port.text), port))
+        advanceUntilIdle()
+
+        assertEquals("Fixed #2: retry me", port.text)
+        assertEquals(2, client.callCount.get())
+    }
+
+    @Test
+    fun item10And15_customPrefixLocalCommandsAndDynamicTranslateExecuteEndToEnd() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        var nowMs = 1_000L
+        val client = ScriptedTransformClient { _, text, instruction ->
+            if (instruction.contains("Spanish", ignoreCase = true)) {
+                AiResult.Success("ES:$text")
+            } else {
+                AiResult.Success("FIXED:$text")
+            }
+        }
+        val bangRegistry = CommandRegistry.Builder(activePrefix = "!")
+            .registerLocalTriggers("undo", "redo", "cut")
+            .register("?fix", AiCommand.FIX.instruction, isAi = true, isBuiltInAi = true)
+            .register("?sig", "Signed, Abir", isAi = false, fromDatabase = true)
+            .build()
+
+        val coordinator = ReplacementCoordinator(
+            scope = this,
+            clientProvider = { client },
+            clockMs = { nowMs },
+            mainDispatcher = dispatcher
+        )
+        coordinator.updateRegistry(bangRegistry)
+        val port = FakeTextFieldPort()
+
+        // Default '?' prefix must NOT trigger when '!' is active
+        port.type("hello ?fix ")
+        assertFalse(coordinator.onTextCandidates(listOf(port.text), port))
+        assertEquals(0, client.callCount.get())
+
+        // '!fix' works
+        nowMs += 500L
+        port.type("hello !fix ")
+        assertTrue(coordinator.onTextCandidates(listOf(port.text), port))
+        advanceUntilIdle()
+        assertEquals("FIXED:hello", port.text)
+
+        // '!undo' and '!redo' work with '!' prefix
+        nowMs += 500L
+        port.type("${port.text} !undo ")
+        assertTrue(coordinator.onTextCandidates(listOf(port.text), port))
+        assertEquals("hello", port.text)
+
+        nowMs += 500L
+        port.type("${port.text} !redo ")
+        assertTrue(coordinator.onTextCandidates(listOf(port.text), port))
+        assertEquals("FIXED:hello", port.text)
+
+        // '!cut' works with '!' prefix
+        nowMs += 500L
+        port.type("${port.text} !cut ")
+        assertTrue(coordinator.onTextCandidates(listOf(port.text), port))
+        assertEquals("", port.text)
+        assertEquals("FIXED:hello", port.clipboard)
+
+        // Dynamic '!translate:es' works end-to-end with Spanish translation instruction
+        nowMs += 500L
+        port.type("Good morning !translate:es ")
+        assertTrue(coordinator.onTextCandidates(listOf(port.text), port))
+        advanceUntilIdle()
+        assertEquals("ES:Good morning", port.text)
+        assertTrue(client.seenInstructions.last().contains("Spanish", ignoreCase = true))
+    }
+
+    @Test
+    fun item17_noChangePathsAlwaysSurfacePlainLanguageNotices() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        var nowMs = 1_000L
+        val client = ScriptedTransformClient { idx, text, _ ->
+            when (idx) {
+                1 -> AiResult.Success(text) // Identical result
+                2 -> AiResult.Success("   ") // Empty AI response
+                else -> {
+                    delay(500L)
+                    AiResult.Success("Done: $text")
+                }
+            }
+        }
+        val coordinator = ReplacementCoordinator(
+            scope = this,
+            clientProvider = { client },
+            clockMs = { nowMs },
+            mainDispatcher = dispatcher
+        )
+        coordinator.updateRegistry(loadFullProductionRegistry())
+        val port = FakeTextFieldPort()
+
+        // 1. Identical AI result -> strips trigger cleanly AND shows ALREADY_LOOKS_GOOD
+        port.type("Already clean. ?fix ")
+        assertTrue(coordinator.onTextCandidates(listOf(port.text), port))
+        advanceUntilIdle()
+        assertEquals("Already clean.", port.text)
+        assertTrue(
+            "Identical result must show ALREADY_LOOKS_GOOD",
+            port.toasts.contains(UserMessages.ALREADY_LOOKS_GOOD)
+        )
+
+        // 2. Empty AI result -> shows EMPTY_RESPONSE
+        nowMs += 1_000L
+        port.type("hello ?fix ")
+        assertTrue(coordinator.onTextCandidates(listOf(port.text), port))
+        advanceUntilIdle()
+        assertTrue(port.toasts.contains(UserMessages.EMPTY_RESPONSE))
+
+        // 3. Empty payload before trigger -> shows emptyTriggerPayload once (rate-limited)
+        nowMs += 1_500L
+        port.type("?fix ")
+        assertFalse(coordinator.onTextCandidates(listOf(port.text), port))
+        assertEquals(1, port.toasts.count { it == UserMessages.emptyTriggerPayload("?fix") })
+        nowMs += 200L
+        assertFalse(coordinator.onTextCandidates(listOf(port.text), port))
+        assertEquals(
+            "Repeated empty payload events must be rate-limited",
+            1,
+            port.toasts.count { it == UserMessages.emptyTriggerPayload("?fix") }
+        )
+
+        // 4. Busy / replacing skip when a new trigger arrives -> shows STILL_PROCESSING once
+        nowMs += 1_500L
+        port.type("first request ?fix ")
+        assertTrue(coordinator.onTextCandidates(listOf(port.text), port))
+        runCurrent()
+        assertTrue(coordinator.isReplacing)
+
+        port.type("second request ?imp ")
+        assertFalse(coordinator.onTextCandidates(listOf(port.text), port))
+        assertEquals(1, port.toasts.count { it == UserMessages.STILL_PROCESSING })
+        advanceUntilIdle()
+
+        // 5. Null AI client -> shows clear NO_API_KEY notice instead of silent drop
+        val nullClientCoordinator = ReplacementCoordinator(
+            scope = this,
+            clientProvider = { null },
+            clockMs = { nowMs },
+            mainDispatcher = dispatcher
+        )
+        nullClientCoordinator.updateRegistry(loadFullProductionRegistry())
+        val nullPort = FakeTextFieldPort()
+        nullPort.type("hello ?fix ")
+        assertTrue(nullClientCoordinator.onTextCandidates(listOf(nullPort.text), nullPort))
+        advanceUntilIdle()
+        assertTrue(nullPort.toasts.contains(UserMessages.NO_API_KEY))
     }
 }
