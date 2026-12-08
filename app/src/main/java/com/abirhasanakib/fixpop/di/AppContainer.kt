@@ -101,6 +101,12 @@ class AppContainer(val appContext: Context) {
             },
             onDiagnostic = { tag, detail ->
                 ServiceDiagnostics.log(tag, detail)
+            },
+            onPinnedFallback = { fromModel, toModel ->
+                engineStateRepository.recordPinnedFallback(fromModel, toModel)
+            },
+            onPinnedRecovered = {
+                engineStateRepository.clearPinnedFallback()
             }
         )
     }

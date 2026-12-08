@@ -1,7 +1,13 @@
 // app/src/main/java/com/abirhasanakib/fixpop/data/network/QuotaErrorClassifier.kt
 package com.abirhasanakib.fixpop.data.network
 
+import com.abirhasanakib.fixpop.data.secure.KeyManager.Provider
+import com.abirhasanakib.fixpop.engine.ModelCatalog
 import org.json.JSONObject
+import java.net.ConnectException
+import java.net.NoRouteToHostException
+import java.net.SocketException
+import java.net.UnknownHostException
 
 /**
  * Classification of HTTP 429 rate-limit / quota responses (P4).
@@ -9,13 +15,18 @@ import org.json.JSONObject
 enum class RateLimitType {
     /** Daily quota exhausted (RPD / TPD / daily free tier) -> fail fast, 0 retries, mark exhausted. */
     DAILY_QUOTA,
-    /** Short-window rate limit (RPM / TPM / burst) -> at most 2 short backoff retries. */
+    /** Short-window rate limit (RPM / TPM / burst) -> bounded short backoff retry. */
     PER_MINUTE
 }
 
 /**
- * Pure-Kotlin classifier that distinguishes daily-quota 429s from per-minute 429s
- * using response JSON details (`quotaId`, `quotaMetric`, `error.message`) and HTTP headers.
+ * Pure-Kotlin classifier that distinguishes:
+ * - daily-quota 429s vs per-minute 429s using response JSON details (`quotaId`, `quotaMetric`,
+ *   `error.message`) and HTTP headers,
+ * - unsupported / non-text model errors (speech, audio, TTS, STT, embedding, modality mismatch)
+ *   so they are NEVER misclassified as daily quota (Items 3 & 12), and
+ * - unreachable server exceptions (connection refused, DNS failure, no route to host) so the
+ *   client fails fast with 0 retries and falls back across providers (Items 3 & 12).
  */
 object QuotaErrorClassifier {
 
@@ -39,6 +50,57 @@ object QuotaErrorClassifier {
         "tokensperminute",
         "rpm",
         "tpm"
+    )
+
+    private val UNSUPPORTED_MODEL_TYPE_INDICATORS = listOf(
+        "not a chat model",
+        "does not support chat",
+        "does not support text generation",
+        "does not support text",
+        "not supported for chat",
+        "not supported for text",
+        "model is not supported for chat",
+        "chat completions not supported",
+        "unsupported model",
+        "unsupported_model",
+        "invalid_model_type",
+        "model_not_supported",
+        "text-to-speech",
+        "speech-to-text",
+        "speech model",
+        "speech generation",
+        "audio model",
+        "audio generation",
+        "tts model",
+        "transcription model",
+        "voice model",
+        "embedding model",
+        "image generation model",
+        "only supports audio",
+        "only supports speech",
+        "requires audio",
+        "expects audio",
+        "use the audio",
+        "audio endpoint",
+        "v1/audio",
+        "/audio/speech",
+        "/audio/transcriptions",
+        "requested modalities",
+        "output modalities",
+        "response modalities",
+        "unsupported modality",
+        "modalities"
+    )
+
+    private val UNREACHABLE_SOCKET_INDICATORS = listOf(
+        "failed to connect",
+        "connection refused",
+        "econnrefused",
+        "network is unreachable",
+        "enetunreach",
+        "host is unreachable",
+        "ehostunreach",
+        "no route to host"
     )
 
     private val ZERO_LIMIT_REGEX = Regex("""\blimit\s*:\s*0\b""")
@@ -97,6 +159,63 @@ object QuotaErrorClassifier {
 
         // Default ambiguous 429 (e.g. generic "Resource exhausted" / "Rate limit exceeded") to PER_MINUTE
         return RateLimitType.PER_MINUTE
+    }
+
+    /**
+     * Returns true iff an HTTP error response indicates that the selected model cannot process
+     * text/chat generation (e.g., speech/TTS/STT/audio/embedding/modality mismatch) rather than
+     * a quota exhaustion or generic payload error (Items 3 & 12).
+     */
+    fun isUnsupportedModelTypeError(
+        httpCode: Int,
+        errorMsg: String?,
+        responseBody: String?,
+        modelId: String? = null,
+        provider: Provider? = null
+    ): Boolean {
+        if (httpCode !in setOf(400, 405, 422, 501)) return false
+
+        val combined = "${errorMsg.orEmpty()} ${responseBody.orEmpty()}".lowercase()
+        if (UNSUPPORTED_MODEL_TYPE_INDICATORS.any { it in combined }) {
+            return true
+        }
+
+        // If a known non-text model (e.g., speech/TTS like canopylabs/orpheus-v1-english)
+        // is rejected with HTTP 400/422, classify honestly as UNSUPPORTED_MODEL_TYPE.
+        if (httpCode in setOf(400, 422) && !modelId.isNullOrBlank() && provider != null) {
+            if (!ModelCatalog.isTextGenerationModel(modelId, provider)) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /**
+     * Returns true iff [throwable] (or its cause chain) indicates the provider server/host
+     * cannot be reached at all (connection refused, DNS failure, no route to host).
+     *
+     * Deliberately excludes mid-stream / stale-socket resets (`EOFException`, `Connection reset`)
+     * so those still trigger client pool reset + bounded retry.
+     */
+    fun isServerUnreachableException(throwable: Throwable): Boolean {
+        var current: Throwable? = throwable
+        var depth = 0
+        while (current != null && depth < 6) {
+            when (current) {
+                is ConnectException,
+                is UnknownHostException,
+                is NoRouteToHostException -> return true
+                is SocketException -> {
+                    val msg = current.message?.lowercase().orEmpty()
+                    if (UNREACHABLE_SOCKET_INDICATORS.any { it in msg }) {
+                        return true
+                    }
+                }
+            }
+            current = current.cause
+            depth++
+        }
+        return false
     }
 
     /**
