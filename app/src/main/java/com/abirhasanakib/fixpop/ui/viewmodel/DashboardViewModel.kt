@@ -5,9 +5,11 @@ import android.accessibilityservice.AccessibilityServiceInfo
 import android.content.ComponentName
 import android.content.Context
 import android.os.PowerManager
+import android.util.Log
 import android.view.accessibility.AccessibilityManager
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.abirhasanakib.fixpop.data.secure.KeyManager
 import com.abirhasanakib.fixpop.di.AppContainer
 import com.abirhasanakib.fixpop.engine.EngineStateSnapshot
 import com.abirhasanakib.fixpop.engine.ModelQuotaInfo
@@ -28,6 +30,10 @@ import kotlinx.coroutines.launch
  * [AppContainer.quotaTracker], OS-kill detection, and live system checks.
  */
 class DashboardViewModel(private val container: AppContainer) : ViewModel() {
+
+    companion object {
+        private const val TAG = "DashboardViewModel"
+    }
 
     private val appContext: Context = container.appContext
 
@@ -69,19 +75,24 @@ class DashboardViewModel(private val container: AppContainer) : ViewModel() {
 
     /**
      * Refresh all setup, systems-check, engine state, and diagnostic snapshots.
-     * Detects when Android Settings shows the service enabled but the OS killed/unbound it.
+     * Derives connection state from the canonical [TextReplaceService.isServiceConnected]
+     * source shared with Diagnostics so Home never reports Inactive while Connected (Item 8).
      */
     fun refreshState() {
-        val isEnabled = checkAccessibilityServiceEnabled()
-        val isConnected = TextReplaceService.instance != null
+        val serviceConnected = runCatching { TextReplaceService.isServiceConnected() }
+            .onFailure { err ->
+                runCatching { Log.w(TAG, "Service connection check failed", err) }
+            }
+            .getOrDefault(false)
+        val isEnabled = serviceConnected || checkAccessibilityServiceEnabled()
         val batteryExempt = checkBatteryOptimizationIgnored()
 
-        if (isEnabled && !isConnected) {
+        if (isEnabled && !serviceConnected) {
             if (!lastLoggedOsKilled) {
                 lastLoggedOsKilled = true
                 ServiceDiagnostics.log(
                     "OS_KILLED_DETECTED",
-                    "enabled_in_settings=true instance=null (MIUI/HyperOS background stop)"
+                    "enabled_in_settings=true connected=false (MIUI/HyperOS background stop)"
                 )
             }
         } else {
@@ -90,10 +101,10 @@ class DashboardViewModel(private val container: AppContainer) : ViewModel() {
 
         val engineSnap = container.engineStateRepository.refreshSystemChecks(
             isAccessibilityEnabled = isEnabled,
-            isAccessibilityRunning = isConnected,
+            isAccessibilityRunning = serviceConnected,
             isBatteryOptimizationExempt = batteryExempt
         )
-        publishState(engineSnap, isEnabled, isConnected, batteryExempt)
+        publishState(engineSnap, isEnabled, serviceConnected, batteryExempt)
     }
 
     private fun publishState(
@@ -102,18 +113,42 @@ class DashboardViewModel(private val container: AppContainer) : ViewModel() {
         isConnectedOverride: Boolean? = null,
         batteryExemptOverride: Boolean? = null
     ) {
-        val isEnabled = isEnabledOverride ?: engineSnap.systemsCheck.isAccessibilityEnabled
-        val isConnected = isConnectedOverride ?: engineSnap.isServiceRunning
+        val liveConnected = runCatching { TextReplaceService.isServiceConnected() }.getOrDefault(false)
+        val isConnected = (isConnectedOverride ?: engineSnap.isServiceRunning) || liveConnected
+        val isEnabled = (isEnabledOverride ?: engineSnap.systemsCheck.isAccessibilityEnabled) || isConnected
         val batteryExempt = batteryExemptOverride ?: engineSnap.systemsCheck.isBatteryOptimizationExempt
-        val health = ServiceDiagnostics.healthSnapshot()
+        val healthSummary = runCatching { ServiceDiagnostics.healthSnapshot().formatOneLine() }.getOrDefault("")
 
-        val activeKeys = container.keyManager.getKeys(engineSnap.activeProvider).size
-        val totalKeys = com.abirhasanakib.fixpop.data.secure.KeyManager.Provider.entries
-            .sumOf { container.keyManager.getKeys(it).size }
-        val effectiveQuota = container.quotaTracker.getModelQuota(engineSnap.effectiveModel)
-        val resetLabel = UserMessages.formatApproxResetTime(
-            effectiveQuota.exhaustedUntilMs ?: container.quotaTracker.nextResetEpochMs()
-        )
+        val activeKeys = runCatching {
+            container.keyManager.getKeys(engineSnap.activeProvider).size
+        }.getOrDefault(0)
+        val totalKeys = runCatching {
+            KeyManager.Provider.entries.sumOf { container.keyManager.getKeys(it).size }
+        }.getOrDefault(0)
+
+        // Item 3: headline model & quota reflect the model actually in use (activeRuntimeModel)
+        val activeModelId = engineSnap.activeRuntimeModel.ifBlank { engineSnap.effectiveModel }
+        val effectiveQuota = runCatching {
+            container.quotaTracker.getModelQuota(activeModelId)
+        }.onFailure { err ->
+            runCatching { Log.w(TAG, "Quota lookup failed for $activeModelId", err) }
+            ServiceDiagnostics.log("HOME_QUOTA_ERR", "${err.javaClass.simpleName}: ${err.message}")
+        }.getOrElse {
+            ModelQuotaInfo(
+                modelId = activeModelId,
+                todayCount = 0,
+                dailyLimit = null,
+                exhaustedUntilMs = null,
+                isExhausted = false
+            )
+        }
+        val resetLabel = runCatching {
+            UserMessages.formatApproxResetTime(
+                effectiveQuota.exhaustedUntilMs ?: container.quotaTracker.nextResetEpochMs()
+            )
+        }.onFailure { err ->
+            runCatching { Log.w(TAG, "Reset-time format failed", err) }
+        }.getOrDefault("tomorrow")
 
         _state.value = DashboardState(
             isAccessibilityEnabled = isEnabled,
@@ -125,9 +160,9 @@ class DashboardViewModel(private val container: AppContainer) : ViewModel() {
             nextQuotaResetLabel = resetLabel,
             setupState = engineSnap.setupState,
             engineState = engineSnap,
-            diagnosticsHealthSummary = health.formatOneLine(),
-            diagnosticLogs = ServiceDiagnostics.snapshot(),
-            recentTraces = ServiceDiagnostics.traceSnapshot()
+            diagnosticsHealthSummary = healthSummary,
+            diagnosticLogs = runCatching { ServiceDiagnostics.snapshot() }.getOrDefault(emptyList()),
+            recentTraces = runCatching { ServiceDiagnostics.traceSnapshot() }.getOrDefault(emptyList())
         )
     }
 
@@ -154,23 +189,26 @@ class DashboardViewModel(private val container: AppContainer) : ViewModel() {
 
     fun exportDiagnosticsReport(): String = ServiceDiagnostics.exportReport()
 
-    private fun checkAccessibilityServiceEnabled(): Boolean {
+    private fun checkAccessibilityServiceEnabled(): Boolean = runCatching {
         val am = appContext.getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager
-            ?: return false
+            ?: return@runCatching false
 
         val enabledServices = am.getEnabledAccessibilityServiceList(
             AccessibilityServiceInfo.FEEDBACK_ALL_MASK
-        )
+        ) ?: return@runCatching false
 
         val expectedComponent = ComponentName(appContext, TextReplaceService::class.java)
 
-        return enabledServices.any { info ->
-            val serviceComponent = info.resolveInfo?.serviceInfo?.let {
-                ComponentName(it.packageName, it.name)
-            }
-            serviceComponent == expectedComponent
+        enabledServices.any { info ->
+            val serviceInfo = info?.resolveInfo?.serviceInfo ?: return@any false
+            val pkg = serviceInfo.packageName?.takeIf { it.isNotBlank() } ?: return@any false
+            val cls = serviceInfo.name?.takeIf { it.isNotBlank() } ?: return@any false
+            ComponentName(pkg, cls) == expectedComponent
         }
-    }
+    }.onFailure { err ->
+        runCatching { Log.w(TAG, "Accessibility service check failed", err) }
+        ServiceDiagnostics.log("ACCESSIBILITY_CHECK_ERR", "${err.javaClass.simpleName}: ${err.message}")
+    }.getOrDefault(false)
 
     private fun checkBatteryOptimizationIgnored(): Boolean {
         return try {

@@ -31,6 +31,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -43,8 +44,10 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.abirhasanakib.fixpop.engine.KeyStatus
+import com.abirhasanakib.fixpop.engine.ModelFailureKind
 import com.abirhasanakib.fixpop.engine.ModelQuotaInfo
 import com.abirhasanakib.fixpop.engine.SettingsIntents
+import com.abirhasanakib.fixpop.engine.UserMessages
 import com.abirhasanakib.fixpop.ui.components.BadgeTone
 import com.abirhasanakib.fixpop.ui.components.FixPopCard
 import com.abirhasanakib.fixpop.ui.components.FixPopDivider
@@ -85,6 +88,10 @@ fun HomeScreen(
     val state by viewModel.state.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
+
+    LaunchedEffect(Unit) {
+        viewModel.refreshState()
+    }
 
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
@@ -176,8 +183,10 @@ fun HomeScreen(
         // 3. Today's Limit Card (shown only when a key is configured)
         if (hasActiveKey) {
             item(key = "home_today_limit") {
+                val activeModelId = state.engineState.activeRuntimeModel
+                    .ifBlank { state.engineState.effectiveModel }
                 val activeQuota = state.effectiveModelQuota ?: ModelQuotaInfo(
-                    modelId = state.engineState.effectiveModel,
+                    modelId = activeModelId,
                     todayCount = 0,
                     dailyLimit = null,
                     exhaustedUntilMs = null,
@@ -186,14 +195,15 @@ fun HomeScreen(
                 val otherModelQuotas = state.engineState.todayModelQuotas.values
                     .filter { info ->
                         !info.modelId.equals(activeQuota.modelId, ignoreCase = true) &&
-                            (info.todayCount > 0 || info.isExhausted)
+                            (info.successCount > 0 || info.failedCount > 0 || info.todayCount > 0 || info.isExhausted)
                     }
-                    .sortedByDescending { it.todayCount }
+                    .sortedByDescending { maxOf(it.successCount, it.failedCount, it.todayCount) }
 
                 TodayLimitCard(
                     quota = activeQuota,
                     otherModelQuotas = otherModelQuotas,
                     resetLabel = state.nextQuotaResetLabel,
+                    isPinnedFallbackActive = state.engineState.isPinnedFallbackActive,
                     onSwitchModel = onNavigateToSettings
                 )
             }
@@ -407,17 +417,23 @@ private fun TodayLimitCard(
     quota: ModelQuotaInfo,
     otherModelQuotas: List<ModelQuotaInfo>,
     resetLabel: String,
+    isPinnedFallbackActive: Boolean,
     onSwitchModel: () -> Unit
 ) {
     val dailyLimit = quota.dailyLimit
-    val todayCount = quota.todayCount
+    val successCount = quota.successCount
+    val failedCount = quota.failedCount
+    val hasOnlyFailures = successCount == 0 && failedCount > 0
     val isZeroFreeTier = dailyLimit == 0
-    val isLimitReached = quota.isExhausted ||
+    // Item 12: never falsely show "Limit reached" for non-quota failures when dailyLimit is unknown
+    val isDailyQuotaExhausted = quota.isExhausted &&
+        (quota.lastFailureKind == null || quota.lastFailureKind == ModelFailureKind.QUOTA_OVER)
+    val isLimitReached = isDailyQuotaExhausted ||
         isZeroFreeTier ||
-        (dailyLimit != null && dailyLimit > 0 && todayCount >= dailyLimit)
+        (dailyLimit != null && dailyLimit > 0 && successCount >= dailyLimit)
 
     val usageFraction = if (dailyLimit != null && dailyLimit > 0) {
-        (todayCount.toFloat() / dailyLimit.toFloat()).coerceIn(0f, 1f)
+        (successCount.toFloat() / dailyLimit.toFloat()).coerceIn(0f, 1f)
     } else {
         0f
     }
@@ -433,12 +449,25 @@ private fun TodayLimitCard(
     }
 
     val counterText = when {
-        dailyLimit != null && dailyLimit > 0 -> "$todayCount of $dailyLimit requests used"
+        hasOnlyFailures -> "0 worked · $failedCount tried"
+        dailyLimit != null && dailyLimit > 0 -> "$successCount of $dailyLimit requests used"
         isZeroFreeTier -> "Not included in free tier"
         else -> {
-            val noun = if (todayCount == 1) "request" else "requests"
-            "$todayCount $noun used today"
+            val noun = if (successCount == 1) "request" else "requests"
+            "$successCount $noun used today"
         }
+    }
+
+    val failureCaption = when {
+        hasOnlyFailures -> UserMessages.failureReasonCaption(quota.lastFailureKind, resetLabel)
+        successCount > 0 && failedCount > 0 -> {
+            val totalTried = successCount + failedCount
+            val reason = quota.lastFailureKind?.let {
+                " · ${UserMessages.failureReasonCaption(it, resetLabel)}"
+            }.orEmpty()
+            "$failedCount failed · $totalTried tried$reason"
+        }
+        else -> null
     }
 
     val resetHint = when {
@@ -447,6 +476,8 @@ private fun TodayLimitCard(
             "Daily limit reached for this model. Resets ~$resetLabel."
         isLimitReached ->
             "Daily limit reached for this model. Resets tomorrow."
+        hasOnlyFailures ->
+            "Switch to a working model or check your provider."
         isNearingLimit && resetLabel.isNotBlank() ->
             "Nearing today's limit. Resets ~$resetLabel."
         isNearingLimit ->
@@ -482,6 +513,13 @@ private fun TodayLimitCard(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
+                if (isPinnedFallbackActive) {
+                    Text(
+                        text = UserMessages.PINNED_FALLBACK_CAPTION,
+                        style = FixPopTextStyles.BodySm,
+                        color = FixPopColors.OnSurfaceMuted
+                    )
+                }
             }
 
             if (isLimitReached) {
@@ -493,19 +531,28 @@ private fun TodayLimitCard(
             }
         }
 
-        Text(
-            text = counterText,
-            style = FixPopTextStyles.TitleMd.copy(fontFeatureSettings = "tnum"),
-            color = when {
-                isNearingLimit -> FixPopColors.Warning
-                else -> FixPopColors.OnSurface
+        Column(verticalArrangement = Arrangement.spacedBy(FixPopSpacing.GutterXs)) {
+            Text(
+                text = counterText,
+                style = FixPopTextStyles.TitleMd.copy(fontFeatureSettings = "tnum"),
+                color = when {
+                    isNearingLimit -> FixPopColors.Warning
+                    else -> FixPopColors.OnSurface
+                }
+            )
+            if (!failureCaption.isNullOrBlank()) {
+                Text(
+                    text = failureCaption,
+                    style = FixPopTextStyles.BodySm,
+                    color = if (hasOnlyFailures) FixPopColors.Warning else FixPopColors.OnSurfaceMuted
+                )
             }
-        )
+        }
 
         if (dailyLimit != null || isLimitReached) {
             val barFillFraction = when {
                 isLimitReached -> 1f
-                todayCount > 0 -> usageFraction.coerceAtLeast(0.03f)
+                successCount > 0 -> usageFraction.coerceAtLeast(0.03f)
                 else -> 0f
             }
             val barFillColor = when {
@@ -542,12 +589,16 @@ private fun TodayLimitCard(
             ) {
                 otherModelQuotas.forEach { other ->
                     val otherLabel = when {
+                        other.successCount == 0 && other.failedCount > 0 ->
+                            "0 worked · ${other.failedCount} tried"
                         other.dailyLimit != null && other.dailyLimit > 0 ->
-                            "${other.todayCount} of ${other.dailyLimit} used"
+                            "${other.successCount} of ${other.dailyLimit} used"
                         other.dailyLimit == 0 ->
                             "Limit 0"
+                        other.failedCount > 0 ->
+                            "${other.successCount} used · ${other.failedCount} failed"
                         else ->
-                            "${other.todayCount} used"
+                            "${other.successCount} used"
                     }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -566,7 +617,11 @@ private fun TodayLimitCard(
                         Text(
                             text = otherLabel,
                             style = FixPopTextStyles.BodySm.copy(fontFeatureSettings = "tnum"),
-                            color = if (other.isExhausted) FixPopColors.Warning else FixPopColors.OnSurfaceMuted
+                            color = if (other.isExhausted || (other.successCount == 0 && other.failedCount > 0)) {
+                                FixPopColors.Warning
+                            } else {
+                                FixPopColors.OnSurfaceMuted
+                            }
                         )
                     }
                 }
@@ -655,7 +710,7 @@ private fun SystemsCheckHealthyCard(
 private fun SystemsCheckAttentionCard(
     issues: List<SystemIssue>
 ) {
-    val primaryIssue = issues.first()
+    val primaryIssue = issues.firstOrNull() ?: return
     val heading = if (issues.size == 1) {
         "One thing needs attention"
     } else {

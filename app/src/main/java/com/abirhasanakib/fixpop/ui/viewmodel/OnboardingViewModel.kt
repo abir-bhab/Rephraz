@@ -28,22 +28,25 @@ class OnboardingViewModel(private val container: AppContainer) : ViewModel() {
         const val STEP_ENABLE_SERVICE = 1
         const val STEP_TRY_IT = 2
 
-        fun shouldShowOnboardingOnLaunch(container: AppContainer): Boolean {
+        fun shouldShowOnboardingOnLaunch(container: AppContainer): Boolean = runCatching {
             val prefs = container.appContext.getSharedPreferences(UI_PREFS_NAME, Context.MODE_PRIVATE)
-            if (prefs.getBoolean(KEY_ONBOARDING_COMPLETED, false)) return false
+            if (prefs.getBoolean(KEY_ONBOARDING_COMPLETED, false)) return@runCatching false
             val setupDone = container.setupManager.refresh().isSetupComplete
             val hasAnyKey = KeyManager.Provider.entries.any { container.keyManager.hasKeys(it) }
             // Skip auto-onboarding for existing upgrading users who already configured a key or enabled service
-            return !setupDone && !hasAnyKey
-        }
+            !setupDone && !hasAnyKey
+        }.getOrDefault(false)
     }
 
-    private val prefs = container.appContext.getSharedPreferences(UI_PREFS_NAME, Context.MODE_PRIVATE)
+    private val prefs = runCatching {
+        container.appContext.getSharedPreferences(UI_PREFS_NAME, Context.MODE_PRIVATE)
+    }.getOrNull()
 
     private val _currentStep = MutableStateFlow(STEP_API_KEY)
     val currentStep: StateFlow<Int> = _currentStep.asStateFlow()
 
     val setupState: StateFlow<SetupState> = container.setupManager.state
+    val triggerPrefix: StateFlow<String> = container.modelPreferences.triggerPrefixFlow
 
     private val _hasAnyKey = MutableStateFlow(checkHasAnyKey())
     val hasAnyKey: StateFlow<Boolean> = _hasAnyKey.asStateFlow()
@@ -89,7 +92,7 @@ class OnboardingViewModel(private val container: AppContainer) : ViewModel() {
     }
 
     fun completeOnboarding() {
-        runCatching { prefs.edit().putBoolean(KEY_ONBOARDING_COMPLETED, true).apply() }
+        runCatching { prefs?.edit()?.putBoolean(KEY_ONBOARDING_COMPLETED, true)?.apply() }
     }
 
     fun skipOnboarding() {

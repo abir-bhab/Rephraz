@@ -97,6 +97,7 @@ fun OnboardingScreen(
     val currentStep by viewModel.currentStep.collectAsStateWithLifecycle()
     val setupState by viewModel.setupState.collectAsStateWithLifecycle()
     val hasAnyKey by viewModel.hasAnyKey.collectAsStateWithLifecycle()
+    val triggerPrefix by viewModel.triggerPrefix.collectAsStateWithLifecycle()
 
     LaunchedEffect(initialStep) {
         viewModel.setStep(initialStep)
@@ -199,6 +200,7 @@ fun OnboardingScreen(
                         OnboardingViewModel.STEP_ENABLE_SERVICE -> {
                             StepTwoEnableServiceContent(
                                 setupState = setupState,
+                                triggerPrefix = triggerPrefix,
                                 onOpenRestrictedSettings = {
                                     viewModel.markRestrictedSettingsOpened()
                                     runCatching {
@@ -225,7 +227,7 @@ fun OnboardingScreen(
                         }
 
                         else -> {
-                            StepThreeTryItContent()
+                            StepThreeTryItContent(triggerPrefix = triggerPrefix)
                         }
                     }
                 }
@@ -333,6 +335,7 @@ private fun StepOneApiKeyContent(
 @Composable
 private fun StepTwoEnableServiceContent(
     setupState: SetupState,
+    triggerPrefix: String,
     onOpenRestrictedSettings: () -> Unit,
     onDismissRestrictedSettings: () -> Unit,
     onOpenAccessibilitySettings: () -> Unit
@@ -368,9 +371,9 @@ private fun StepTwoEnableServiceContent(
         )
         Text(
             text = if (showTwoRowFlow) {
-                "Follow these steps so FixPop can spot ?fix in any app."
+                "Follow these steps so FixPop can spot ${triggerPrefix}fix in any app."
             } else {
-                "Turn on FixPop so it can spot ?fix in any app."
+                "Turn on FixPop so it can spot ${triggerPrefix}fix in any app."
             },
             style = FixPopTextStyles.BodyLg,
             color = FixPopColors.OnSurfaceMuted
@@ -458,6 +461,7 @@ private fun StepTwoEnableServiceContent(
                 // Row 2: Turn on FixPop (Accessibility Service)
                 AccessibilityStepCard(
                     stepNumber = 2,
+                    triggerPrefix = triggerPrefix,
                     isUnlocked = step2Unlocked,
                     isEnabled = isAccessibilityRunning,
                     onOpenAccessibilitySettings = onOpenAccessibilitySettings
@@ -466,6 +470,7 @@ private fun StepTwoEnableServiceContent(
                 // 1-Row Variant: Turn on FixPop directly
                 AccessibilityStepCard(
                     stepNumber = 1,
+                    triggerPrefix = triggerPrefix,
                     isUnlocked = true,
                     isEnabled = isAccessibilityRunning,
                     onOpenAccessibilitySettings = onOpenAccessibilitySettings
@@ -485,6 +490,7 @@ private fun StepTwoEnableServiceContent(
 @Composable
 private fun AccessibilityStepCard(
     stepNumber: Int,
+    triggerPrefix: String,
     isUnlocked: Boolean,
     isEnabled: Boolean,
     onOpenAccessibilitySettings: () -> Unit
@@ -514,7 +520,7 @@ private fun AccessibilityStepCard(
                     }
                 )
                 Text(
-                    text = "Only reads text ending with ?fix.",
+                    text = "Only reads text ending with ${triggerPrefix}fix.",
                     style = FixPopTextStyles.BodySm,
                     color = FixPopColors.OnSurfaceMuted
                 )
@@ -632,7 +638,9 @@ private fun StepNumberBadge(
 }
 
 @Composable
-private fun StepThreeTryItContent() {
+private fun StepThreeTryItContent(
+    triggerPrefix: String
+) {
     OnboardingStepIcon(icon = Icons.Rounded.AutoFixHigh)
 
     Column(verticalArrangement = Arrangement.spacedBy(FixPopSpacing.GutterSm)) {
@@ -647,7 +655,7 @@ private fun StepThreeTryItContent() {
             color = FixPopColors.OnSurface
         )
         Text(
-            text = "Type your message in any app, add ?fix at the end, and watch it transform.",
+            text = "Type your message in any app, add ${triggerPrefix}fix at the end, and watch it transform.",
             style = FixPopTextStyles.BodyLg,
             color = FixPopColors.OnSurfaceMuted
         )
@@ -670,7 +678,7 @@ private fun StepThreeTryItContent() {
                             color = FixPopColors.Mint
                         )
                     ) {
-                        append("?fix")
+                        append("${triggerPrefix}fix")
                     }
                 },
                 style = FixPopTextStyles.BodyMd,

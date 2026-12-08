@@ -70,6 +70,7 @@ fun PlaygroundPanel(
     val state by viewModel.playgroundState.collectAsStateWithLifecycle()
     val commands by viewModel.allAiCommandsForPlayground.collectAsStateWithLifecycle()
     val speedMode by viewModel.speedMode.collectAsStateWithLifecycle()
+    val triggerPrefix by viewModel.triggerPrefix.collectAsStateWithLifecycle()
 
     val clipboardManager = LocalClipboardManager.current
     var commandMenuExpanded by remember { mutableStateOf(false) }
@@ -120,7 +121,7 @@ fun PlaygroundPanel(
                             onDismissRequest = { commandMenuExpanded = false },
                             modifier = Modifier.background(FixPopColors.SurfaceElevated)
                         ) {
-                            val items = commands.map { it.trigger }.ifEmpty { listOf("?fix") }
+                            val items = commands.map { it.trigger }.ifEmpty { listOf("${triggerPrefix}fix") }
                             items.forEach { trigger ->
                                 val isSelected = trigger.equals(state.selectedTrigger, ignoreCase = true)
                                 DropdownMenuItem(

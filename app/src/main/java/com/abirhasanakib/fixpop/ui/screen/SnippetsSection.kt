@@ -99,10 +99,7 @@ fun SnippetsSection(
                 "No snippets in $selectedCategory yet."
             }
             FixPopEmptyState(
-                message = emptyMessage,
-                actionLabel = "Add Snippet",
-                onAction = { onNavigateToAddSnippet(null) },
-                usePrimaryButton = false
+                message = emptyMessage
             )
         } else {
             Column(

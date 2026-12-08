@@ -149,13 +149,24 @@ class KeyManagerViewModel(
     }
 
     /**
-     * Return all available models for [provider] matching [query] (case-insensitive on id/displayName).
+     * Return all available text-generation models for [provider] matching [query],
+     * hiding models proven 404-unavailable for the active key while keeping daily-exhausted models visible (Item 12).
      */
     fun filteredModelsFor(
         provider: Provider,
         modelsByProvider: Map<Provider, List<ModelDescriptor>> = availableModels.value,
-        query: String = _modelSearchQuery.value
-    ): List<ModelDescriptor> = filterModels(modelsByProvider[provider].orEmpty(), query)
+        query: String = _modelSearchQuery.value,
+        unavailableByKey: Map<String, Set<String>> = unavailableState.value
+    ): List<ModelDescriptor> {
+        val unavailable = unavailableModelsFor(provider, unavailableByKey)
+        val cleanTextModels = modelsByProvider[provider].orEmpty()
+            .filter { desc ->
+                ModelCatalog.isTextGenerationModel(desc.id, provider) &&
+                    ModelCatalog.normalizeModelId(desc.id) !in unavailable
+            }
+            .distinctBy { it.id }
+        return filterModels(cleanTextModels, query)
+    }
 
     /**
      * Return the set of normalized model IDs marked unavailable for [provider]'s active key.
@@ -165,7 +176,7 @@ class KeyManagerViewModel(
         unavailableByKey: Map<String, Set<String>> = unavailableState.value
     ): Set<String> {
         val fingerprint = keyManager.getActiveKeyFingerprint(provider) ?: return emptySet()
-        return unavailableByKey[fingerprint].orEmpty()
+        return unavailableByKey[fingerprint] ?: quotaTracker.getUnavailableModelsForKey(fingerprint)
     }
 
     /**
@@ -220,12 +231,14 @@ class KeyManagerViewModel(
             keyManager.setActiveProvider(current.selectedProvider)
         }
         _formState.value = current.copy(newKeyText = "", error = null)
+        engineStateRepository?.refresh()
         refreshKeyStatuses()
         _toastMessage.value = "Key added for ${current.selectedProvider.displayName}"
     }
 
     fun removeKey(provider: Provider, apiKey: String) {
         keyManager.removeKey(provider, apiKey)
+        engineStateRepository?.refresh()
         refreshKeyStatuses()
         _toastMessage.value = "Key removed"
     }
@@ -235,6 +248,7 @@ class KeyManagerViewModel(
             _modelSearchQuery.value = ""
         }
         keyManager.setActiveProvider(provider)
+        engineStateRepository?.refresh()
         refreshKeyStatuses()
         _toastMessage.value = "${provider.displayName} set as active"
     }
@@ -291,16 +305,34 @@ class KeyManagerViewModel(
 
     fun selectModel(provider: Provider, modelId: String?) {
         modelPreferences.setPinnedModel(provider, modelId)
+        engineStateRepository?.clearPinnedFallback()
         engineStateRepository?.refresh()
         _toastMessage.value = if (modelId == null) {
-            "Model set to Auto (${modelPreferences.getEffectiveModel(provider)})"
+            "Model set to Auto (${autoModelFor(provider)})"
         } else {
             "Model set to $modelId"
         }
     }
 
-    fun effectiveModelFor(provider: Provider): String =
-        modelPreferences.getEffectiveModel(provider)
+    fun autoModelFor(provider: Provider): String {
+        val activeKeyFp = keyManager.getActiveKeyFingerprint(provider)
+        return modelPreferences.getAutoModel(
+            provider = provider,
+            quotaTracker = quotaTracker,
+            unavailableModels = unavailableModelsFor(provider),
+            keyFingerprint = activeKeyFp
+        )
+    }
+
+    fun effectiveModelFor(provider: Provider): String {
+        val activeKeyFp = keyManager.getActiveKeyFingerprint(provider)
+        return modelPreferences.getEffectiveModel(
+            provider = provider,
+            quotaTracker = quotaTracker,
+            unavailableModels = unavailableModelsFor(provider),
+            keyFingerprint = activeKeyFp
+        )
+    }
 
     fun fetchModelsForActiveProvider() {
         val provider = keyManager.getActiveProvider()

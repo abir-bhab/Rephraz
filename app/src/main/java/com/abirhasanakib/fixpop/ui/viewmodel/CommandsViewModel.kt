@@ -9,6 +9,7 @@ import com.abirhasanakib.fixpop.data.local.entity.SnippetEntity
 import com.abirhasanakib.fixpop.data.network.AiCommand
 import com.abirhasanakib.fixpop.data.network.AiResult
 import com.abirhasanakib.fixpop.di.AppContainer
+import com.abirhasanakib.fixpop.engine.ModelPreferences
 import com.abirhasanakib.fixpop.engine.SpeedMode
 import com.abirhasanakib.fixpop.engine.UserMessages
 import com.abirhasanakib.fixpop.service.CommandRegistry
@@ -59,12 +60,17 @@ class CommandsViewModel(private val container: AppContainer) : ViewModel() {
         val SNIPPET_CATEGORIES = listOf("All", "Personal", "Work", "Study", "Business")
         val SNIPPET_ASSIGNABLE_CATEGORIES = listOf("Personal", "Work", "Study", "Business")
 
-        val CORE_BUILT_IN_COMMANDS = listOf(
-            BuiltInCommandInfo("?fix", "Fix grammar, spelling, and clarity", isTestableInPlayground = true),
-            BuiltInCommandInfo("?cut", "Cut field text to clipboard", isTestableInPlayground = false),
-            BuiltInCommandInfo("?undo", "Revert the last text replacement", isTestableInPlayground = false),
-            BuiltInCommandInfo("?redo", "Reapply the undone replacement", isTestableInPlayground = false)
-        )
+        fun builtInCommandsFor(prefix: String): List<BuiltInCommandInfo> {
+            val p = ModelPreferences.sanitizeTriggerPrefix(prefix) ?: ModelPreferences.DEFAULT_TRIGGER_PREFIX
+            return listOf(
+                BuiltInCommandInfo("${p}fix", "Fix grammar, spelling, and clarity", isTestableInPlayground = true),
+                BuiltInCommandInfo("${p}cut", "Cut field text to clipboard", isTestableInPlayground = false),
+                BuiltInCommandInfo("${p}undo", "Revert the last text replacement", isTestableInPlayground = false),
+                BuiltInCommandInfo("${p}redo", "Reapply the undone replacement", isTestableInPlayground = false)
+            )
+        }
+
+        val CORE_BUILT_IN_COMMANDS = builtInCommandsFor(ModelPreferences.DEFAULT_TRIGGER_PREFIX)
     }
 
     data class CommandFormState(
@@ -93,7 +99,7 @@ class CommandsViewModel(private val container: AppContainer) : ViewModel() {
     }
 
     data class PlaygroundState(
-        val selectedTrigger: String = "?fix",
+        val selectedTrigger: String = "${ModelPreferences.DEFAULT_TRIGGER_PREFIX}fix",
         val inputText: String = DEFAULT_PLAYGROUND_SAMPLE,
         val resultText: String? = null,
         val errorMessage: String? = null,
@@ -103,6 +109,10 @@ class CommandsViewModel(private val container: AppContainer) : ViewModel() {
     )
 
     private val repository = container.snippetRepository
+
+    // ── Active Trigger Symbol (Item 10) ──
+
+    val triggerPrefix: StateFlow<String> = container.modelPreferences.triggerPrefixFlow
 
     // ── Segment ──
 
@@ -134,24 +144,36 @@ class CommandsViewModel(private val container: AppContainer) : ViewModel() {
     val allItems: StateFlow<List<SnippetEntity>> = repository.allSnippets
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
-    val filteredBuiltInCommands: StateFlow<List<BuiltInCommandInfo>> = _searchQuery
-        .map { query ->
-            val q = query.trim()
-            if (q.isEmpty()) {
-                CORE_BUILT_IN_COMMANDS
-            } else {
-                CORE_BUILT_IN_COMMANDS.filter {
-                    it.trigger.contains(q, ignoreCase = true) ||
-                        it.description.contains(q, ignoreCase = true)
-                }
+    val filteredBuiltInCommands: StateFlow<List<BuiltInCommandInfo>> = combine(
+        triggerPrefix,
+        _searchQuery
+    ) { prefix, query ->
+        val commands = builtInCommandsFor(prefix)
+        val q = query.trim()
+        if (q.isEmpty()) {
+            commands
+        } else {
+            commands.filter {
+                it.trigger.contains(q, ignoreCase = true) ||
+                    it.description.contains(q, ignoreCase = true)
             }
         }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), CORE_BUILT_IN_COMMANDS)
+    }.stateIn(
+        viewModelScope,
+        SharingStarted.WhileSubscribed(5_000),
+        builtInCommandsFor(container.modelPreferences.getTriggerPrefix())
+    )
 
-    val filteredAiCommands: StateFlow<List<SnippetEntity>> = combine(allItems, _searchQuery) { items, query ->
+    val filteredAiCommands: StateFlow<List<SnippetEntity>> = combine(
+        allItems,
+        _searchQuery,
+        triggerPrefix
+    ) { items, query, prefix ->
         val q = query.trim()
+        val fixTrigger = "${prefix}fix"
         items.filter { item ->
             item.isAi &&
+                !item.trigger.equals(fixTrigger, ignoreCase = true) &&
                 !item.trigger.equals("?fix", ignoreCase = true) &&
                 (q.isEmpty() ||
                     item.trigger.contains(q, ignoreCase = true) ||
@@ -160,24 +182,26 @@ class CommandsViewModel(private val container: AppContainer) : ViewModel() {
         }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
-    val allAiCommandsForPlayground: StateFlow<List<SnippetEntity>> = allItems
-        .map { items ->
-            val aiFromDb = items.filter { it.isAi }.sortedBy { it.trigger.lowercase() }
-            if (aiFromDb.any { it.trigger.equals("?fix", ignoreCase = true) }) {
-                aiFromDb
-            } else {
-                listOf(
-                    SnippetEntity(
-                        id = -1L,
-                        trigger = AiCommand.FIX.trigger,
-                        body = AiCommand.FIX.instruction,
-                        label = "Fix",
-                        isAi = true
-                    )
-                ) + aiFromDb
-            }
+    val allAiCommandsForPlayground: StateFlow<List<SnippetEntity>> = combine(
+        allItems,
+        triggerPrefix
+    ) { items, prefix ->
+        val fixTrigger = "${prefix}fix"
+        val aiFromDb = items.filter { it.isAi }.sortedBy { it.trigger.lowercase() }
+        if (aiFromDb.any { it.trigger.equals(fixTrigger, ignoreCase = true) }) {
+            aiFromDb
+        } else {
+            listOf(
+                SnippetEntity(
+                    id = -1L,
+                    trigger = fixTrigger,
+                    body = AiCommand.FIX.instruction,
+                    label = "Fix",
+                    isAi = true
+                )
+            ) + aiFromDb
         }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     val allStaticSnippets: StateFlow<List<SnippetEntity>> = allItems
         .map { items -> items.filter { !it.isAi } }
@@ -240,12 +264,29 @@ class CommandsViewModel(private val container: AppContainer) : ViewModel() {
         _commandForm.value = _commandForm.value.copy(body = value, bodyError = null)
     }
 
+    private fun stripAnyTriggerPrefix(raw: String, activePrefix: String): String {
+        val trimmed = raw.trim()
+        return when {
+            trimmed.startsWith(activePrefix) -> trimmed.substring(activePrefix.length)
+            else -> trimmed.dropWhile { !it.isLetterOrDigit() }
+        }
+    }
+
     fun saveCustomCommand() {
         val current = _commandForm.value
-        val trigger = current.trigger.trim()
+        val activePrefix = container.modelPreferences.getTriggerPrefix()
+        val rawTrigger = current.trigger.trim()
+        val trigger = if (rawTrigger.isNotEmpty() &&
+            !rawTrigger.startsWith(activePrefix) &&
+            rawTrigger.first().isLetterOrDigit()
+        ) {
+            "$activePrefix$rawTrigger"
+        } else {
+            rawTrigger
+        }
         val body = current.body.trim()
 
-        val triggerError = CommandsTransferCodec.validateTrigger(trigger)
+        val triggerError = CommandsTransferCodec.validateTrigger(trigger, activePrefix)
         val bodyError = if (body.isEmpty()) "Describe what this command should do" else null
         if (triggerError != null || bodyError != null) {
             _commandForm.value = current.copy(triggerError = triggerError, bodyError = bodyError)
@@ -255,7 +296,7 @@ class CommandsViewModel(private val container: AppContainer) : ViewModel() {
         _commandForm.value = current.copy(isSaving = true)
         viewModelScope.launch {
             try {
-                val label = trigger.trimStart('?', '/').replaceFirstChar {
+                val label = stripAnyTriggerPrefix(trigger, activePrefix).replaceFirstChar {
                     if (it.isLowerCase()) it.titlecase() else it.toString()
                 }
                 if (current.isEditing && current.editingId != null) {
@@ -365,10 +406,19 @@ class CommandsViewModel(private val container: AppContainer) : ViewModel() {
 
     fun saveSnippet(onSaved: () -> Unit) {
         val current = _snippetForm.value
-        val trigger = current.trigger.trim()
+        val activePrefix = container.modelPreferences.getTriggerPrefix()
+        val rawTrigger = current.trigger.trim()
+        val trigger = if (rawTrigger.isNotEmpty() &&
+            !rawTrigger.startsWith(activePrefix) &&
+            rawTrigger.first().isLetterOrDigit()
+        ) {
+            "$activePrefix$rawTrigger"
+        } else {
+            rawTrigger
+        }
         val body = current.body.trim()
 
-        val triggerError = CommandsTransferCodec.validateTrigger(trigger)
+        val triggerError = CommandsTransferCodec.validateTrigger(trigger, activePrefix)
         val bodyError = if (body.isEmpty()) "Enter the text it should expand to" else null
         if (triggerError != null || bodyError != null) {
             _snippetForm.value = current.copy(triggerError = triggerError, bodyError = bodyError)
@@ -460,6 +510,7 @@ class CommandsViewModel(private val container: AppContainer) : ViewModel() {
     }
 
     fun importCommandsJson(rawJson: String) {
+        val activePrefix = container.modelPreferences.getTriggerPrefix()
         viewModelScope.launch {
             val outcome = withContext(Dispatchers.IO) {
                 val existing = repository.getAllSnippets()
@@ -467,7 +518,8 @@ class CommandsViewModel(private val container: AppContainer) : ViewModel() {
                     rawJson = rawJson,
                     existingCommands = existing,
                     onInsert = { repository.insert(it) },
-                    onUpdate = { repository.update(it) }
+                    onUpdate = { repository.update(it) },
+                    activePrefix = activePrefix
                 )
             }
             when (outcome) {
@@ -499,12 +551,14 @@ class CommandsViewModel(private val container: AppContainer) : ViewModel() {
     // ── Restore Default Commands ──
 
     fun restoreDefaultCommands() {
+        val activePrefix = container.modelPreferences.getTriggerPrefix()
         viewModelScope.launch {
             try {
                 val restored = withContext(Dispatchers.IO) {
                     DatabaseSeeder.restoreDefaultCommands(
                         context = container.appContext,
-                        snippetDao = container.database.snippetDao()
+                        snippetDao = container.database.snippetDao(),
+                        activePrefix = activePrefix
                     )
                 }
                 TextReplaceService.instance?.refreshCommands()
@@ -521,8 +575,29 @@ class CommandsViewModel(private val container: AppContainer) : ViewModel() {
 
     // ── Playground Runner ──
 
-    private val _playgroundState = MutableStateFlow(PlaygroundState())
+    private val _playgroundState = MutableStateFlow(
+        PlaygroundState(selectedTrigger = "${container.modelPreferences.getTriggerPrefix()}fix")
+    )
     val playgroundState: StateFlow<PlaygroundState> = _playgroundState.asStateFlow()
+
+    init {
+        viewModelScope.launch {
+            var previousPrefix = container.modelPreferences.getTriggerPrefix()
+            triggerPrefix.collect { newPrefix ->
+                if (newPrefix != previousPrefix) {
+                    val currentTrigger = _playgroundState.value.selectedTrigger
+                    val bare = if (currentTrigger.startsWith(previousPrefix)) {
+                        currentTrigger.substring(previousPrefix.length)
+                    } else {
+                        currentTrigger.dropWhile { !it.isLetterOrDigit() }
+                    }
+                    val updatedTrigger = if (bare.isNotEmpty()) "$newPrefix$bare" else "${newPrefix}fix"
+                    _playgroundState.value = _playgroundState.value.copy(selectedTrigger = updatedTrigger)
+                    previousPrefix = newPrefix
+                }
+            }
+        }
+    }
 
     /**
      * Switch to the Playground segment, optionally pre-selecting [trigger] and [inputText].
@@ -560,8 +635,9 @@ class CommandsViewModel(private val container: AppContainer) : ViewModel() {
     fun runPlaygroundTest() {
         val current = _playgroundState.value
         if (current.isRunning) return
+        val activePrefix = container.modelPreferences.getTriggerPrefix()
         val input = current.inputText.trim()
-        val trigger = current.selectedTrigger.trim().ifEmpty { "?fix" }
+        val trigger = current.selectedTrigger.trim().ifEmpty { "${activePrefix}fix" }
 
         if (input.isEmpty()) {
             _playgroundState.value = current.copy(
@@ -582,7 +658,7 @@ class CommandsViewModel(private val container: AppContainer) : ViewModel() {
         viewModelScope.launch {
             try {
                 val matchedRow = withContext(Dispatchers.IO) {
-                    repository.findMatchingTrigger(trigger)
+                    repository.findMatchingTrigger(trigger, activePrefix)
                 }
 
                 // Offline static snippet path
@@ -598,9 +674,12 @@ class CommandsViewModel(private val container: AppContainer) : ViewModel() {
                     return@launch
                 }
 
+                val bareTrigger = stripAnyTriggerPrefix(trigger, activePrefix)
                 val instruction = when {
                     matchedRow != null && matchedRow.isAi -> TriggerEngine.sanitizePrompt(matchedRow.body)
                     else -> AiCommand.fromTrigger(trigger)?.instruction
+                        ?: AiCommand.fromTrigger("?$bareTrigger")?.instruction
+                        ?: AiCommand.resolveDynamicTranslationCommand(bareTrigger, activePrefix)?.instruction
                         ?: CommandRegistry.DEFAULT_FALLBACK_INSTRUCTION
                 }
 
