@@ -126,4 +126,24 @@ class CommandsTransferCodecTest {
         assertEquals("Export or import your own commands as a JSON file.", CommandsTransferCodec.HELPER_TEXT)
         assertEquals("This is not a valid FixPop commands file.", CommandsTransferCodec.INVALID_FILE_ERROR)
     }
+
+    @Test
+    fun item10_validateAndImportRespectActiveTriggerPrefix() = runTest {
+        assertEquals(null, CommandsTransferCodec.validateTrigger("!exec", activePrefix = "!"))
+        assertEquals(null, CommandsTransferCodec.validateTrigger("::exec", activePrefix = "::"))
+        assertTrue(CommandsTransferCodec.validateTrigger("?exec", activePrefix = "!") != null)
+        assertTrue(CommandsTransferCodec.validateTrigger("exec", activePrefix = "!") != null)
+
+        // Importing a ?-prefixed export file while active prefix is "!" adapts triggers cleanly
+        val exported = CommandsTransferCodec.exportToJson(
+            listOf(
+                SnippetEntity(trigger = "?fix", body = "Fix grammar", label = "Fix", isAi = true),
+                SnippetEntity(trigger = "?sig", body = "Regards", label = "Sig", isAi = false)
+            )
+        )
+        val parsed = CommandsTransferCodec.parseImportJson(exported, activePrefix = "!")
+        assertTrue(parsed is CommandsTransferCodec.ParseResult.Valid)
+        val decoded = (parsed as CommandsTransferCodec.ParseResult.Valid).commands
+        assertEquals(listOf("!fix", "!sig"), decoded.map { it.trigger })
+    }
 }

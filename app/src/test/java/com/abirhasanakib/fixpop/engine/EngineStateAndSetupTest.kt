@@ -331,4 +331,103 @@ class EngineStateAndSetupTest {
         assertNull("Empty speedMode must deserialize to null", deserialized[2].speedMode)
         assertEquals(SpeedMode.BALANCED, deserialized[3].speedMode)
     }
+
+    @Test
+    fun item3_item9_item10_pinnedFallbackStateAutoModelAndTriggerPrefixOnSnapshot() {
+        val keyManager = KeyManager.createForTesting(
+            keys = mapOf(Provider.GEMINI to listOf("test-key-1111")),
+            activeProvider = Provider.GEMINI
+        )
+        val modelPreferences = ModelPreferences.createForTesting(
+            pinnedModels = mapOf(Provider.GEMINI to "gemma-3-27b-it")
+        )
+        val repo = EngineStateRepository.createForTesting(
+            keyManager = keyManager,
+            modelPreferences = modelPreferences
+        )
+
+        val initial = repo.snapshot()
+        assertEquals("gemma-3-27b-it", initial.pinnedModel)
+        assertEquals("gemini-3.5-flash-lite", initial.autoModel)
+        assertEquals("gemma-3-27b-it", initial.activeRuntimeModel)
+        assertFalse(initial.isPinnedFallbackActive)
+        assertEquals("?", initial.triggerPrefix)
+
+        // Pinned fallback activates -> activeRuntimeModel switches to fallback model
+        repo.recordPinnedFallback("gemma-3-27b-it", "gemini-3.5-flash-lite")
+        val fallbackSnap = repo.snapshot()
+        assertTrue(fallbackSnap.isPinnedFallbackActive)
+        assertEquals("gemini-3.5-flash-lite", fallbackSnap.activeRuntimeModel)
+        assertEquals("gemma-3-27b-it", fallbackSnap.pinnedModel)
+
+        // Pinned model succeeding clears fallback state automatically
+        repo.recordSuccessfulReplacement(
+            trigger = "?fix",
+            packageName = "com.whatsapp",
+            originalText = "hi",
+            resultText = "Hi.",
+            modelUsed = "gemma-3-27b-it",
+            providerUsed = Provider.GEMINI
+        )
+        val recoveredSnap = repo.snapshot()
+        assertFalse(recoveredSnap.isPinnedFallbackActive)
+        assertEquals("gemma-3-27b-it", recoveredSnap.activeRuntimeModel)
+
+        // Re-activate fallback, then changing pin or unpinning clears fallback automatically
+        repo.recordPinnedFallback("gemma-3-27b-it", "gemini-3.5-flash")
+        assertTrue(repo.snapshot().isPinnedFallbackActive)
+        modelPreferences.setPinnedModel(Provider.GEMINI, null)
+        val unpinnedSnap = repo.refresh()
+        assertFalse(unpinnedSnap.isPinnedFallbackActive)
+        assertEquals("gemini-3.5-flash-lite", unpinnedSnap.activeRuntimeModel)
+
+        // Changing trigger prefix refreshes snapshot
+        modelPreferences.setTriggerPrefix("!")
+        assertEquals("!", repo.refresh().triggerPrefix)
+    }
+
+    @Test
+    fun item7_item18_historyCapsAt10NewestFirst_andSaveHistoryToggleDoesNotEraseExisting() {
+        val keyManager = KeyManager.createForTesting(
+            keys = mapOf(Provider.GEMINI to listOf("test-key-2222")),
+            activeProvider = Provider.GEMINI
+        )
+        val repo = EngineStateRepository.createForTesting(keyManager = keyManager)
+
+        for (i in 1..11) {
+            repo.recordSuccessfulReplacement(
+                trigger = "?fix",
+                packageName = "com.whatsapp",
+                originalText = "msg $i",
+                resultText = "Msg $i.",
+                modelUsed = "gemini-3.5-flash-lite",
+                providerUsed = Provider.GEMINI
+            )
+        }
+
+        val snap = repo.snapshot()
+        assertEquals(10, snap.historyEntries.size)
+        assertEquals("msg 11", snap.historyEntries.first().originalPreview)
+        assertEquals("msg 2", snap.historyEntries.last().originalPreview)
+
+        // Toggle Save History OFF: keeps existing 10 entries, stops recording 12th
+        repo.setSaveHistoryEnabled(false)
+        repo.recordSuccessfulReplacement(
+            trigger = "?polish",
+            packageName = "com.whatsapp",
+            originalText = "msg 12",
+            resultText = "Msg 12.",
+            modelUsed = "gemini-3.5-flash-lite",
+            providerUsed = Provider.GEMINI
+        )
+        val snapOff = repo.snapshot()
+        assertFalse(snapOff.saveHistoryEnabled)
+        assertEquals(10, snapOff.historyEntries.size)
+        assertEquals("msg 11", snapOff.historyEntries.first().originalPreview)
+        assertEquals("?polish", snapOff.lastSuccessfulReplacement?.trigger)
+
+        // Clear History empties completely
+        repo.clearHistory()
+        assertTrue(repo.snapshot().historyEntries.isEmpty())
+    }
 }
