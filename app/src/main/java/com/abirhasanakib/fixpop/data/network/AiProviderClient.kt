@@ -40,23 +40,23 @@ import kotlin.coroutines.resumeWithException
  * OpenAI-compatible endpoints (Ollama, LM Studio, etc.).
  *
  * Key behaviors:
- * - Applies per-family thinking control according to active [SpeedMode] on the chosen model
- *   (pinned or Auto, without switching model class — Items 1 & 2):
+ * - Manual model selection only: executes strictly on the single model resolved by
+ *   [ModelPreferences.resolvePlan] (per-command pin -> selected model -> starter default).
+ *   Never falls back to another model or another provider.
+ * - Applies per-family thinking control according to active [SpeedMode] on the chosen model:
  *   - `GEMINI_3`: always sends `generationConfig.thinkingConfig.thinkingLevel` (`minimal`/`low`/`high`
  *     for Flash/Lite; `low`/`medium`/`high` for Pro), NEVER `thinkingBudget`.
  *   - `GEMINI_2_5`: sends `thinkingConfig.thinkingBudget = 0` on Fast/Balanced, omits on Quality.
  *   - `GEMMA` / `GEMINI_LEGACY` / `OTHER`: omits `thinkingConfig`.
- * - Enforces bounded timeouts (`CONNECT=5s`, `READ=8s`, `CALL=9s`), `MAX_RETRIES=2` (1 initial + 1 retry
- *   for transient 429-RPM/5xx/timeout), and an overall `15_000ms` deadline budget per command (Item 3).
- * - Fails fast with 0 retries on daily-quota 429, 404 model-unavailable, unsupported model type,
- *   unreachable server, and single-key auth errors (Items 3 & 12).
- * - Never hard-blocks on a dead pinned model: falls back through ranked Auto candidates and other
- *   configured providers, invoking [onPinnedFallback] / [onPinnedRecovered] (Item 3).
- * - Records honest success/failure telemetry and latency into [QuotaTracker] while preserving
- *   attempt-based internal quota protection (Items 9 & 12).
+ * - Enforces bounded timeouts (`CONNECT=5s`, `READ=8s`, `CALL=9s`), `MAX_RETRIES=2` (1 initial + 1
+ *   same-model retry for transient 429-RPM/5xx/timeout), and an overall `15_000ms` deadline budget.
+ * - Fails fast with 0 retries on no-credits 429, daily-quota 429, 404 model-unavailable,
+ *   unsupported model type, unreachable server, and single-key auth errors.
+ * - Records honest success/failure telemetry and latency into [QuotaTracker] for display while
+ *   preserving attempt-based internal quota protection.
  * - Enforces output faithfulness, same-language/same-script parity (including Bangla), and
- *   multi-language translation accuracy in [SYSTEM_GUARDRAIL] (Item 15).
- * - Never exposes full API keys in URLs, logs, or diagnostics (last 4 characters only) (P3).
+ *   multi-language translation accuracy in [SYSTEM_GUARDRAIL].
+ * - Never exposes full API keys in URLs, logs, or diagnostics (last 4 characters only).
  */
 class AiProviderClient(
     private val keyManager: KeyManager,
@@ -74,9 +74,7 @@ class AiProviderClient(
     private val clockMs: () -> Long = { System.currentTimeMillis() },
     private val onKeyValidationResult: ((Provider, Boolean) -> Unit)? = null,
     private val onDiagnostic: ((tag: String, detail: String) -> Unit)? = null,
-    private val overallBudgetMs: Long = OVERALL_BUDGET_MS,
-    private val onPinnedFallback: ((fromModel: String, toModel: String) -> Unit)? = null,
-    private val onPinnedRecovered: (() -> Unit)? = null
+    private val overallBudgetMs: Long = OVERALL_BUDGET_MS
 ) : TextTransformClient {
 
     companion object {
@@ -91,11 +89,10 @@ class AiProviderClient(
         private const val GROQ_MODELS_URL =
             "https://api.groq.com/openai/v1/models"
 
-        // Bounded retry limits & total command deadline budget (Item 3)
-        internal const val MAX_RETRIES = 2 // 1 initial + at most 1 retry for transient 429-RPM/5xx/timeout/IO
+        // Bounded same-model retry limits & total command deadline budget
+        internal const val MAX_RETRIES = 2 // 1 initial + at most 1 retry on the SAME model for transient 429-RPM/5xx/timeout/IO
         internal const val MAX_RPM_RETRIES = 1 // at most 1 short backoff retry for per-minute 429
         private const val MAX_RPM_BACKOFF_MS = 1_500L
-        private const val MAX_TRANSIENT_FALLBACKS = 2
         internal const val OVERALL_BUDGET_MS = 15_000L // Hard wall-clock cap well under 25s
 
         // Bounded timeout configuration (seconds)
@@ -139,7 +136,7 @@ class AiProviderClient(
 
         /**
          * Build the default OkHttpClient tuned for mobile LLM latency with
-         * tight bounded timeouts, HTTP/2 ping keepalive, and modest connection pooling (Item 3).
+         * tight bounded timeouts, HTTP/2 ping keepalive, and modest connection pooling.
          */
         fun buildDefaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
             .connectTimeout(CONNECT_TIMEOUT, TimeUnit.SECONDS)
@@ -169,6 +166,7 @@ class AiProviderClient(
         }
 
         internal fun mapToModelFailureKind(kind: AiErrorKind): ModelFailureKind = when (kind) {
+            AiErrorKind.NO_CREDITS -> ModelFailureKind.NO_CREDITS
             AiErrorKind.UNSUPPORTED_MODEL_TYPE -> ModelFailureKind.UNSUPPORTED_MODEL_TYPE
             AiErrorKind.MODEL_UNAVAILABLE -> ModelFailureKind.MODEL_GONE
             AiErrorKind.DAILY_QUOTA_EXHAUSTED -> ModelFailureKind.QUOTA_OVER
@@ -188,20 +186,13 @@ class AiProviderClient(
             modelId: String? = null,
             code: Int? = null,
             detail: String? = null,
-            resetTimeMs: Long? = null,
-            isPinnedModel: Boolean = false
+            resetTimeMs: Long? = null
         ): String = when (kind) {
+            AiErrorKind.NO_CREDITS -> UserMessages.noCreditsMessage(provider)
             AiErrorKind.UNSUPPORTED_MODEL_TYPE -> UserMessages.UNSUPPORTED_MODEL_TYPE
             AiErrorKind.SERVER_UNREACHABLE -> UserMessages.SERVER_UNREACHABLE
-            AiErrorKind.MODEL_UNAVAILABLE ->
-                if (isPinnedModel) UserMessages.MODEL_UNAVAILABLE_PINNED else UserMessages.MODEL_UNAVAILABLE_ALL
-            AiErrorKind.DAILY_QUOTA_EXHAUSTED -> {
-                if (isPinnedModel && !modelId.isNullOrBlank()) {
-                    UserMessages.dailyLimitPinned(modelId, resetTimeMs)
-                } else {
-                    UserMessages.dailyLimitAllExhausted(resetTimeMs)
-                }
-            }
+            AiErrorKind.MODEL_UNAVAILABLE -> UserMessages.MODEL_UNAVAILABLE_SELECTED
+            AiErrorKind.DAILY_QUOTA_EXHAUSTED -> UserMessages.dailyLimitReached(modelId, resetTimeMs)
             AiErrorKind.RATE_LIMITED -> UserMessages.RATE_LIMITED
             AiErrorKind.AUTH_INVALID -> UserMessages.AUTH_INVALID
             AiErrorKind.TIMEOUT -> UserMessages.REQUEST_TIMED_OUT
@@ -256,6 +247,7 @@ class AiProviderClient(
 
     private sealed class SingleRequestOutcome {
         data class Success(val text: String, val latencyMs: Long) : SingleRequestOutcome()
+        data class NoCredits429(val message: String) : SingleRequestOutcome()
         data class DailyQuota429(val message: String, val resetEpochMs: Long) : SingleRequestOutcome()
         data class PerMinute429(val message: String) : SingleRequestOutcome()
         data class ModelUnavailable(val message: String, val code: Int = 404) : SingleRequestOutcome()
@@ -293,8 +285,9 @@ class AiProviderClient(
     suspend fun fetchAvailableModels(
         provider: Provider = keyManager.getActiveProvider()
     ): List<ModelDescriptor> = withContext(Dispatchers.IO) {
+        val openAiBaseUrl = keyManager.getOpenAiBaseUrl()
         val apiKey = keyManager.getKeys(provider).firstOrNull()
-            ?: return@withContext modelPreferences.getAvailableModels(provider)
+            ?: return@withContext modelPreferences.getAvailableModels(provider, openAiBaseUrl)
 
         try {
             val request = when (provider) {
@@ -309,7 +302,7 @@ class AiProviderClient(
                     .header("Authorization", "Bearer $apiKey")
                     .build()
                 Provider.OPENAI -> {
-                    val baseUrl = keyManager.getOpenAiBaseUrl().trimEnd('/')
+                    val baseUrl = openAiBaseUrl.trimEnd('/')
                     Request.Builder()
                         .url("$baseUrl/models")
                         .get()
@@ -324,11 +317,11 @@ class AiProviderClient(
                 if (resp.code == 401 || resp.code == 403) {
                     onKeyValidationResult?.invoke(provider, false)
                     onDiagnostic?.invoke("MODELS_ERR", "${provider.name} HTTP ${resp.code}")
-                    return@withContext modelPreferences.getAvailableModels(provider)
+                    return@withContext modelPreferences.getAvailableModels(provider, openAiBaseUrl)
                 }
                 if (!resp.isSuccessful || body.isNullOrBlank()) {
                     onDiagnostic?.invoke("MODELS_ERR", "${provider.name} HTTP ${resp.code}")
-                    return@withContext modelPreferences.getAvailableModels(provider)
+                    return@withContext modelPreferences.getAvailableModels(provider, openAiBaseUrl)
                 }
 
                 onKeyValidationResult?.invoke(provider, true)
@@ -340,20 +333,20 @@ class AiProviderClient(
                     val keyFp = KeyManager.keyFingerprint(apiKey)
                     val unavailable = quotaTracker.getUnavailableModelsForKey(keyFp)
                     modelPreferences.updateFetchedModels(provider, parsed, dropUnavailable = unavailable)
-                    val available = modelPreferences.getAvailableModels(provider)
+                    val available = modelPreferences.getAvailableModels(provider, openAiBaseUrl)
                     val normUnavailable = unavailable.map { ModelCatalog.normalizeModelId(it) }.toSet()
                     val droppedCount = parsed.count { ModelCatalog.normalizeModelId(it.id) in normUnavailable }
                     onDiagnostic?.invoke("MODELS_OK", "${provider.name} count=${available.size} dropped=$droppedCount")
                     available
                 } else {
-                    modelPreferences.getAvailableModels(provider)
+                    modelPreferences.getAvailableModels(provider, openAiBaseUrl)
                 }
             }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             onDiagnostic?.invoke("MODELS_OFFLINE", "${provider.name} ${e.javaClass.simpleName}")
-            modelPreferences.getAvailableModels(provider)
+            modelPreferences.getAvailableModels(provider, openAiBaseUrl)
         }
     }
 
@@ -389,284 +382,60 @@ class AiProviderClient(
 
         val deadlineNanos = System.nanoTime() + overallBudgetMs.coerceAtLeast(1_000L) * 1_000_000L
         val activeKeyFp = keyManager.getActiveKeyFingerprint(activeProvider)
-        val unavailableModels = activeKeyFp?.let { quotaTracker.getUnavailableModelsForKey(it) }.orEmpty()
-        val primaryPlan = modelPreferences.resolvePlan(
+        val plan = modelPreferences.resolvePlan(
             provider = activeProvider,
             trigger = trigger,
-            unavailableModels = unavailableModels,
-            quotaTracker = quotaTracker,
-            keyFingerprint = activeKeyFp
+            openAiBaseUrl = keyManager.getOpenAiBaseUrl()
         )
+        // Manual selection only: run strictly on the single resolved model.
+        // Never attempt a second model or a second provider.
+        val candidate = plan.candidates.first()
 
-        val planWasPinned = primaryPlan.isPinned
-        val pinnedModelId = if (planWasPinned) primaryPlan.primaryModelId else null
-
-        var switchedFromModel: String? = null
-        var switchedFromPinnedModel = false
-        var switchedBecauseUnavailable = false
-        var exhaustedResetMs: Long? = null
-        var sawAnyDailyExhausted = false
-        var sawAnyUnavailable = unavailableModels.isNotEmpty() && primaryPlan.candidates.isEmpty()
-        var lastFallbackError: AiResult.Error? = null
-        var canCrossProviderFallback = true
-        var attemptedAnyHttp = false
-        var transientFallbacksUsed = 0
-
-        // Iterate ordered candidates: pinned first (if pinned) followed by adaptively ranked Auto fallbacks (Item 3).
-        // Never hard-block on a dead pinned model!
-        for (candidate in primaryPlan.candidates) {
-            if (attemptedAnyHttp && remainingBudgetMs(deadlineNanos) <= 0L) {
-                break
-            }
-
-            if (activeKeyFp != null && quotaTracker.isUnavailableForKey(activeKeyFp, candidate.modelId)) {
-                if (candidate.pinned) {
-                    onDiagnostic?.invoke("MODEL_UNAVAILABLE", "${activeProvider.name}/${candidate.modelId} pinned=true cached=true")
-                    switchedFromModel = candidate.modelId
-                    switchedFromPinnedModel = true
-                    switchedBecauseUnavailable = true
-                } else if (switchedFromModel == null && candidate.modelId == primaryPlan.primaryModelId) {
-                    switchedFromModel = candidate.modelId
-                    switchedBecauseUnavailable = true
-                }
-                sawAnyUnavailable = true
-                continue
-            }
-
-            if (quotaTracker.isExhausted(candidate.modelId)) {
-                val resetMs = quotaTracker.getExhaustedUntilMs(candidate.modelId)
-                if (candidate.pinned) {
-                    onDiagnostic?.invoke("QUOTA_BLOCKED", "${activeProvider.name}/${candidate.modelId} pinned=true cached=true")
-                    switchedFromModel = candidate.modelId
-                    switchedFromPinnedModel = true
-                    exhaustedResetMs = resetMs
-                    switchedBecauseUnavailable = false
-                } else if (switchedFromModel == null && candidate.modelId == primaryPlan.primaryModelId) {
-                    switchedFromModel = candidate.modelId
-                    exhaustedResetMs = resetMs
-                    switchedBecauseUnavailable = false
-                }
-                sawAnyDailyExhausted = true
-                continue
-            }
-
-            attemptedAnyHttp = true
-            val result = executeModelWithRetries(
-                provider = activeProvider,
-                candidate = candidate,
-                payloadText = text,
-                instruction = instruction,
-                trigger = trigger,
-                isPinned = candidate.pinned,
-                deadlineNanos = deadlineNanos
+        if (activeKeyFp != null && quotaTracker.isUnavailableForKey(activeKeyFp, candidate.modelId)) {
+            onDiagnostic?.invoke(
+                "MODEL_UNAVAILABLE",
+                "${activeProvider.name}/${candidate.modelId} pinned=${candidate.pinned} cached=true"
             )
-
-            when (result) {
-                is AiResult.Success -> {
-                    if (planWasPinned && pinnedModelId != null) {
-                        if (candidate.pinned) {
-                            onPinnedRecovered?.invoke()
-                        } else {
-                            onPinnedFallback?.invoke(pinnedModelId, candidate.modelId)
-                        }
-                    }
-                    return@withContext result.copy(
-                        switchedFromModel = switchedFromModel,
-                        exhaustedResetTimeMs = exhaustedResetMs,
-                        switchedBecauseUnavailable = switchedBecauseUnavailable,
-                        switchedFromPinnedModel = switchedFromPinnedModel
-                    )
-                }
-                is AiResult.NoKeysConfigured -> return@withContext result
-                is AiResult.Error -> {
-                    lastFallbackError = result
-                    when (result.kind) {
-                        AiErrorKind.MODEL_UNAVAILABLE -> {
-                            sawAnyUnavailable = true
-                            if (switchedFromModel == null) {
-                                switchedFromModel = candidate.modelId
-                                switchedBecauseUnavailable = true
-                            }
-                            if (candidate.pinned) {
-                                switchedFromPinnedModel = true
-                            }
-                            continue
-                        }
-                        AiErrorKind.DAILY_QUOTA_EXHAUSTED -> {
-                            sawAnyDailyExhausted = true
-                            if (switchedFromModel == null) {
-                                switchedFromModel = candidate.modelId
-                                exhaustedResetMs = result.resetTimeMs
-                                switchedBecauseUnavailable = false
-                            }
-                            if (candidate.pinned) {
-                                switchedFromPinnedModel = true
-                            }
-                            continue
-                        }
-                        AiErrorKind.UNSUPPORTED_MODEL_TYPE -> {
-                            if (switchedFromModel == null) {
-                                switchedFromModel = candidate.modelId
-                                switchedBecauseUnavailable = true
-                            }
-                            if (candidate.pinned) {
-                                switchedFromPinnedModel = true
-                            }
-                            continue
-                        }
-                        AiErrorKind.SERVER_UNREACHABLE -> {
-                            // Whole provider endpoint is unreachable -> stop trying models on this provider
-                            // and fall back immediately to other configured providers (Item 3).
-                            if (switchedFromModel == null) {
-                                switchedFromModel = candidate.modelId
-                                switchedBecauseUnavailable = true
-                            }
-                            if (candidate.pinned) {
-                                switchedFromPinnedModel = true
-                            }
-                            break
-                        }
-                        AiErrorKind.SERVER_ERROR,
-                        AiErrorKind.TIMEOUT -> {
-                            if (switchedFromModel == null) {
-                                switchedFromModel = candidate.modelId
-                                switchedBecauseUnavailable = true
-                            }
-                            if (candidate.pinned) {
-                                switchedFromPinnedModel = true
-                            }
-                            transientFallbacksUsed++
-                            if (transientFallbacksUsed <= MAX_TRANSIENT_FALLBACKS && remainingBudgetMs(deadlineNanos) > 0L) {
-                                continue
-                            }
-                            break
-                        }
-                        AiErrorKind.RATE_LIMITED,
-                        AiErrorKind.AUTH_INVALID,
-                        AiErrorKind.BAD_REQUEST,
-                        AiErrorKind.EMPTY_RESPONSE,
-                        AiErrorKind.NETWORK,
-                        AiErrorKind.UNKNOWN -> {
-                            canCrossProviderFallback = false
-                            return@withContext result
-                        }
-                    }
-                }
-            }
-        }
-
-        // Cross-provider fallback when active provider is unreachable or has no working models left (Item 3 / P5)
-        if (canCrossProviderFallback && (!attemptedAnyHttp || remainingBudgetMs(deadlineNanos) > 0L)) {
-            val otherProviders = keyManager.getOtherProvidersWithKeys(exclude = activeProvider)
-            for (fallbackProvider in otherProviders) {
-                if (attemptedAnyHttp && remainingBudgetMs(deadlineNanos) <= 0L) break
-
-                val fbKeyFp = keyManager.getActiveKeyFingerprint(fallbackProvider)
-                val fbUnavailable = fbKeyFp?.let { quotaTracker.getUnavailableModelsForKey(it) }.orEmpty()
-                val fbPlan = modelPreferences.resolvePlan(
-                    provider = fallbackProvider,
-                    trigger = trigger,
-                    unavailableModels = fbUnavailable,
-                    quotaTracker = quotaTracker,
-                    keyFingerprint = fbKeyFp
-                )
-                for (fbCandidate in fbPlan.candidates) {
-                    if (attemptedAnyHttp && remainingBudgetMs(deadlineNanos) <= 0L) break
-                    if (fbKeyFp != null && quotaTracker.isUnavailableForKey(fbKeyFp, fbCandidate.modelId)) continue
-                    if (quotaTracker.isExhausted(fbCandidate.modelId)) continue
-
-                    onDiagnostic?.invoke(
-                        "PROVIDER_FALLBACK",
-                        "${activeProvider.name}->${fallbackProvider.name}/${fbCandidate.modelId}"
-                    )
-                    attemptedAnyHttp = true
-                    val fbResult = executeModelWithRetries(
-                        provider = fallbackProvider,
-                        candidate = fbCandidate,
-                        payloadText = text,
-                        instruction = instruction,
-                        trigger = trigger,
-                        isPinned = false,
-                        deadlineNanos = deadlineNanos
-                    )
-                    when (fbResult) {
-                        is AiResult.Success -> {
-                            val fromModel = switchedFromModel ?: primaryPlan.primaryModelId
-                            if (planWasPinned && pinnedModelId != null) {
-                                onPinnedFallback?.invoke(pinnedModelId, fbCandidate.modelId)
-                            }
-                            return@withContext fbResult.copy(
-                                switchedFromModel = fromModel,
-                                exhaustedResetTimeMs = exhaustedResetMs,
-                                switchedBecauseUnavailable = switchedBecauseUnavailable,
-                                switchedFromPinnedModel = planWasPinned
-                            )
-                        }
-                        is AiResult.NoKeysConfigured -> break
-                        is AiResult.Error -> {
-                            lastFallbackError = fbResult
-                            when (fbResult.kind) {
-                                AiErrorKind.SERVER_UNREACHABLE -> break
-                                AiErrorKind.DAILY_QUOTA_EXHAUSTED,
-                                AiErrorKind.MODEL_UNAVAILABLE,
-                                AiErrorKind.UNSUPPORTED_MODEL_TYPE,
-                                AiErrorKind.SERVER_ERROR,
-                                AiErrorKind.TIMEOUT,
-                                AiErrorKind.RATE_LIMITED -> continue
-                                else -> return@withContext fbResult
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Surface the most specific real failure reason (Item 12)
-        val specificError = lastFallbackError
-        if (specificError != null &&
-            specificError.kind !in setOf(AiErrorKind.DAILY_QUOTA_EXHAUSTED, AiErrorKind.MODEL_UNAVAILABLE)
-        ) {
-            return@withContext specificError
-        }
-
-        val onlySinglePinnedCandidate = planWasPinned && primaryPlan.candidates.size <= 1
-        if (!sawAnyDailyExhausted && sawAnyUnavailable) {
             return@withContext AiResult.Error(
-                message = if (onlySinglePinnedCandidate) {
-                    "Model ${primaryPlan.primaryModelId} is not available for your API key"
-                } else {
-                    "No available models for your API key"
-                },
+                message = "Model ${candidate.modelId} is not available for your API key",
                 code = 404,
+                isTimeout = false,
                 kind = AiErrorKind.MODEL_UNAVAILABLE,
-                modelId = primaryPlan.primaryModelId,
-                isPinnedModel = onlySinglePinnedCandidate,
-                userMessage = buildUserMessage(
-                    kind = AiErrorKind.MODEL_UNAVAILABLE,
-                    modelId = primaryPlan.primaryModelId,
-                    isPinnedModel = onlySinglePinnedCandidate
-                )
+                modelId = candidate.modelId,
+                isPinnedModel = candidate.pinned,
+                userMessage = UserMessages.MODEL_UNAVAILABLE_SELECTED,
+                provider = activeProvider
             )
         }
 
-        val finalResetMs = exhaustedResetMs ?: quotaTracker.nextResetEpochMs()
-        AiResult.Error(
-            message = if (onlySinglePinnedCandidate) {
-                "Daily quota exhausted for pinned model ${primaryPlan.primaryModelId}"
-            } else {
-                "Daily quota exhausted for all available models"
-            },
-            code = 429,
-            kind = AiErrorKind.DAILY_QUOTA_EXHAUSTED,
-            modelId = primaryPlan.primaryModelId,
-            resetTimeMs = finalResetMs,
-            isPinnedModel = onlySinglePinnedCandidate,
-            userMessage = buildUserMessage(
-                kind = AiErrorKind.DAILY_QUOTA_EXHAUSTED,
-                modelId = primaryPlan.primaryModelId,
-                resetTimeMs = finalResetMs,
-                isPinnedModel = onlySinglePinnedCandidate
+        if (quotaTracker.isExhausted(candidate.modelId)) {
+            val resetMs = quotaTracker.getExhaustedUntilMs(candidate.modelId)
+                ?: quotaTracker.nextResetEpochMs()
+            onDiagnostic?.invoke(
+                "QUOTA_BLOCKED",
+                "${activeProvider.name}/${candidate.modelId} pinned=${candidate.pinned} cached=true"
             )
+            return@withContext AiResult.Error(
+                message = "Daily quota exhausted for model ${candidate.modelId}",
+                code = 429,
+                isTimeout = false,
+                kind = AiErrorKind.DAILY_QUOTA_EXHAUSTED,
+                modelId = candidate.modelId,
+                resetTimeMs = resetMs,
+                isPinnedModel = candidate.pinned,
+                userMessage = UserMessages.dailyLimitReached(candidate.modelId, resetMs),
+                provider = activeProvider
+            )
+        }
+
+        executeModelWithRetries(
+            provider = activeProvider,
+            candidate = candidate,
+            payloadText = text,
+            instruction = instruction,
+            trigger = trigger,
+            isPinned = candidate.pinned,
+            deadlineNanos = deadlineNanos
         )
     }
 
@@ -674,7 +443,7 @@ class AiProviderClient(
         ((deadlineNanos - System.nanoTime()) / 1_000_000L).coerceAtLeast(0L)
 
     // ──────────────────────────────────────────────
-    // Per-Model Execution with Bounded Retry & Deadline Policy (Item 3)
+    // Single-Model Execution with Bounded Same-Model Retry & Deadline Policy
     // ──────────────────────────────────────────────
 
     private suspend fun executeModelWithRetries(
@@ -727,8 +496,27 @@ class AiProviderClient(
                     )
                 }
 
+                is SingleRequestOutcome.NoCredits429 -> {
+                    // Account-dead / no-credits 429 -> 0 retries, fail fast, record honest NO_CREDITS reason
+                    quotaTracker.recordFailure(candidate.modelId, ModelFailureKind.NO_CREDITS, keyFingerprint = keyFp)
+                    onDiagnostic?.invoke(
+                        "NO_CREDITS",
+                        "${provider.name}/${candidate.modelId}"
+                    )
+                    return AiResult.Error(
+                        message = outcome.message,
+                        code = 429,
+                        isTimeout = false,
+                        kind = AiErrorKind.NO_CREDITS,
+                        modelId = candidate.modelId,
+                        isPinnedModel = isPinned,
+                        userMessage = UserMessages.noCreditsMessage(provider),
+                        provider = provider
+                    )
+                }
+
                 is SingleRequestOutcome.DailyQuota429 -> {
-                    // Item 3 + P1/P4: Daily-quota / limit-0 429 -> 0 retries, fail fast, record exhausted state
+                    // Daily-quota / limit-0 429 -> 0 retries, fail fast, record exhausted state
                     val recordedReset = quotaTracker.markExhausted(candidate.modelId, outcome.resetEpochMs)
                     quotaTracker.recordFailure(candidate.modelId, ModelFailureKind.QUOTA_OVER, keyFingerprint = keyFp)
                     onDiagnostic?.invoke(
@@ -747,14 +535,14 @@ class AiProviderClient(
                             kind = AiErrorKind.DAILY_QUOTA_EXHAUSTED,
                             provider = provider,
                             modelId = candidate.modelId,
-                            resetTimeMs = recordedReset,
-                            isPinnedModel = isPinned
-                        )
+                            resetTimeMs = recordedReset
+                        ),
+                        provider = provider
                     )
                 }
 
                 is SingleRequestOutcome.ModelUnavailable -> {
-                    // Item 3 + 12: HTTP 404 / deprecated model -> 0 retries, persist per-key unavailability
+                    // HTTP 404 / deprecated model -> 0 retries, persist per-key unavailability
                     quotaTracker.markUnavailableForKey(keyFp, candidate.modelId)
                     quotaTracker.recordFailure(candidate.modelId, ModelFailureKind.MODEL_GONE, keyFingerprint = keyFp)
                     val safeDetail = sanitizeDiagnosticText(outcome.message, apiKey, MAX_DIAGNOSTIC_ERROR_CHARS)
@@ -769,17 +557,13 @@ class AiProviderClient(
                         kind = AiErrorKind.MODEL_UNAVAILABLE,
                         modelId = candidate.modelId,
                         isPinnedModel = isPinned,
-                        userMessage = buildUserMessage(
-                            kind = AiErrorKind.MODEL_UNAVAILABLE,
-                            provider = provider,
-                            modelId = candidate.modelId,
-                            isPinnedModel = isPinned
-                        )
+                        userMessage = UserMessages.MODEL_UNAVAILABLE_SELECTED,
+                        provider = provider
                     )
                 }
 
                 is SingleRequestOutcome.UnsupportedModelType -> {
-                    // Item 3 + 12: Non-text / speech / TTS / modality error -> 0 retries, NEVER daily quota
+                    // Non-text / speech / TTS / modality error -> 0 retries, NEVER daily quota
                     quotaTracker.recordFailure(candidate.modelId, ModelFailureKind.UNSUPPORTED_MODEL_TYPE, keyFingerprint = keyFp)
                     val safeDetail = sanitizeDiagnosticText(outcome.message, apiKey, MAX_DIAGNOSTIC_ERROR_CHARS)
                     onDiagnostic?.invoke(
@@ -793,12 +577,13 @@ class AiProviderClient(
                         kind = AiErrorKind.UNSUPPORTED_MODEL_TYPE,
                         modelId = candidate.modelId,
                         isPinnedModel = isPinned,
-                        userMessage = UserMessages.UNSUPPORTED_MODEL_TYPE
+                        userMessage = UserMessages.UNSUPPORTED_MODEL_TYPE,
+                        provider = provider
                     )
                 }
 
                 is SingleRequestOutcome.ServerUnreachable -> {
-                    // Item 3 + 12: Connection refused / DNS failure / no route -> 0 retries, trigger provider fallback
+                    // Connection refused / DNS failure / no route -> 0 retries, fail fast honestly
                     quotaTracker.recordFailure(candidate.modelId, ModelFailureKind.SERVER_UNREACHABLE, keyFingerprint = keyFp)
                     onDiagnostic?.invoke(
                         "NET_UNREACHABLE",
@@ -811,12 +596,13 @@ class AiProviderClient(
                         kind = AiErrorKind.SERVER_UNREACHABLE,
                         modelId = candidate.modelId,
                         isPinnedModel = isPinned,
-                        userMessage = UserMessages.SERVER_UNREACHABLE
+                        userMessage = UserMessages.SERVER_UNREACHABLE,
+                        provider = provider
                     )
                 }
 
                 is SingleRequestOutcome.PerMinute429 -> {
-                    // Item 3: Per-minute rate limit -> at most 1 short backoff retry within budget
+                    // Genuine per-minute rate limit -> at most 1 short backoff retry on the SAME model within budget
                     quotaTracker.recordFailure(candidate.modelId, ModelFailureKind.RATE_LIMITED, keyFingerprint = keyFp)
                     val error = AiResult.Error(
                         message = outcome.message,
@@ -825,7 +611,8 @@ class AiProviderClient(
                         kind = AiErrorKind.RATE_LIMITED,
                         modelId = candidate.modelId,
                         isPinnedModel = isPinned,
-                        userMessage = UserMessages.RATE_LIMITED
+                        userMessage = UserMessages.RATE_LIMITED,
+                        provider = provider
                     )
                     lastError = error
                     val remaining = remainingBudgetMs(deadlineNanos)
@@ -851,7 +638,8 @@ class AiProviderClient(
                         kind = AiErrorKind.AUTH_INVALID,
                         modelId = candidate.modelId,
                         isPinnedModel = isPinned,
-                        userMessage = UserMessages.AUTH_INVALID
+                        userMessage = UserMessages.AUTH_INVALID,
+                        provider = provider
                     )
                     lastError = error
                     // Zero retries on a single invalid key; only rotate if another distinct key exists
@@ -873,13 +661,13 @@ class AiProviderClient(
                 is SingleRequestOutcome.TransientFailure -> {
                     val err = outcome.error.copy(
                         isPinnedModel = isPinned,
+                        provider = provider,
                         userMessage = outcome.error.userMessage ?: buildUserMessage(
                             kind = outcome.error.kind,
                             provider = provider,
                             modelId = candidate.modelId,
                             code = outcome.error.code,
-                            detail = outcome.error.message,
-                            isPinnedModel = isPinned
+                            detail = outcome.error.message
                         )
                     )
                     quotaTracker.recordFailure(candidate.modelId, mapToModelFailureKind(err.kind), keyFingerprint = keyFp)
@@ -904,13 +692,13 @@ class AiProviderClient(
                 is SingleRequestOutcome.PermanentFailure -> {
                     val err = outcome.error.copy(
                         isPinnedModel = isPinned,
+                        provider = provider,
                         userMessage = outcome.error.userMessage ?: buildUserMessage(
                             kind = outcome.error.kind,
                             provider = provider,
                             modelId = candidate.modelId,
                             code = outcome.error.code,
-                            detail = outcome.error.message,
-                            isPinnedModel = isPinned
+                            detail = outcome.error.message
                         )
                     )
                     quotaTracker.recordFailure(candidate.modelId, mapToModelFailureKind(err.kind), keyFingerprint = keyFp)
@@ -927,7 +715,8 @@ class AiProviderClient(
             kind = AiErrorKind.TIMEOUT,
             modelId = candidate.modelId,
             isPinnedModel = isPinned,
-            userMessage = UserMessages.REQUEST_TIMED_OUT
+            userMessage = UserMessages.REQUEST_TIMED_OUT,
+            provider = provider
         )
     }
 
@@ -972,7 +761,8 @@ class AiProviderClient(
                         isTimeout = true,
                         kind = AiErrorKind.TIMEOUT,
                         modelId = candidate.modelId,
-                        userMessage = UserMessages.REQUEST_TIMED_OUT
+                        userMessage = UserMessages.REQUEST_TIMED_OUT,
+                        provider = provider
                     )
                 )
             }
@@ -982,7 +772,7 @@ class AiProviderClient(
                 val latencyMs = ((System.nanoTime() - reqStartNanos) / 1_000_000L).coerceAtLeast(1L)
 
                 // Count every request that reached the provider (excluding auth/404 rejections)
-                // Internal quota protection stays attempt-based (Item 12).
+                // Internal quota protection stays attempt-based.
                 if (resp.code != 401 && resp.code != 403 && resp.code != 404) {
                     quotaTracker.recordRequest(candidate.modelId)
                 }
@@ -1003,18 +793,22 @@ class AiProviderClient(
                             "NET_HTTP_429",
                             "${provider.name}/${candidate.modelId} type=$limitType: ${errorMsg.take(MAX_DIAGNOSTIC_ERROR_CHARS)}"
                         )
-                        return if (limitType == RateLimitType.DAILY_QUOTA) {
-                            val resetMs = QuotaErrorClassifier.resolveResetEpochMs(
-                                retryAfterHeader = retryAfter,
-                                nowMs = clockMs(),
-                                defaultResetEpochMs = quotaTracker.nextResetEpochMs()
+                        return when (limitType) {
+                            RateLimitType.NO_CREDITS -> SingleRequestOutcome.NoCredits429(
+                                message = "HTTP 429 (no credits): $errorMsg"
                             )
-                            SingleRequestOutcome.DailyQuota429(
-                                message = "HTTP 429 (daily quota): $errorMsg",
-                                resetEpochMs = resetMs
-                            )
-                        } else {
-                            SingleRequestOutcome.PerMinute429(
+                            RateLimitType.DAILY_QUOTA -> {
+                                val resetMs = QuotaErrorClassifier.resolveResetEpochMs(
+                                    retryAfterHeader = retryAfter,
+                                    nowMs = clockMs(),
+                                    defaultResetEpochMs = quotaTracker.nextResetEpochMs()
+                                )
+                                SingleRequestOutcome.DailyQuota429(
+                                    message = "HTTP 429 (daily quota): $errorMsg",
+                                    resetEpochMs = resetMs
+                                )
+                            }
+                            RateLimitType.PER_MINUTE -> SingleRequestOutcome.PerMinute429(
                                 message = "HTTP 429 (rate limit): $errorMsg"
                             )
                         }
