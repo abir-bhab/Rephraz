@@ -126,8 +126,8 @@ class DashboardViewModel(private val container: AppContainer) : ViewModel() {
             KeyManager.Provider.entries.sumOf { container.keyManager.getKeys(it).size }
         }.getOrDefault(0)
 
-        // Item 3: headline model & quota reflect the model actually in use (activeRuntimeModel)
-        val activeModelId = engineSnap.activeRuntimeModel.ifBlank { engineSnap.effectiveModel }
+        // Today's Limit reflects the active provider's selected model
+        val activeModelId = engineSnap.effectiveModel
         val effectiveQuota = runCatching {
             container.quotaTracker.getModelQuota(activeModelId)
         }.onFailure { err ->

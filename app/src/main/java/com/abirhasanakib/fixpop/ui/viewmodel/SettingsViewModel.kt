@@ -27,8 +27,8 @@ import kotlinx.coroutines.withContext
  * ViewModel for the Settings screen (engine-backed controls only).
  *
  * Sections:
- * - Model: Provider, optional OpenAI/Ollama Base URL, Model picker (Auto + full searchable text-model list), Refresh models
- * - Writing: Speed (Fast / Balanced / Quality) — applies to pinned or Auto model; NO Writing Modes
+ * - Model: Provider, optional OpenAI/Ollama Base URL, Model picker (plain searchable text-model list), Refresh models
+ * - Writing: Speed (Fast / Balanced / Quality) — applies to the selected model; NO Writing Modes
  * - Behaviour: Trigger Symbol (?, !, /, Custom) with automatic command/snippet prefix migration
  * - Privacy: Save History toggle (default ON) + Clear History — NO Excluded Apps
  * - About: FixPop, Version 1.0, credit, Guided Setup, Check for updates, Copy & Reset Diagnostics
@@ -81,7 +81,6 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
             _modelSearchQuery.value = ""
         }
         container.keyManager.setActiveProvider(provider)
-        container.engineStateRepository.clearPinnedFallback()
         container.engineStateRepository.refresh()
         _toastMessage.value = "${provider.displayName} selected"
     }
@@ -94,61 +93,28 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
         val url = _openAiBaseUrl.value.trim()
         if (url.isNotEmpty()) {
             container.keyManager.setOpenAiBaseUrl(url)
+            container.engineStateRepository.refresh()
             _toastMessage.value = "Server URL saved"
         }
     }
 
-    fun selectModel(modelId: String?) {
+    fun selectModel(modelId: String) {
         val provider = container.keyManager.getActiveProvider()
-        container.modelPreferences.setPinnedModel(provider, modelId)
-        container.engineStateRepository.clearPinnedFallback()
+        container.modelPreferences.setSelectedModel(provider, modelId)
         container.engineStateRepository.refresh()
-        _toastMessage.value = if (modelId == null) {
-            "Using Auto (${autoModelFor(provider)})"
-        } else {
-            "Model set to $modelId"
-        }
+        _toastMessage.value = "Model set to $modelId"
     }
 
     fun setSpeedMode(mode: SpeedMode) {
-        container.modelPreferences.setSpeedMode(mode, clearManualPinForProvider = null)
+        container.modelPreferences.setSpeedMode(mode)
         container.engineStateRepository.refresh()
         _toastMessage.value = "Speed set to ${mode.displayName}"
     }
 
-    fun useAutoModel() {
-        selectModel(null)
-    }
-
-    /**
-     * Return the real model Auto mode will genuinely use right now for [provider] (Item 9).
-     * Never returns the manually pinned model by shortcut, and scopes health ranking to the active key.
-     */
-    fun autoModelFor(
-        provider: Provider,
-        unavailableByKey: Map<String, Set<String>> = unavailableState.value
-    ): String {
-        val activeKeyFp = container.keyManager.getActiveKeyFingerprint(provider)
-        val unavailable = unavailableModelsFor(provider, unavailableByKey)
-        return container.modelPreferences.getAutoModel(
+    fun effectiveModelFor(provider: Provider): String {
+        return container.modelPreferences.getSelectedModel(
             provider = provider,
-            quotaTracker = container.quotaTracker,
-            unavailableModels = unavailable,
-            keyFingerprint = activeKeyFp
-        )
-    }
-
-    fun effectiveModelFor(
-        provider: Provider,
-        unavailableByKey: Map<String, Set<String>> = unavailableState.value
-    ): String {
-        val activeKeyFp = container.keyManager.getActiveKeyFingerprint(provider)
-        val unavailable = unavailableModelsFor(provider, unavailableByKey)
-        return container.modelPreferences.getEffectiveModel(
-            provider = provider,
-            quotaTracker = container.quotaTracker,
-            unavailableModels = unavailable,
-            keyFingerprint = activeKeyFp
+            openAiBaseUrl = container.keyManager.getOpenAiBaseUrl()
         )
     }
 
@@ -170,7 +136,7 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
 
     /**
      * Return clean text-generation models for [provider], hiding models proven 404-unavailable
-     * for the current key while keeping daily-quota-exhausted models visible (Item 12).
+     * for the current key while keeping daily-quota-exhausted models visible.
      */
     fun visibleAvailableModels(
         provider: Provider,
@@ -178,9 +144,14 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
         unavailableByKey: Map<String, Set<String>> = unavailableState.value
     ): List<ModelDescriptor> {
         val unavailable = unavailableModelsFor(provider, unavailableByKey)
-        return modelsByProvider[provider].orEmpty()
+        val source = if (provider == Provider.OPENAI && modelsByProvider[provider].isNullOrEmpty()) {
+            container.modelPreferences.getAvailableModels(provider, container.keyManager.getOpenAiBaseUrl())
+        } else {
+            modelsByProvider[provider].orEmpty()
+        }
+        return source
             .filter { desc ->
-                ModelCatalog.isTextGenerationModel(desc.id, provider) &&
+                ModelCatalog.isTextGenerationModel(desc.id, provider, desc.displayName) &&
                     ModelCatalog.normalizeModelId(desc.id) !in unavailable
             }
             .distinctBy { it.id }
