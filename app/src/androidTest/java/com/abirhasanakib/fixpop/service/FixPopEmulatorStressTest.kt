@@ -19,8 +19,10 @@ import com.abirhasanakib.fixpop.engine.SettingsIntents
 import com.abirhasanakib.fixpop.engine.SetupManager
 import com.abirhasanakib.fixpop.engine.SpeedMode
 import okhttp3.OkHttpClient
+import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
 import okhttp3.mockwebserver.SocketPolicy
 import org.json.JSONArray
 import org.json.JSONObject
@@ -35,6 +37,7 @@ import org.junit.runner.RunWith
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.net.InetAddress
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.TimeUnit
 
 /**
@@ -147,6 +150,22 @@ class FixPopEmulatorStressTest {
     @Test
     fun twentyPlusConsecutiveReplacements_includingTimeoutRecoveryAndAllKeyCommands() {
         val targetPackage = InstrumentationRegistry.getInstrumentation().targetContext.packageName
+        // Non-blocking dispatcher: any Cycle #12 timeout retry/fallback request (body contains "will time out")
+        // ALWAYS gets NO_RESPONSE without ever blocking on a QueueDispatcher or stealing Cycle #13+'s response.
+        val responseQueue = ConcurrentLinkedQueue<MockResponse>()
+        mockWebServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val bodyText = request.body.clone().readUtf8()
+                if (bodyText.contains("will time out")) {
+                    return MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE)
+                }
+                return responseQueue.poll()
+                    ?: MockResponse()
+                        .setResponseCode(500)
+                        .setBody("""{"error":{"message":"Unexpected request with empty test queue"}}""")
+            }
+        }
+
         ActivityScenario.launch(TestEditorActivity::class.java).use { scenario ->
             // Wait until TestEditorActivity has window focus and EditText holds input focus.
             // If a headless-emulator system dialog/keyguard steals focus, dismiss it via shell
@@ -196,7 +215,7 @@ class FixPopEmulatorStressTest {
             )
             for ((index, spec) in firstBatch.withIndex()) {
                 val (prefix, delimiter, aiOutput) = spec
-                mockWebServer.enqueue(geminiSuccessResponse(aiOutput))
+                responseQueue.add(geminiSuccessResponse(aiOutput))
                 if (index == 0) {
                     // Append Space to the already-typed "hello wrld ?human"
                     appendEditorText(scenario, delimiter)
@@ -231,19 +250,15 @@ class FixPopEmulatorStressTest {
             awaitReplacement(scenario, "", "Cycle 10 ?redo after ?cut")
 
             // ── 5. Cycle 11: Transient HTTP 503 -> automatic retry -> succeeds! ──
-            mockWebServer.enqueue(MockResponse().setResponseCode(503).setBody("""{"error":{"message":"Temporarily overloaded"}}"""))
-            mockWebServer.enqueue(geminiSuccessResponse("Recovered after 503"))
+            responseQueue.add(MockResponse().setResponseCode(503).setBody("""{"error":{"message":"Temporarily overloaded"}}"""))
+            responseQueue.add(geminiSuccessResponse("Recovered after 503"))
             setEditorText(scenario, "retry test ?fix ")
             awaitReplacement(scenario, "Recovered after 503", "Cycle 11 HTTP 503 recovery")
 
-            // ── 6. Cycle 12: Server timeout across all 3 attempts -> NET_RESET + releases lock ──
-            repeat(3) {
-                mockWebServer.enqueue(
-                    MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE)
-                )
-            }
+            // ── 6. Cycle 12: Server timeout across retries/fallbacks -> NET_RESET + releases lock ──
+            // Dispatcher returns NO_RESPONSE for every request carrying "will time out".
             setEditorText(scenario, "will time out ?fix ")
-            waitUntil(timeoutMs = 15_000L, description = "Cycle 12 timeout completes and releases isReplacing") {
+            waitUntil(timeoutMs = 20_000L, description = "Cycle 12 timeout completes and releases isReplacing") {
                 val svc = TextReplaceService.instance
                 val snap = ServiceDiagnostics.snapshot()
                 svc != null && !svc.isReplacingForTesting() &&
@@ -259,7 +274,7 @@ class FixPopEmulatorStressTest {
             postRecoveryTriggers.forEachIndexed { idx, trigger ->
                 val cycleNum = 13 + idx
                 val expected = "Post-recovery #$cycleNum via $trigger"
-                mockWebServer.enqueue(geminiSuccessResponse(expected))
+                responseQueue.add(geminiSuccessResponse(expected))
                 setEditorText(scenario, "message $cycleNum $trigger ")
                 awaitReplacement(scenario, expected, "Cycle #$cycleNum ($trigger)")
             }
@@ -293,8 +308,18 @@ class FixPopEmulatorStressTest {
             assertTrue("Expected at least 16 successful AI cycles, got ${health.successCount}", health.successCount >= 16)
             assertTrue("Expected at least 1 NET_RESET, got ${health.netResetCount}", health.netResetCount >= 1)
             assertTrue(
-                "Default Lite model quota counter must track requests",
-                testQuotaTracker.getModelQuota(ModelCatalog.DEFAULT_GEMINI_MODEL).todayCount >= 16
+                "Default Lite model quota counter must track initial requests",
+                testQuotaTracker.getModelQuota(ModelCatalog.DEFAULT_GEMINI_MODEL).todayCount >= 6
+            )
+            val totalTrackedRequests = testQuotaTracker.snapshot().values.sumOf { it.todayCount }
+            val totalTrackedSuccesses = testQuotaTracker.snapshot().values.sumOf { it.successCount }
+            assertTrue(
+                "Quota tracker must record all requests across adaptive Auto models (>= 16), got $totalTrackedRequests",
+                totalTrackedRequests >= 16
+            )
+            assertTrue(
+                "Quota tracker must record all honest successes across adaptive Auto models (>= 16), got $totalTrackedSuccesses",
+                totalTrackedSuccesses >= 16
             )
         }
     }
