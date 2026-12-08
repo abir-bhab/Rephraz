@@ -2,23 +2,121 @@
 package com.abirhasanakib.fixpop.engine
 
 import com.abirhasanakib.fixpop.data.secure.KeyManager.Provider
+import org.json.JSONArray
 import org.json.JSONObject
+import java.time.Instant
 
 /**
- * Speed/quality tier controlling which model class is used in Auto mode
- * and whether Gemini thinking is disabled for low latency.
+ * Speed/quality tier controlling thinking depth on the chosen model (pinned or Auto).
  */
 enum class SpeedMode(val displayName: String, val subtitle: String) {
-    FAST("Fast", "Lite-class, thinking off"),
-    BALANCED("Balanced", "Flash-class, thinking off"),
-    QUALITY("Quality", "Strongest available");
+    FAST("Fast", "Quickest replies, minimal thinking"),
+    BALANCED("Balanced", "Light reasoning, quick replies"),
+    QUALITY("Quality", "Deepest reasoning for best results");
 
     val thinkingOff: Boolean
         get() = this == FAST || this == BALANCED
 
     companion object {
         fun fromName(name: String?): SpeedMode =
-            entries.find { it.name.equals(name, ignoreCase = true) } ?: FAST
+            entries.find { it.name.equals(name?.trim(), ignoreCase = true) } ?: FAST
+    }
+}
+
+/**
+ * Defensive JSON value extractors shared across persisted engine state stores (Item 0).
+ *
+ * Defends against Android libcore's `org.json.JSONObject.optString` returning literal `"null"`
+ * for JSON `null`, `optInt` returning `0` on malformed strings, and out-of-range epoch timestamps
+ * throwing `DateTimeException` in `Instant.ofEpochMilli`.
+ */
+internal object SafeJson {
+    private const val ONE_YEAR_MS = 365L * 24L * 60L * 60L * 1000L
+
+    fun optCleanString(obj: JSONObject, key: String): String? {
+        if (!obj.has(key) || obj.isNull(key)) return null
+        val raw = obj.opt(key)
+        if (raw == null || raw === JSONObject.NULL || raw !is String) return null
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty() || trimmed.equals("null", ignoreCase = true)) return null
+        return trimmed
+    }
+
+    fun optCleanString(arr: JSONArray, index: Int): String? {
+        if (index < 0 || index >= arr.length() || arr.isNull(index)) return null
+        val raw = arr.opt(index)
+        if (raw == null || raw === JSONObject.NULL || raw !is String) return null
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty() || trimmed.equals("null", ignoreCase = true)) return null
+        return trimmed
+    }
+
+    fun optStringOrEmpty(obj: JSONObject, key: String): String {
+        if (!obj.has(key) || obj.isNull(key)) return ""
+        val raw = obj.opt(key)
+        if (raw == null || raw === JSONObject.NULL || raw !is String) return ""
+        return if (raw.trim().equals("null", ignoreCase = true)) "" else raw
+    }
+
+    fun optNonNegativeIntOrNull(obj: JSONObject, key: String): Int? {
+        if (!obj.has(key) || obj.isNull(key)) return null
+        val raw = obj.opt(key) ?: return null
+        if (raw === JSONObject.NULL) return null
+        val value: Int? = when (raw) {
+            is Int -> raw
+            is Long -> if (raw in 0L..Int.MAX_VALUE.toLong()) raw.toInt() else null
+            is Number -> {
+                val d = raw.toDouble()
+                if (d.isFinite() && d >= 0.0 && d <= Int.MAX_VALUE.toDouble() && d == Math.floor(d)) {
+                    d.toInt()
+                } else {
+                    null
+                }
+            }
+            is String -> raw.trim().toIntOrNull()
+            else -> null
+        }
+        return value?.takeIf { it >= 0 }
+    }
+
+    fun optPositiveIntOrNull(obj: JSONObject, key: String): Int? =
+        optNonNegativeIntOrNull(obj, key)?.takeIf { it > 0 }
+
+    fun optNonNegativeDoubleOrNull(obj: JSONObject, key: String): Double? {
+        if (!obj.has(key) || obj.isNull(key)) return null
+        val raw = obj.opt(key) ?: return null
+        if (raw === JSONObject.NULL) return null
+        val value: Double? = when (raw) {
+            is Number -> raw.toDouble()
+            is String -> raw.trim().toDoubleOrNull()
+            else -> null
+        }
+        return value?.takeIf { it.isFinite() && it >= 0.0 }
+    }
+
+    fun optSaneEpochMs(
+        obj: JSONObject,
+        key: String,
+        nowMs: Long = System.currentTimeMillis(),
+        maxFutureMs: Long = ONE_YEAR_MS
+    ): Long? {
+        if (!obj.has(key) || obj.isNull(key)) return null
+        val raw = obj.opt(key) ?: return null
+        if (raw === JSONObject.NULL) return null
+        val value: Long? = when (raw) {
+            is Long -> raw
+            is Int -> raw.toLong()
+            is Number -> {
+                val d = raw.toDouble()
+                if (d.isFinite() && d > 0.0 && d <= Long.MAX_VALUE.toDouble()) d.toLong() else null
+            }
+            is String -> raw.trim().toLongOrNull()
+            else -> null
+        }
+        if (value == null || value <= 0L) return null
+        val maxAllowed = if (nowMs > Long.MAX_VALUE - maxFutureMs) Long.MAX_VALUE else nowMs + maxFutureMs
+        if (value > maxAllowed) return null
+        return if (runCatching { Instant.ofEpochMilli(value) }.isSuccess) value else null
     }
 }
 
@@ -251,6 +349,78 @@ object ModelCatalog {
     private val PRO_TOKEN_REGEX = Regex("""(?:^|[-_/.])pro(?:$|[-_/.])""")
     private val ULTRA_TOKEN_REGEX = Regex("""(?:^|[-_/.])ultra(?:$|[-_/.])""")
 
+    private val NON_TEXT_SUBSTRINGS = listOf(
+        "orpheus",
+        "canopylabs",
+        "whisper",
+        "playai",
+        "kokoro",
+        "transcrib",
+        "speech",
+        "audio",
+        "imagen",
+        "dall-e",
+        "embedding",
+        "moderation",
+        "rerank",
+        "lyria",
+        "music",
+        "realtime",
+        "live-",
+        "native-audio",
+        "image-generation",
+        "vision",
+        "video",
+        "voice",
+        "robotics",
+        "computer-use",
+        "dialog",
+        "guard",
+        "text-to-speech",
+        "speech-to-text"
+    )
+
+    private val NON_TEXT_TOKEN_REGEX = Regex("""(?:^|[-_/.])(tts|stt|bark|veo|aqa|live)(?:$|[-_/.])""")
+
+    /**
+     * Map [speedMode] to the Gemini 3 `thinkingConfig.thinkingLevel` string for [modelId] (Items 1 & 2).
+     *
+     * - Gemini 3 Pro models: FAST -> `"low"`, BALANCED -> `"medium"`, QUALITY -> `"high"`.
+     * - Other Gemini 3 models (Flash / Flash-Lite / etc.): FAST -> `"minimal"`, BALANCED -> `"low"`, QUALITY -> `"high"`.
+     */
+    fun gemini3ThinkingLevel(speedMode: SpeedMode, modelId: String): String {
+        val normalized = normalizeModelId(modelId).lowercase()
+        val isPro = PRO_TOKEN_REGEX.containsMatchIn(normalized)
+        return if (isPro) {
+            when (speedMode) {
+                SpeedMode.FAST -> "low"
+                SpeedMode.BALANCED -> "medium"
+                SpeedMode.QUALITY -> "high"
+            }
+        } else {
+            when (speedMode) {
+                SpeedMode.FAST -> "minimal"
+                SpeedMode.BALANCED -> "low"
+                SpeedMode.QUALITY -> "high"
+            }
+        }
+    }
+
+    /**
+     * Returns true iff [modelId] is eligible for text-generation commands on [provider] (Items 0 & 12).
+     * Excludes blank/`"null"` IDs and speech, TTS, STT, audio, transcription, voice, image, video,
+     * embedding, moderation, rerank, vision-only, realtime/live, and AQA models across all providers.
+     */
+    @Suppress("UNUSED_PARAMETER")
+    fun isTextGenerationModel(modelId: String, provider: Provider): Boolean {
+        val id = normalizeModelId(modelId)
+        if (id.isEmpty() || id.equals("null", ignoreCase = true)) return false
+        val lower = id.lowercase()
+        if (NON_TEXT_SUBSTRINGS.any { it in lower }) return false
+        if (NON_TEXT_TOKEN_REGEX.containsMatchIn(lower)) return false
+        return true
+    }
+
     fun classifyModel(
         rawId: String,
         provider: Provider,
@@ -282,34 +452,28 @@ object ModelCatalog {
 
     /**
      * Parse Google's `GET /v1beta/models` response into usable text-generation [ModelDescriptor]s.
-     * Excludes non-text / embedding / media-only models.
+     * Excludes non-text / embedding / media-only / speech models.
      */
     fun parseGoogleModelsResponse(responseBody: String): List<ModelDescriptor> {
         val json = runCatching { JSONObject(responseBody) }.getOrNull() ?: return emptyList()
         val modelsArray = json.optJSONArray("models") ?: return emptyList()
-        val excludedSubstrings = listOf(
-            "embedding", "aqa", "imagen", "veo", "tts", "audio",
-            "speech", "vision", "robotics", "computer-use", "dialog",
-            "live", "native-audio", "image-generation"
-        )
 
         val result = mutableListOf<ModelDescriptor>()
         val seen = HashSet<String>()
         for (i in 0 until modelsArray.length()) {
             val obj = modelsArray.optJSONObject(i) ?: continue
-            val rawName = obj.optString("name", "").trim()
-            if (rawName.isEmpty()) continue
+            val rawName = SafeJson.optCleanString(obj, "name") ?: continue
             val id = normalizeModelId(rawName)
             val lower = id.lowercase()
 
             if (!lower.startsWith("gemini-") && !lower.startsWith("gemma-")) continue
-            if (excludedSubstrings.any { it in lower }) continue
+            if (!isTextGenerationModel(id, Provider.GEMINI)) continue
 
             val methods = obj.optJSONArray("supportedGenerationMethods")
             var supportsGenerate = false
             if (methods != null) {
                 for (j in 0 until methods.length()) {
-                    if (methods.optString(j) == "generateContent") {
+                    if (SafeJson.optCleanString(methods, j) == "generateContent") {
                         supportsGenerate = true
                         break
                     }
@@ -318,7 +482,7 @@ object ModelCatalog {
             if (!supportsGenerate) continue
 
             if (seen.add(id)) {
-                val displayName = obj.optString("displayName", id).ifBlank { id }
+                val displayName = SafeJson.optCleanString(obj, "displayName") ?: id
                 result.add(classifyModel(id, Provider.GEMINI, displayName))
             }
         }
@@ -327,24 +491,129 @@ object ModelCatalog {
 
     /**
      * Parse OpenAI-compatible `GET /models` response (used by Groq and OpenAI/Ollama).
+     * Filters out speech, TTS/STT, transcription, audio, image, video, embedding, moderation, and rerank models.
      */
     fun parseOpenAiModelsResponse(responseBody: String, provider: Provider): List<ModelDescriptor> {
         val json = runCatching { JSONObject(responseBody) }.getOrNull() ?: return emptyList()
         val dataArray = json.optJSONArray("data") ?: return emptyList()
-        val excluded = listOf("whisper", "tts", "dall-e", "embedding", "moderation", "guard", "audio")
         val result = mutableListOf<ModelDescriptor>()
         val seen = HashSet<String>()
         for (i in 0 until dataArray.length()) {
             val obj = dataArray.optJSONObject(i) ?: continue
-            val id = obj.optString("id", "").trim()
-            if (id.isEmpty()) continue
-            val lower = id.lowercase()
-            if (excluded.any { it in lower }) continue
+            val rawId = SafeJson.optCleanString(obj, "id") ?: continue
+            val id = normalizeModelId(rawId)
+            if (!isTextGenerationModel(id, provider)) continue
             if (seen.add(id)) {
                 result.add(classifyModel(id, provider, id))
             }
         }
         return result
+    }
+
+    /**
+     * Adaptively rank the install's available models for Auto mode (Item 9).
+     *
+     * Rules:
+     * - Excludes non-text models ([isTextGenerationModel]) and per-key 404-unavailable models.
+     * - Deduplicates by normalized model ID, preserving the install's catalog order.
+     * - Ranks healthy, quota-available models ahead of degraded/failing, exhausted, or unproven
+     *   zero-free-tier models.
+     * - Among healthy quota-available models, ranks by observed reliability (smoothed success rate),
+     *   remaining quota pressure (only demoting models running low < 20% remaining to avoid ping-pong),
+     *   and observed speed (lower EWMA latency).
+     * - With no runtime telemetry yet, falls back cleanly to the install's catalog order (no hardcoded hero).
+     */
+    fun rankAutoModels(
+        models: List<ModelDescriptor>,
+        quotaTracker: QuotaTracker? = null,
+        unavailableModels: Set<String> = emptySet(),
+        keyFingerprint: String? = null
+    ): List<ModelDescriptor> {
+        if (models.isEmpty()) return emptyList()
+        val normalizedUnavailable = if (unavailableModels.isEmpty()) {
+            emptySet()
+        } else {
+            unavailableModels.map { normalizeModelId(it) }.filter { it.isNotEmpty() }.toSet()
+        }
+
+        val deduped = mutableListOf<IndexedValue<ModelDescriptor>>()
+        val seen = HashSet<String>()
+        for ((idx, desc) in models.withIndex()) {
+            val normId = normalizeModelId(desc.id)
+            if (!isTextGenerationModel(normId, desc.provider)) continue
+            if (normId in normalizedUnavailable) continue
+            if (seen.add(normId)) {
+                val cleanDesc = if (desc.id == normId) desc else desc.copy(id = normId)
+                deduped.add(IndexedValue(idx, cleanDesc))
+            }
+        }
+        if (deduped.isEmpty()) return emptyList()
+
+        data class RankedEntry(
+            val catalogIndex: Int,
+            val descriptor: ModelDescriptor,
+            val tier: Int,
+            val score: Double
+        )
+
+        val scored = deduped.map { (catalogIdx, desc) ->
+            val quota = quotaTracker?.getModelQuota(desc.id)
+            val health = quotaTracker?.getModelHealth(desc.id, keyFingerprint)
+            val isExhausted = quota?.isExhausted == true
+            val totalSuccesses = health?.totalSuccesses ?: 0
+            val totalFailures = health?.totalFailures ?: 0
+            val consecutiveFailures = health?.consecutiveFailures ?: 0
+            val effectiveDailyLimit = desc.dailyFreeLimit ?: quota?.dailyLimit
+            val isZeroQuotaUnproven = effectiveDailyLimit == 0 && totalSuccesses == 0
+
+            val tier = when {
+                isExhausted || isZeroQuotaUnproven -> 3
+                consecutiveFailures >= 3 -> 2
+                consecutiveFailures > 0 -> 1
+                else -> 0
+            }
+
+            // Smoothed reliability: neutral prior 0.80 when untested; proven reliable > untested > flaky
+            val reliabilityScore = (totalSuccesses + 2.0) / (totalSuccesses + totalFailures + 2.5)
+
+            // Quota score: full 1.0 when unknown or >= 20% remaining (prevents single-request ping-pong);
+            // scales smoothly toward 0.0 when running low (< 20% remaining).
+            val quotaScore = when {
+                isExhausted -> 0.0
+                effectiveDailyLimit == null -> 1.0
+                effectiveDailyLimit <= 0 -> 0.0
+                else -> {
+                    val used = quota?.todayCount ?: 0
+                    val remainingRatio = (effectiveDailyLimit - used).coerceAtLeast(0).toDouble() /
+                        effectiveDailyLimit.toDouble()
+                    if (remainingRatio >= 0.20) 1.0 else (remainingRatio / 0.20)
+                }
+            }
+
+            // Speed score: neutral 0.50 when no latency measured; faster EWMA latency scores higher.
+            val ewmaMs = health?.ewmaLatencyMs ?: 0.0
+            val speedScore = if (ewmaMs <= 0.0) {
+                0.50
+            } else {
+                1.0 / (1.0 + ewmaMs / 2000.0)
+            }
+
+            val compositeScore = (0.55 * reliabilityScore) + (0.25 * quotaScore) + (0.20 * speedScore)
+            RankedEntry(
+                catalogIndex = catalogIdx,
+                descriptor = desc,
+                tier = tier,
+                score = compositeScore
+            )
+        }
+
+        return scored
+            .sortedWith(
+                compareBy<RankedEntry> { it.tier }
+                    .thenByDescending { it.score }
+                    .thenBy { it.catalogIndex }
+            )
+            .map { it.descriptor }
     }
 
     /**

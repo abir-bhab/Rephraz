@@ -299,14 +299,20 @@ class QuotaTrackerAndCatalogTest {
         assertFalse(autoPlan.candidates.first { it.modelId == "gemini-3.5-flash" }.thinkingOff)
         assertFalse(autoPlan.candidates.first { it.modelId == "gemma-3-27b-it" }.thinkingOff)
 
-        // Pinned mode keeps pinned model even when unavailable so client surfaces plain-language error
+        // Pinned mode keeps pinned model FIRST (pinned=true) and appends ranked Auto fallbacks behind it (Item 3)
         prefs.setPinnedModel(Provider.GEMINI, "gemini-3.5-flash-lite")
         val pinnedPlan = prefs.resolvePlan(
             provider = Provider.GEMINI,
             unavailableModels = setOf("gemini-3.5-flash-lite")
         )
         assertTrue(pinnedPlan.isPinned)
-        assertEquals(listOf("gemini-3.5-flash-lite"), pinnedPlan.candidates.map { it.modelId })
+        assertEquals("gemini-3.5-flash-lite", pinnedPlan.primaryModelId)
+        assertEquals(
+            listOf("gemini-3.5-flash-lite", "gemini-2.5-flash-lite", "gemini-3.5-flash", "gemma-3-27b-it"),
+            pinnedPlan.candidates.map { it.modelId }
+        )
+        assertTrue(pinnedPlan.candidates.first().pinned)
+        assertTrue(pinnedPlan.candidates.drop(1).all { !it.pinned })
         assertFalse(pinnedPlan.candidates.first().thinkingOff)
 
         // updateFetchedModels drops models marked unavailable
@@ -324,6 +330,251 @@ class QuotaTrackerAndCatalogTest {
             listOf("gemini-3.5-flash", "gemini-3.8-flash"),
             prefs.getAvailableModels(Provider.GEMINI).map { it.id }
         )
+    }
+
+    @Test
+    fun items1And2_gemini3ThinkingLevelAndSpeedModeCarriedWithoutClassSwitching() {
+        // Pro vs Flash/Flash-Lite thinkingLevel mappings across all 3 speed modes
+        assertEquals("low", ModelCatalog.gemini3ThinkingLevel(SpeedMode.FAST, "gemini-3.5-pro"))
+        assertEquals("medium", ModelCatalog.gemini3ThinkingLevel(SpeedMode.BALANCED, "gemini-3.5-pro"))
+        assertEquals("high", ModelCatalog.gemini3ThinkingLevel(SpeedMode.QUALITY, "gemini-3.5-pro"))
+        assertEquals("minimal", ModelCatalog.gemini3ThinkingLevel(SpeedMode.FAST, "gemini-3.5-flash-lite"))
+        assertEquals("low", ModelCatalog.gemini3ThinkingLevel(SpeedMode.BALANCED, "gemini-3.5-flash-lite"))
+        assertEquals("high", ModelCatalog.gemini3ThinkingLevel(SpeedMode.QUALITY, "gemini-3.5-flash-lite"))
+        assertEquals("minimal", ModelCatalog.gemini3ThinkingLevel(SpeedMode.FAST, "gemini-3.5-flash"))
+        assertEquals("low", ModelCatalog.gemini3ThinkingLevel(SpeedMode.BALANCED, "gemini-3.5-flash"))
+        assertEquals("high", ModelCatalog.gemini3ThinkingLevel(SpeedMode.QUALITY, "gemini-3.5-flash"))
+
+        // Auto mode does NOT switch model class to simulate speed modes; every candidate carries active speedMode
+        val prefs = ModelPreferences.createForTesting(speedMode = SpeedMode.FAST)
+        val fastPlan = prefs.resolvePlan(Provider.GEMINI)
+        prefs.setSpeedMode(SpeedMode.BALANCED)
+        val balancedPlan = prefs.resolvePlan(Provider.GEMINI)
+        prefs.setSpeedMode(SpeedMode.QUALITY)
+        val qualityPlan = prefs.resolvePlan(Provider.GEMINI)
+
+        assertEquals(fastPlan.primaryModelId, balancedPlan.primaryModelId)
+        assertEquals(fastPlan.primaryModelId, qualityPlan.primaryModelId)
+        assertTrue(fastPlan.candidates.all { it.speedMode == SpeedMode.FAST })
+        assertTrue(balancedPlan.candidates.all { it.speedMode == SpeedMode.BALANCED })
+        assertTrue(qualityPlan.candidates.all { it.speedMode == SpeedMode.QUALITY })
+
+        // Pinned mode ALSO carries active speedMode (modes are NOT disabled when pinned)
+        prefs.setPinnedModel(Provider.GEMINI, "gemini-2.5-flash")
+        prefs.setSpeedMode(SpeedMode.FAST)
+        val pinnedFast = prefs.resolvePlan(Provider.GEMINI)
+        assertEquals(SpeedMode.FAST, pinnedFast.candidates.first().speedMode)
+        assertTrue(pinnedFast.candidates.first().thinkingOff)
+
+        prefs.setSpeedMode(SpeedMode.QUALITY)
+        val pinnedQuality = prefs.resolvePlan(Provider.GEMINI)
+        assertEquals(SpeedMode.QUALITY, pinnedQuality.candidates.first().speedMode)
+        assertFalse("Gemini 2.5 QUALITY must omit thinkingBudget (thinkingOff=false)", pinnedQuality.candidates.first().thinkingOff)
+    }
+
+    @Test
+    fun item9_autoModelNeverShortcutsToPin_andRanksAdaptivelyByReliabilitySpeedAndQuota() {
+        val pool = listOf(
+            ModelCatalog.classifyModel("alpha-text-model", Provider.OPENAI),
+            ModelCatalog.classifyModel("beta-text-model", Provider.OPENAI),
+            ModelCatalog.classifyModel("gamma-text-model", Provider.OPENAI)
+        )
+        val tracker = QuotaTracker.createForTesting()
+        val prefs = ModelPreferences.createForTesting(
+            pinnedModels = mapOf(Provider.OPENAI to "gamma-text-model"),
+            fetchedModels = mapOf(Provider.OPENAI to pool)
+        )
+
+        // Cold start: preserves install's catalog order and NEVER returns pinned model shortcut
+        assertEquals("alpha-text-model", prefs.getAutoModel(Provider.OPENAI, tracker))
+        assertEquals("gamma-text-model", prefs.getEffectiveModel(Provider.OPENAI, tracker))
+
+        // Speed adaptation: both healthy, beta is much faster -> beta wins
+        repeat(3) { tracker.recordSuccess("alpha-text-model", latencyMs = 4500L) }
+        repeat(3) { tracker.recordSuccess("beta-text-model", latencyMs = 350L) }
+        assertEquals("beta-text-model", prefs.getAutoModel(Provider.OPENAI, tracker))
+
+        // Consecutive failure demotes beta -> healthy alpha wins
+        tracker.recordFailure("beta-text-model", ModelFailureKind.SERVER_BUSY)
+        assertEquals("alpha-text-model", prefs.getAutoModel(Provider.OPENAI, tracker))
+
+        // Exhaustion demotes alpha -> healthy gamma wins
+        tracker.markExhausted("alpha-text-model")
+        assertEquals("gamma-text-model", prefs.getAutoModel(Provider.OPENAI, tracker))
+
+        // 404 unavailable excludes gamma -> remaining healthy/degraded model selected
+        val after404 = prefs.getAutoModel(Provider.OPENAI, tracker, unavailableModels = setOf("gamma-text-model"))
+        assertEquals("beta-text-model", after404)
+    }
+
+    @Test
+    fun item9_item12_healthStatsAndAutoRankingAreIsolatedPerKeyFingerprint() {
+        val fpA = com.abirhasanakib.fixpop.data.secure.KeyManager.keyFingerprint("test-gemini-key-A-1111")
+        val fpB = com.abirhasanakib.fixpop.data.secure.KeyManager.keyFingerprint("test-gemini-key-B-2222")
+        val tracker = QuotaTracker.createForTesting()
+        val prefs = ModelPreferences.createForTesting(speedMode = SpeedMode.FAST)
+
+        // Under key A: 3.5-flash-lite fails (404), gemma-3-27b-it succeeds twice
+        tracker.markUnavailableForKey(fpA, "gemini-3.5-flash-lite")
+        tracker.recordFailure("gemini-3.5-flash-lite", ModelFailureKind.MODEL_GONE, keyFingerprint = fpA)
+        tracker.recordSuccess("gemma-3-27b-it", latencyMs = 450L, keyFingerprint = fpA)
+        tracker.recordSuccess("gemma-3-27b-it", latencyMs = 420L, keyFingerprint = fpA)
+
+        // Key A sees gemma-3-27b-it ranked #1 (proven healthy + fast)
+        val unavailA = tracker.getUnavailableModelsForKey(fpA)
+        assertEquals("gemma-3-27b-it", prefs.getAutoModel(Provider.GEMINI, tracker, unavailA, fpA))
+        assertEquals(1, tracker.getModelHealth("gemini-3.5-flash-lite", fpA).consecutiveFailures)
+        assertEquals(2, tracker.getModelHealth("gemma-3-27b-it", fpA).totalSuccesses)
+
+        // Key B starts completely fresh: 0 failures on 3.5-flash-lite, 0 successes on gemma -> picks 3.5-flash-lite!
+        val unavailB = tracker.getUnavailableModelsForKey(fpB)
+        assertEquals(0, tracker.getModelHealth("gemini-3.5-flash-lite", fpB).totalFailures)
+        assertEquals(0, tracker.getModelHealth("gemma-3-27b-it", fpB).totalSuccesses)
+        assertEquals(
+            "Key B must NOT inherit Key A's health stats or model preference",
+            "gemini-3.5-flash-lite",
+            prefs.getAutoModel(Provider.GEMINI, tracker, unavailB, fpB)
+        )
+        assertEquals(
+            "gemini-3.5-flash-lite",
+            prefs.resolvePlan(Provider.GEMINI, unavailableModels = unavailB, quotaTracker = tracker, keyFingerprint = fpB).primaryModelId
+        )
+
+        // Global bucket (keyFingerprint = null) also remains isolated from key A
+        assertEquals(0, tracker.getModelHealth("gemini-3.5-flash-lite").totalFailures)
+        assertEquals(0, tracker.getModelHealth("gemma-3-27b-it").totalSuccesses)
+    }
+
+    @Test
+    fun item10_triggerPrefixSanitizationAndPersistence() {
+        val prefs = ModelPreferences.createForTesting()
+        assertEquals("?", prefs.getTriggerPrefix())
+        assertEquals("?", prefs.triggerPrefixFlow.value)
+
+        assertEquals("!", prefs.setTriggerPrefix("!"))
+        assertEquals("!", prefs.getTriggerPrefix())
+        assertEquals("!", prefs.triggerPrefixFlow.value)
+
+        assertEquals("::", prefs.setTriggerPrefix(" :: "))
+        assertEquals("::", prefs.getTriggerPrefix())
+
+        // Invalid inputs rejected -> default "?"
+        assertEquals("?", prefs.setTriggerPrefix(""))
+        assertEquals("?", prefs.setTriggerPrefix("   "))
+        assertEquals("?", prefs.setTriggerPrefix("a"))
+        assertEquals("?", prefs.setTriggerPrefix("1"))
+        assertEquals("?", prefs.setTriggerPrefix("?a"))
+        assertEquals("?", prefs.setTriggerPrefix("???"))
+        assertEquals("?", prefs.setTriggerPrefix("null"))
+    }
+
+    @Test
+    fun item12_honestCountsTextModelFilterAndFailureReasonCaptions() {
+        var nowMs = ZonedDateTime.of(2026, 12, 8, 23, 59, 30, 0, pacific).toInstant().toEpochMilli()
+        val tracker = QuotaTracker.createForTesting(clockMs = { nowMs })
+
+        // Attempt fails -> todayCount=1, successCount=0, failedCount=1, lastFailureKind=UNSUPPORTED_MODEL_TYPE
+        tracker.recordRequest("canopylabs/orpheus-v1-english")
+        tracker.recordFailure("canopylabs/orpheus-v1-english", ModelFailureKind.UNSUPPORTED_MODEL_TYPE)
+        val failedInfo = tracker.getModelQuota("canopylabs/orpheus-v1-english")
+        assertEquals(1, failedInfo.todayCount)
+        assertEquals(0, failedInfo.successCount)
+        assertEquals(1, failedInfo.failedCount)
+        assertEquals(ModelFailureKind.UNSUPPORTED_MODEL_TYPE, failedInfo.lastFailureKind)
+
+        // Working model: 2 attempts, 1 failure then 1 success -> successCount=1, failedCount=1, lastFailureKind cleared
+        tracker.recordRequest("gemini-3.5-flash-lite")
+        tracker.recordFailure("gemini-3.5-flash-lite", ModelFailureKind.SERVER_BUSY)
+        tracker.recordRequest("gemini-3.5-flash-lite")
+        tracker.recordSuccess("gemini-3.5-flash-lite", latencyMs = 600L)
+        val workedInfo = tracker.getModelQuota("gemini-3.5-flash-lite")
+        assertEquals(2, workedInfo.todayCount)
+        assertEquals(1, workedInfo.successCount)
+        assertEquals(1, workedInfo.failedCount)
+        assertNull("Success must clear lastFailureKind", workedInfo.lastFailureKind)
+
+        // Pacific midnight resets daily counts & failure kinds
+        nowMs += 40_000L
+        val afterMidnight = tracker.getModelQuota("gemini-3.5-flash-lite")
+        assertEquals(0, afterMidnight.todayCount)
+        assertEquals(0, afterMidnight.successCount)
+        assertEquals(0, afterMidnight.failedCount)
+        assertNull(afterMidnight.lastFailureKind)
+
+        // Non-text models excluded across providers
+        val nonTextModels = listOf(
+            "canopylabs/orpheus-v1-english",
+            "whisper-large-v3-turbo",
+            "playai-tts",
+            "kokoro-82m",
+            "suno/bark-small",
+            "gemini-2.5-flash-preview-tts",
+            "stt-en-v1",
+            "audio-transcribe-001",
+            "speech-to-text-v2",
+            "imagen-3.0-generate-002",
+            "veo-2.0-generate-001",
+            "dall-e-3",
+            "text-embedding-3-small",
+            "omni-moderation-latest",
+            "cohere-rerank-v3",
+            "lyria-realtime-exp",
+            "music-gen-1",
+            "gpt-4o-realtime-preview",
+            "gemini-live-2.5-flash",
+            "gemini-2.5-flash-native-audio",
+            "aqa",
+            "",
+            "null"
+        )
+        for (modelId in nonTextModels) {
+            assertFalse("Must exclude non-text model: $modelId", ModelCatalog.isTextGenerationModel(modelId, Provider.GROQ))
+            assertFalse("Must exclude non-text model: $modelId", ModelCatalog.isTextGenerationModel(modelId, Provider.GEMINI))
+        }
+
+        // Valid text models accepted
+        val validTextModels = listOf(
+            "gemini-3.5-flash-lite",
+            "gemini-3.5-pro",
+            "gemma-3-27b-it",
+            "llama-3.1-8b-instant",
+            "llama-3.3-70b-versatile",
+            "gpt-4o-mini",
+            "qwen2.5:7b"
+        )
+        for (modelId in validTextModels) {
+            assertTrue("Must accept text model: $modelId", ModelCatalog.isTextGenerationModel(modelId, Provider.OPENAI))
+        }
+
+        // OpenAI parser filters out orpheus, playai, whisper, kokoro, and null IDs
+        val openAiJson = """
+            {
+              "data": [
+                {"id": "canopylabs/orpheus-v1-english"},
+                {"id": "playai-tts"},
+                {"id": "whisper-large-v3"},
+                {"id": null},
+                {"id": "llama-3.1-8b-instant"}
+              ]
+            }
+        """.trimIndent()
+        assertEquals(
+            listOf("llama-3.1-8b-instant"),
+            ModelCatalog.parseOpenAiModelsResponse(openAiJson, Provider.GROQ).map { it.id }
+        )
+
+        // Plain-language failure reason captions for every ModelFailureKind
+        assertEquals("Can't process text (wrong model type)", UserMessages.failureReasonCaption(ModelFailureKind.UNSUPPORTED_MODEL_TYPE, ""))
+        assertEquals("Model gone (404)", UserMessages.failureReasonCaption(ModelFailureKind.MODEL_GONE, ""))
+        assertEquals("Quota over · resets ~2:00 PM", UserMessages.failureReasonCaption(ModelFailureKind.QUOTA_OVER, "2:00 PM"))
+        assertEquals("Server busy (503 / timeout)", UserMessages.failureReasonCaption(ModelFailureKind.SERVER_BUSY, ""))
+        assertEquals("Can't reach the server", UserMessages.failureReasonCaption(ModelFailureKind.SERVER_UNREACHABLE, ""))
+        assertTrue(UserMessages.failureReasonCaption(ModelFailureKind.RATE_LIMITED, "").isNotBlank())
+        assertTrue(UserMessages.failureReasonCaption(ModelFailureKind.AUTH_ERROR, "").isNotBlank())
+        assertTrue(UserMessages.failureReasonCaption(ModelFailureKind.OTHER, "").isNotBlank())
+        assertEquals("Already looks good — nothing to change", UserMessages.ALREADY_LOOKS_GOOD)
+        assertEquals("Auto-switched · pinned model unavailable", UserMessages.PINNED_FALLBACK_CAPTION)
+        assertEquals("Type some text before ?fix first.", UserMessages.emptyTriggerPayload("?fix"))
     }
 
     @Test

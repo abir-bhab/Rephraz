@@ -130,4 +130,37 @@ class DatabaseSeederRestoreTest {
         assertEquals(0, secondRestore)
         assertEquals(5, dao.count())
     }
+
+    @Test
+    fun item10_snippetRepositoryMigrateTriggerPrefix_updatesAtomicallyAndAvoidsCollisions() = runTest {
+        val dao = FakeSnippetDao(
+            initial = listOf(
+                SnippetEntity(id = 1L, trigger = "?fix", body = "Fix grammar.", label = "Fix", isAi = true),
+                SnippetEntity(id = 2L, trigger = "?sig", body = "Best, Akib", label = "Sig", isAi = false),
+                SnippetEntity(id = 3L, trigger = "!dup", body = "Already bang", label = "Dup", isAi = false),
+                SnippetEntity(id = 4L, trigger = "?dup", body = "Colliding question", label = "DupQ", isAi = false),
+                SnippetEntity(id = 5L, trigger = "/other", body = "Unrelated slash", label = "Other", isAi = false)
+            )
+        )
+        val repo = com.abirhasanakib.fixpop.data.local.repository.SnippetRepository(dao)
+
+        val migrated = repo.migrateTriggerPrefix("?", "!")
+        assertEquals("Should migrate ?fix and ?sig while skipping colliding ?dup and unrelated /other", 2, migrated)
+        assertNotNull(dao.findByTrigger("!fix"))
+        assertNotNull(dao.findByTrigger("!sig"))
+        assertEquals("Already bang", dao.findByTrigger("!dup")?.body)
+        assertNotNull("Colliding row stays intact instead of crashing", dao.findByTrigger("?dup"))
+        assertNotNull("Unrelated prefix row stays intact", dao.findByTrigger("/other"))
+
+        // DatabaseSeeder respects active prefix when restoring defaults
+        val seedJson = """
+            [
+              {"trigger": "?fix", "prompt": "Fix grammar.", "type": "AI"},
+              {"trigger": "?polish", "prompt": "Polish writing.", "type": "AI"}
+            ]
+        """.trimIndent()
+        val restored = DatabaseSeeder.restoreDefaultCommandsFromJson(seedJson, dao, activePrefix = "!")
+        assertEquals(1, restored)
+        assertNotNull(dao.findByTrigger("!polish"))
+    }
 }

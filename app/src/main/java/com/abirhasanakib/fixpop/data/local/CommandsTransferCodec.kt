@@ -2,6 +2,7 @@
 package com.abirhasanakib.fixpop.data.local
 
 import com.abirhasanakib.fixpop.data.local.entity.SnippetEntity
+import com.abirhasanakib.fixpop.engine.ModelPreferences
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -24,7 +25,7 @@ object CommandsTransferCodec {
 
     private val ALLOWED_ROOT_KEYS = setOf("app", "version", "commands")
     private val ALLOWED_ITEM_KEYS = setOf("trigger", "body", "label", "isAi")
-    private val VALID_TRIGGER_REGEX = Regex("^[?/][a-zA-Z0-9_:\\-]+$")
+    private val VALID_TRIGGER_BODY_REGEX = Regex("^[a-zA-Z0-9_:\\-]+$")
 
     sealed class ParseResult {
         data class Valid(val commands: List<SnippetEntity>) : ParseResult()
@@ -39,22 +40,37 @@ object CommandsTransferCodec {
     }
 
     /**
-     * Validate a trigger string for custom commands and snippets.
+     * Validate a trigger string for custom commands and snippets using [activePrefix] (default `"?"`).
      * Returns null when valid, or a plain-language error string when invalid.
      */
-    fun validateTrigger(rawTrigger: String): String? {
+    fun validateTrigger(
+        rawTrigger: String,
+        activePrefix: String = ModelPreferences.DEFAULT_TRIGGER_PREFIX
+    ): String? {
         val trigger = rawTrigger.trim()
         if (trigger.isEmpty()) return "Trigger is required"
-        if (!trigger.startsWith("?") && !trigger.startsWith("/")) {
-            return "Trigger must start with ? or /"
+        val prefix = ModelPreferences.sanitizeTriggerPrefix(activePrefix)
+            ?: ModelPreferences.DEFAULT_TRIGGER_PREFIX
+        val matchedPrefix = when {
+            trigger.startsWith(prefix) -> prefix
+            prefix == ModelPreferences.DEFAULT_TRIGGER_PREFIX && trigger.startsWith("/") -> "/"
+            else -> null
         }
-        if (trigger.length < 2) {
+        if (matchedPrefix == null) {
+            return if (prefix == ModelPreferences.DEFAULT_TRIGGER_PREFIX) {
+                "Trigger must start with ? or /"
+            } else {
+                "Trigger must start with $prefix"
+            }
+        }
+        val bodyPart = trigger.substring(matchedPrefix.length)
+        if (bodyPart.isEmpty()) {
             return "Trigger must have at least one character after the prefix"
         }
         if (trigger.contains(" ")) {
             return "Trigger must not contain spaces"
         }
-        if (!VALID_TRIGGER_REGEX.matches(trigger)) {
+        if (!VALID_TRIGGER_BODY_REGEX.matches(bodyPart)) {
             return "Trigger may only contain letters, numbers, _, :, -"
         }
         return null
@@ -88,11 +104,15 @@ object CommandsTransferCodec {
     }
 
     /**
-     * Strictly validate and parse a FixPop commands JSON document.
+     * Strictly validate and parse a FixPop commands JSON document, adapting legacy `?`-prefixed
+     * triggers to [activePrefix] when a non-default prefix is active.
      * Any malformed JSON, wrong format/version, unexpected/key fields, or invalid command row
      * returns [ParseResult.Invalid] with [INVALID_FILE_ERROR].
      */
-    fun parseImportJson(rawJson: String): ParseResult {
+    fun parseImportJson(
+        rawJson: String,
+        activePrefix: String = ModelPreferences.DEFAULT_TRIGGER_PREFIX
+    ): ParseResult {
         val trimmed = rawJson.trim()
         if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) {
             return ParseResult.Invalid(INVALID_FILE_ERROR)
@@ -122,6 +142,9 @@ object CommandsTransferCodec {
         val commandsArray = root.opt("commands") as? JSONArray
             ?: return ParseResult.Invalid(INVALID_FILE_ERROR)
 
+        val effectivePrefix = ModelPreferences.sanitizeTriggerPrefix(activePrefix)
+            ?: ModelPreferences.DEFAULT_TRIGGER_PREFIX
+
         val deduped = LinkedHashMap<String, SnippetEntity>()
         for (i in 0 until commandsArray.length()) {
             val obj = commandsArray.opt(i) as? JSONObject
@@ -136,9 +159,15 @@ object CommandsTransferCodec {
 
             val rawTrigger = obj.opt("trigger") as? String
                 ?: return ParseResult.Invalid(INVALID_FILE_ERROR)
-            val trigger = rawTrigger.trim()
-            if (validateTrigger(trigger) != null) {
-                return ParseResult.Invalid(INVALID_FILE_ERROR)
+            val parsedTrigger = rawTrigger.trim()
+            val normalizedTrigger = when {
+                validateTrigger(parsedTrigger, effectivePrefix) == null -> parsedTrigger
+                effectivePrefix != ModelPreferences.DEFAULT_TRIGGER_PREFIX &&
+                    validateTrigger(parsedTrigger, ModelPreferences.DEFAULT_TRIGGER_PREFIX) == null -> {
+                    val core = parsedTrigger.trimStart('?', '/')
+                    "$effectivePrefix$core"
+                }
+                else -> return ParseResult.Invalid(INVALID_FILE_ERROR)
             }
 
             val rawBody = obj.opt("body") as? String
@@ -157,9 +186,9 @@ object CommandsTransferCodec {
             val isAi = obj.opt("isAi") as? Boolean
                 ?: return ParseResult.Invalid(INVALID_FILE_ERROR)
 
-            val normalizedKey = trigger.lowercase()
+            val normalizedKey = normalizedTrigger.lowercase()
             deduped[normalizedKey] = SnippetEntity(
-                trigger = trigger,
+                trigger = normalizedTrigger,
                 body = body,
                 label = rawLabel.trim(),
                 isAi = isAi
@@ -177,9 +206,10 @@ object CommandsTransferCodec {
         rawJson: String,
         existingCommands: List<SnippetEntity>,
         onInsert: suspend (SnippetEntity) -> Unit,
-        onUpdate: suspend (SnippetEntity) -> Unit
+        onUpdate: suspend (SnippetEntity) -> Unit,
+        activePrefix: String = ModelPreferences.DEFAULT_TRIGGER_PREFIX
     ): ImportOutcome {
-        val parsed = parseImportJson(rawJson)
+        val parsed = parseImportJson(rawJson, activePrefix)
         if (parsed is ParseResult.Invalid) {
             return ImportOutcome.Invalid(parsed.errorMessage)
         }
