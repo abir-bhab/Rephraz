@@ -43,6 +43,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.abirhasanakib.fixpop.data.secure.KeyManager
 import com.abirhasanakib.fixpop.engine.KeyStatus
 import com.abirhasanakib.fixpop.engine.ModelFailureKind
 import com.abirhasanakib.fixpop.engine.ModelQuotaInfo
@@ -183,8 +184,7 @@ fun HomeScreen(
         // 3. Today's Limit Card (shown only when a key is configured)
         if (hasActiveKey) {
             item(key = "home_today_limit") {
-                val activeModelId = state.engineState.activeRuntimeModel
-                    .ifBlank { state.engineState.effectiveModel }
+                val activeModelId = state.engineState.effectiveModel
                 val activeQuota = state.effectiveModelQuota ?: ModelQuotaInfo(
                     modelId = activeModelId,
                     todayCount = 0,
@@ -203,7 +203,7 @@ fun HomeScreen(
                     quota = activeQuota,
                     otherModelQuotas = otherModelQuotas,
                     resetLabel = state.nextQuotaResetLabel,
-                    isPinnedFallbackActive = state.engineState.isPinnedFallbackActive,
+                    provider = state.engineState.activeProvider,
                     onSwitchModel = onNavigateToSettings
                 )
             }
@@ -417,7 +417,7 @@ private fun TodayLimitCard(
     quota: ModelQuotaInfo,
     otherModelQuotas: List<ModelQuotaInfo>,
     resetLabel: String,
-    isPinnedFallbackActive: Boolean,
+    provider: KeyManager.Provider,
     onSwitchModel: () -> Unit
 ) {
     val dailyLimit = quota.dailyLimit
@@ -425,7 +425,7 @@ private fun TodayLimitCard(
     val failedCount = quota.failedCount
     val hasOnlyFailures = successCount == 0 && failedCount > 0
     val isZeroFreeTier = dailyLimit == 0
-    // Item 12: never falsely show "Limit reached" for non-quota failures when dailyLimit is unknown
+    // Never falsely show "Limit reached" for non-quota failures when dailyLimit is unknown
     val isDailyQuotaExhausted = quota.isExhausted &&
         (quota.lastFailureKind == null || quota.lastFailureKind == ModelFailureKind.QUOTA_OVER)
     val isLimitReached = isDailyQuotaExhausted ||
@@ -459,11 +459,11 @@ private fun TodayLimitCard(
     }
 
     val failureCaption = when {
-        hasOnlyFailures -> UserMessages.failureReasonCaption(quota.lastFailureKind, resetLabel)
+        hasOnlyFailures -> UserMessages.failureReasonCaption(quota.lastFailureKind, resetLabel, provider)
         successCount > 0 && failedCount > 0 -> {
             val totalTried = successCount + failedCount
             val reason = quota.lastFailureKind?.let {
-                " · ${UserMessages.failureReasonCaption(it, resetLabel)}"
+                " · ${UserMessages.failureReasonCaption(it, resetLabel, provider)}"
             }.orEmpty()
             "$failedCount failed · $totalTried tried$reason"
         }
@@ -513,13 +513,6 @@ private fun TodayLimitCard(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
-                if (isPinnedFallbackActive) {
-                    Text(
-                        text = UserMessages.PINNED_FALLBACK_CAPTION,
-                        style = FixPopTextStyles.BodySm,
-                        color = FixPopColors.OnSurfaceMuted
-                    )
-                }
             }
 
             if (isLimitReached) {

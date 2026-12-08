@@ -161,7 +161,7 @@ class KeyManagerViewModel(
         val unavailable = unavailableModelsFor(provider, unavailableByKey)
         val cleanTextModels = modelsByProvider[provider].orEmpty()
             .filter { desc ->
-                ModelCatalog.isTextGenerationModel(desc.id, provider) &&
+                ModelCatalog.isTextGenerationModel(desc.id, provider, desc.displayName) &&
                     ModelCatalog.normalizeModelId(desc.id) !in unavailable
             }
             .distinctBy { it.id }
@@ -303,34 +303,16 @@ class KeyManagerViewModel(
         _toastMessage.value = "Speed: ${mode.displayName}"
     }
 
-    fun selectModel(provider: Provider, modelId: String?) {
-        modelPreferences.setPinnedModel(provider, modelId)
-        engineStateRepository?.clearPinnedFallback()
+    fun selectModel(provider: Provider, modelId: String) {
+        modelPreferences.setSelectedModel(provider, modelId)
         engineStateRepository?.refresh()
-        _toastMessage.value = if (modelId == null) {
-            "Model set to Auto (${autoModelFor(provider)})"
-        } else {
-            "Model set to $modelId"
-        }
-    }
-
-    fun autoModelFor(provider: Provider): String {
-        val activeKeyFp = keyManager.getActiveKeyFingerprint(provider)
-        return modelPreferences.getAutoModel(
-            provider = provider,
-            quotaTracker = quotaTracker,
-            unavailableModels = unavailableModelsFor(provider),
-            keyFingerprint = activeKeyFp
-        )
+        _toastMessage.value = "Model set to $modelId"
     }
 
     fun effectiveModelFor(provider: Provider): String {
-        val activeKeyFp = keyManager.getActiveKeyFingerprint(provider)
-        return modelPreferences.getEffectiveModel(
+        return modelPreferences.getSelectedModel(
             provider = provider,
-            quotaTracker = quotaTracker,
-            unavailableModels = unavailableModelsFor(provider),
-            keyFingerprint = activeKeyFp
+            openAiBaseUrl = keyManager.getOpenAiBaseUrl()
         )
     }
 

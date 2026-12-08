@@ -61,8 +61,10 @@ import com.abirhasanakib.fixpop.data.secure.KeyManager
 import com.abirhasanakib.fixpop.data.secure.KeyManager.Provider
 import com.abirhasanakib.fixpop.engine.ModelCatalog
 import com.abirhasanakib.fixpop.engine.ModelDescriptor
+import com.abirhasanakib.fixpop.engine.ModelFailureKind
 import com.abirhasanakib.fixpop.engine.ModelQuotaInfo
 import com.abirhasanakib.fixpop.engine.SpeedMode
+import com.abirhasanakib.fixpop.engine.UserMessages
 import com.abirhasanakib.fixpop.ui.components.BadgeTone
 import com.abirhasanakib.fixpop.ui.components.FixPopCard
 import com.abirhasanakib.fixpop.ui.components.FixPopDestructiveButton
@@ -127,22 +129,17 @@ fun SettingsScreen(
     var diagnosticsCopied by remember { mutableStateOf(false) }
     var localFeedback by remember { mutableStateOf<String?>(null) }
 
-    val pinnedModel = pinnedModels[activeProvider]
-    val visibleProviderModels = remember(activeProvider, availableModels, unavailableState, keysState) {
+    val visibleProviderModels = remember(activeProvider, availableModels, unavailableState, keysState, openAiBaseUrl) {
         viewModel.visibleAvailableModels(
             provider = activeProvider,
             modelsByProvider = availableModels,
             unavailableByKey = unavailableState
         )
     }
-    // Item 9: real Auto model (never returns pinnedModel by shortcut)
-    val autoModel = remember(activeProvider, speedMode, availableModels, unavailableState, quotaState, keysState, engineState) {
-        viewModel.autoModelFor(activeProvider, unavailableState)
+    val effectiveModel = remember(activeProvider, pinnedModels, availableModels, openAiBaseUrl, engineState) {
+        viewModel.effectiveModelFor(activeProvider)
     }
-    val effectiveModel = remember(activeProvider, speedMode, pinnedModels, availableModels, unavailableState, quotaState, keysState, engineState) {
-        viewModel.effectiveModelFor(activeProvider, unavailableState)
-    }
-    val filteredModels = remember(activeProvider, availableModels, unavailableState, keysState, modelSearchQuery) {
+    val filteredModels = remember(activeProvider, availableModels, unavailableState, keysState, openAiBaseUrl, modelSearchQuery) {
         viewModel.filteredAvailableModels(
             provider = activeProvider,
             modelsByProvider = availableModels,
@@ -275,27 +272,23 @@ fun SettingsScreen(
                                 )
                             }
 
-                            val primaryModelLabel = if (pinnedModel == null) {
-                                "Auto ($autoModel)"
-                            } else {
-                                pinnedModel
-                            }
                             val modelStatusDetail = buildActiveModelSubtitle(
-                                pinnedModel = pinnedModel,
+                                provider = activeProvider,
                                 totalModelsCount = visibleProviderModels.size,
                                 quotaInfo = activeModelQuota,
                                 isUnavailable = activeModelUnavailable
                             )
 
                             SelectorField(
-                                primaryText = primaryModelLabel,
+                                primaryText = effectiveModel,
                                 secondaryText = modelStatusDetail,
                                 monospacePrimary = true,
                                 statusBadge = when {
                                     activeModelUnavailable -> "Unavailable" to BadgeTone.DANGER
+                                    activeModelQuota?.lastFailureKind == ModelFailureKind.NO_CREDITS ->
+                                        "No credits" to BadgeTone.DANGER
                                     activeModelQuota?.isExhausted == true -> "Limit reached" to BadgeTone.WARNING
-                                    pinnedModel == null -> "Auto" to BadgeTone.MINT
-                                    else -> "Pinned" to BadgeTone.MINT
+                                    else -> "Selected" to BadgeTone.MINT
                                 },
                                 onClick = {
                                     viewModel.clearModelSearchQuery()
@@ -304,29 +297,8 @@ fun SettingsScreen(
                             )
                         }
 
-                        if (pinnedModel != null) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Text(
-                                    text = "Manually pinned for ${activeProvider.displayName}",
-                                    style = FixPopTextStyles.BodySm,
-                                    color = FixPopColors.OnSurfaceMuted,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                Spacer(modifier = Modifier.width(FixPopSpacing.GutterSm))
-                                FixPopSecondaryButton(
-                                    text = "Use Auto",
-                                    onClick = viewModel::useAutoModel,
-                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
-                                )
-                            }
-                        }
-
                         Text(
-                            text = "If a model hits its daily limit or goes offline, FixPop automatically falls back to a working model.",
+                            text = "FixPop always uses your selected model. Switch models here anytime if one hits its limit.",
                             style = FixPopTextStyles.BodySm,
                             color = FixPopColors.OnSurfaceMuted
                         )
@@ -334,7 +306,7 @@ fun SettingsScreen(
                 }
             }
 
-            // ── Writing / Speed Section (NO Writing Modes; applies to pinned or Auto model) ──
+            // ── Writing / Speed Section (NO Writing Modes; applies to the selected model) ──
             item(key = "writing_section") {
                 Column(verticalArrangement = Arrangement.spacedBy(FixPopSpacing.CardGap)) {
                     FixPopSectionHeader(title = "Writing")
@@ -658,8 +630,7 @@ fun SettingsScreen(
     if (showModelPickerDialog) {
         ModelPickerDialog(
             provider = activeProvider,
-            autoModel = autoModel,
-            pinnedModel = pinnedModel,
+            selectedModel = effectiveModel,
             totalModelsCount = visibleProviderModels.size,
             filteredModels = filteredModels,
             searchQuery = modelSearchQuery,
@@ -869,8 +840,7 @@ private fun ProviderPickerDialog(
 @Composable
 private fun ModelPickerDialog(
     provider: Provider,
-    autoModel: String,
-    pinnedModel: String?,
+    selectedModel: String,
     totalModelsCount: Int,
     filteredModels: List<ModelDescriptor>,
     searchQuery: String,
@@ -879,10 +849,11 @@ private fun ModelPickerDialog(
     isModelUnavailable: (String) -> Boolean,
     onSearchQueryChange: (String) -> Unit,
     onRefresh: () -> Unit,
-    onSelectModel: (String?) -> Unit,
+    onSelectModel: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
-    // Item 0: deduplicate model IDs before LazyColumn.items(key = { it.id })
+    val normalizedSelected = ModelCatalog.normalizeModelId(selectedModel)
+    // Deduplicate model IDs before LazyColumn.items(key = { it.id })
     val safeModels = remember(filteredModels) {
         filteredModels.distinctBy { it.id }
     }
@@ -957,7 +928,7 @@ private fun ModelPickerDialog(
                     placeholder = "Filter models…"
                 )
 
-                // Scrollable list of ALL text-generation models (zero cap)
+                // Scrollable list of ALL text-generation models (zero cap, no Auto row)
                 LazyColumn(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -965,20 +936,6 @@ private fun ModelPickerDialog(
                     verticalArrangement = Arrangement.spacedBy(FixPopSpacing.GutterSm),
                     contentPadding = PaddingValues(bottom = FixPopSpacing.GutterXs)
                 ) {
-                    if (searchQuery.isBlank()) {
-                        item(key = "auto_option") {
-                            val isAutoSelected = pinnedModel == null
-                            // Item 9: ALWAYS show real autoModel, NEVER the pinned model
-                            ModelOptionRow(
-                                title = "Auto ($autoModel)",
-                                subtitle = "Picks the best working model with automatic fallback",
-                                isSelected = isAutoSelected,
-                                badge = if (isAutoSelected) "Active" to BadgeTone.MINT else null,
-                                onClick = { onSelectModel(null) }
-                            )
-                        }
-                    }
-
                     if (safeModels.isEmpty()) {
                         item(key = "empty_models") {
                             Box(
@@ -1003,21 +960,12 @@ private fun ModelPickerDialog(
                             items = safeModels,
                             key = { it.id }
                         ) { model ->
-                            val isPinned = pinnedModel == model.id
-                            val isEffectiveInAuto = pinnedModel == null && autoModel == model.id
+                            val isSelected = ModelCatalog.normalizeModelId(model.id) == normalizedSelected
                             val unavailable = isModelUnavailable(model.id)
                             val quotaInfo = quotaState[ModelCatalog.normalizeModelId(model.id)]
 
-                            val subtitleParts = buildList {
-                                if (model.displayName.isNotBlank() &&
-                                    !model.displayName.equals(model.id, ignoreCase = true)
-                                ) {
-                                    add(model.displayName)
-                                }
-                                if (isEffectiveInAuto) {
-                                    add("Active in Auto")
-                                }
-                            }
+                            val subtitle = model.displayName
+                                .takeIf { it.isNotBlank() && !it.equals(model.id, ignoreCase = true) }
 
                             val statusBadge = resolveModelBadge(
                                 model = model,
@@ -1027,8 +975,8 @@ private fun ModelPickerDialog(
 
                             ModelOptionRow(
                                 title = model.id,
-                                subtitle = subtitleParts.joinToString(" · ").ifEmpty { null },
-                                isSelected = isPinned,
+                                subtitle = subtitle,
+                                isSelected = isSelected,
                                 badge = statusBadge,
                                 dimmed = unavailable,
                                 onClick = { onSelectModel(model.id) }
@@ -1277,7 +1225,7 @@ private fun ClearHistoryConfirmDialog(
 }
 
 private fun buildActiveModelSubtitle(
-    pinnedModel: String?,
+    provider: Provider,
     totalModelsCount: Int,
     quotaInfo: ModelQuotaInfo?,
     isUnavailable: Boolean
@@ -1285,15 +1233,16 @@ private fun buildActiveModelSubtitle(
     val parts = mutableListOf<String>()
     when {
         isUnavailable -> parts.add("Unavailable for this key")
+        quotaInfo?.lastFailureKind == ModelFailureKind.NO_CREDITS ->
+            parts.add(UserMessages.noCreditsCaption(provider))
         quotaInfo?.isExhausted == true -> parts.add("Daily limit reached")
         quotaInfo != null && quotaInfo.successCount == 0 && quotaInfo.failedCount > 0 ->
-            parts.add("0 worked · ${quotaInfo.failedCount} tried")
+            parts.add(UserMessages.failureReasonCaption(quotaInfo.lastFailureKind, provider = provider))
         quotaInfo != null && quotaInfo.dailyLimit != null && quotaInfo.dailyLimit > 0 ->
             parts.add("${quotaInfo.successCount} of ${quotaInfo.dailyLimit} used today")
         quotaInfo != null && quotaInfo.successCount > 0 ->
             parts.add("${quotaInfo.successCount} used today")
-        pinnedModel != null -> parts.add("Pinned")
-        else -> parts.add("Automatic")
+        else -> parts.add("Selected")
     }
     if (totalModelsCount > 0) {
         parts.add("$totalModelsCount available")
@@ -1307,6 +1256,7 @@ private fun resolveModelBadge(
     isUnavailable: Boolean
 ): Pair<String, BadgeTone>? {
     if (isUnavailable) return "Unavailable" to BadgeTone.DANGER
+    if (quotaInfo?.lastFailureKind == ModelFailureKind.NO_CREDITS) return "No credits" to BadgeTone.DANGER
     if (quotaInfo?.isExhausted == true) return "Limit reached" to BadgeTone.WARNING
     if (model.dailyFreeLimit == 0) return "0 free/day" to BadgeTone.WARNING
     if (quotaInfo != null && quotaInfo.successCount == 0 && quotaInfo.failedCount > 0) {
