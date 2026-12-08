@@ -167,6 +167,7 @@ private fun CommandsTabContent(
     val scope = rememberCoroutineScope()
 
     val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
+    val triggerPrefix by viewModel.triggerPrefix.collectAsStateWithLifecycle()
     val builtInCommands by viewModel.filteredBuiltInCommands.collectAsStateWithLifecycle()
     val aiCommands by viewModel.filteredAiCommands.collectAsStateWithLifecycle()
     val commandForm by viewModel.commandForm.collectAsStateWithLifecycle()
@@ -341,6 +342,7 @@ private fun CommandsTabContent(
         // 4. Add Custom Command Card (Collapsed by default, NO Speed field per D3)
         AddCustomCommandCard(
             form = commandForm,
+            triggerPrefix = triggerPrefix,
             onToggleExpanded = viewModel::toggleAddCommandExpanded,
             onTriggerChange = viewModel::updateCommandTrigger,
             onBodyChange = viewModel::updateCommandBody,
@@ -355,6 +357,7 @@ private fun CommandsTabContent(
     if (commandForm.isEditDialogOpen) {
         EditCommandDialog(
             form = commandForm,
+            triggerPrefix = triggerPrefix,
             onTriggerChange = viewModel::updateCommandTrigger,
             onBodyChange = viewModel::updateCommandBody,
             onDismiss = viewModel::dismissEditCommand,
@@ -555,6 +558,7 @@ private fun EditableCommandCard(
 @Composable
 private fun AddCustomCommandCard(
     form: CommandsViewModel.CommandFormState,
+    triggerPrefix: String,
     onToggleExpanded: () -> Unit,
     onTriggerChange: (String) -> Unit,
     onBodyChange: (String) -> Unit,
@@ -604,7 +608,7 @@ private fun AddCustomCommandCard(
                     value = form.trigger,
                     onValueChange = onTriggerChange,
                     label = "Command name",
-                    placeholder = "?tldr",
+                    placeholder = "${triggerPrefix}tldr",
                     errorText = form.triggerError,
                     monospace = true,
                     singleLine = true,
@@ -637,6 +641,7 @@ private fun AddCustomCommandCard(
 @Composable
 private fun EditCommandDialog(
     form: CommandsViewModel.CommandFormState,
+    triggerPrefix: String,
     onTriggerChange: (String) -> Unit,
     onBodyChange: (String) -> Unit,
     onDismiss: () -> Unit,
@@ -657,7 +662,7 @@ private fun EditCommandDialog(
                 value = form.trigger,
                 onValueChange = onTriggerChange,
                 label = "Command name",
-                placeholder = "?tldr",
+                placeholder = "${triggerPrefix}tldr",
                 errorText = form.triggerError,
                 monospace = true,
                 singleLine = true,

@@ -100,7 +100,7 @@ private enum class ProviderOption(
         engineProvider = Provider.GEMINI,
         defaultBaseUrl = null,
         portalUrl = "https://aistudio.google.com/apikey",
-        portalLabel = "Get your free API key",
+        portalLabel = "Get your free API key here",
         keyPlaceholder = "Paste your API key here"
     ),
     GROQ(
@@ -108,7 +108,7 @@ private enum class ProviderOption(
         engineProvider = Provider.GROQ,
         defaultBaseUrl = null,
         portalUrl = "https://console.groq.com/keys",
-        portalLabel = "Get your free API key",
+        portalLabel = "Get your free API key here",
         keyPlaceholder = "Paste your API key here"
     ),
     OPENAI(

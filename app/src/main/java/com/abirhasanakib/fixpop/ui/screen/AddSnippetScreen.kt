@@ -45,6 +45,7 @@ fun AddSnippetScreen(
 ) {
     val context = LocalContext.current
     val form by viewModel.snippetForm.collectAsStateWithLifecycle()
+    val triggerPrefix by viewModel.triggerPrefix.collectAsStateWithLifecycle()
     val toastMessage by viewModel.toastMessage.collectAsStateWithLifecycle()
     val isEditingRoute = snippetId != null && snippetId > 0L
 
@@ -81,7 +82,7 @@ fun AddSnippetScreen(
                 value = form.trigger,
                 onValueChange = viewModel::updateSnippetTrigger,
                 label = "Code",
-                placeholder = "?email",
+                placeholder = "${triggerPrefix}email",
                 errorText = form.triggerError,
                 monospace = true,
                 singleLine = true,
