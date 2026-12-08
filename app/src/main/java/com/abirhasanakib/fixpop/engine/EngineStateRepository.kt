@@ -64,7 +64,7 @@ data class SystemsCheckState(
 )
 
 /**
- * Single immutable engine state snapshot consumed by the UI (P6, Items 3, 7, 9, 10, 12, 18).
+ * Single immutable engine state snapshot consumed by the UI.
  */
 data class EngineStateSnapshot(
     val isServiceRunning: Boolean = false,
@@ -89,19 +89,16 @@ data class EngineStateSnapshot(
     ),
     val historyEntries: List<ReplacementHistoryEntry> = emptyList(),
     val weeklyCommandUsageCounts: Map<String, Int> = emptyMap(),
-    val autoModel: String = ModelCatalog.DEFAULT_GEMINI_MODEL,
-    val activeRuntimeModel: String = ModelCatalog.DEFAULT_GEMINI_MODEL,
-    val isPinnedFallbackActive: Boolean = false,
     val triggerPrefix: String = ModelPreferences.DEFAULT_TRIGGER_PREFIX,
     val saveHistoryEnabled: Boolean = true
 )
 
 /**
- * Central state coordinator exposing [EngineStateSnapshot] as a single reactive [StateFlow] (P6).
+ * Central state coordinator exposing [EngineStateSnapshot] as a single reactive [StateFlow].
  *
- * Persists history entries (bounded to 10 per Item 7), last successful replacement, rolling 7-day
- * per-command usage counts, save-history opt-out flag (Item 18), and per-provider key validation state.
- * Tracks active pinned-model fallback state (Item 3) and synchronizes [ServiceDiagnostics] provider summary.
+ * Persists history entries (bounded to 10), last successful replacement, rolling 7-day
+ * per-command usage counts, save-history opt-out flag, and per-provider key validation state.
+ * Synchronizes [ServiceDiagnostics] provider summary.
  */
 class EngineStateRepository private constructor(
     private val prefs: SharedPreferences?,
@@ -274,11 +271,6 @@ class EngineStateRepository private constructor(
     private var isBatteryOptimizationExempt: Boolean = false
     private var saveHistoryEnabled: Boolean = true
 
-    // Active pinned-model fallback state (Item 3)
-    private var pinnedFallbackProvider: Provider? = null
-    private var pinnedFallbackFromModel: String? = null
-    private var pinnedFallbackActiveModel: String? = null
-
     private val keyStatuses = mutableMapOf<Provider, KeyStatus>()
     private val keyFingerprints = mutableMapOf<Provider, String>()
     private var lastReplacement: LastReplacementInfo? = null
@@ -313,36 +305,6 @@ class EngineStateRepository private constructor(
     }
 
     fun snapshot(): EngineStateSnapshot = refresh()
-
-    /**
-     * Record that the user's pinned model failed/was unavailable and FixPop auto-switched to [activeModel] (Item 3).
-     * Surfaces `"Auto-switched · pinned model unavailable"` on Home while active.
-     */
-    fun recordPinnedFallback(fromPinnedModel: String, activeModel: String) {
-        val normFrom = ModelCatalog.normalizeModelId(fromPinnedModel)
-        val normActive = ModelCatalog.normalizeModelId(activeModel)
-        if (normFrom.isEmpty() || normActive.isEmpty() || normFrom == normActive) return
-        synchronized(lock) {
-            pinnedFallbackProvider = keyManager.getActiveProvider()
-            pinnedFallbackFromModel = normFrom
-            pinnedFallbackActiveModel = normActive
-            _state.value = buildSnapshotLocked()
-        }
-    }
-
-    /**
-     * Clear any active pinned-model fallback banner state (Item 3).
-     */
-    fun clearPinnedFallback() {
-        synchronized(lock) {
-            if (pinnedFallbackActiveModel != null || pinnedFallbackFromModel != null || pinnedFallbackProvider != null) {
-                pinnedFallbackProvider = null
-                pinnedFallbackFromModel = null
-                pinnedFallbackActiveModel = null
-                _state.value = buildSnapshotLocked()
-            }
-        }
-    }
 
     /**
      * Returns whether new replacements should be recorded in History (Item 18, default true).
@@ -432,14 +394,6 @@ class EngineStateRepository private constructor(
         val normTrigger = normalizeTriggerKey(trigger)
         val now = clockMs()
         synchronized(lock) {
-            val activeProvider = keyManager.getActiveProvider()
-            val pinned = modelPreferences.getPinnedModel(activeProvider)
-            if (pinned != null && modelUsed != null && ModelCatalog.normalizeModelId(modelUsed) == pinned) {
-                pinnedFallbackProvider = null
-                pinnedFallbackFromModel = null
-                pinnedFallbackActiveModel = null
-            }
-
             lastReplacement = LastReplacementInfo(
                 timestampMs = now,
                 packageName = packageName,
@@ -534,26 +488,9 @@ class EngineStateRepository private constructor(
         val quotas = quotaTracker.snapshot()
         val weeklyCounts = aggregateWeeklyCountsLocked(now)
 
-        val activeKeyFp = keyManager.getActiveKeyFingerprint(activeProvider)
-        val unavailable = activeKeyFp?.let { quotaTracker.getUnavailableModelsForKey(it) }.orEmpty()
+        val openAiBaseUrl = keyManager.getOpenAiBaseUrl()
         val pinnedModel = modelPreferences.getPinnedModel(activeProvider)
-        val autoModel = modelPreferences.getAutoModel(activeProvider, quotaTracker, unavailable, activeKeyFp)
-        val effectiveModel = pinnedModel?.takeIf { it.isNotBlank() } ?: autoModel
-
-        // Auto-clear stale fallback state if user unpinned, changed pin, or switched provider
-        if (pinnedModel == null ||
-            pinnedFallbackProvider != activeProvider ||
-            pinnedFallbackFromModel != pinnedModel
-        ) {
-            pinnedFallbackProvider = null
-            pinnedFallbackFromModel = null
-            pinnedFallbackActiveModel = null
-        }
-        val fallbackActive = pinnedModel != null &&
-            pinnedFallbackActiveModel != null &&
-            pinnedFallbackFromModel == pinnedModel &&
-            pinnedFallbackProvider == activeProvider
-        val activeRuntimeModel = if (fallbackActive) pinnedFallbackActiveModel!! else effectiveModel
+        val effectiveModel = modelPreferences.getSelectedModel(activeProvider, openAiBaseUrl)
 
         val systemsCheck = SystemsCheckState(
             isAccessibilityEnabled = isAccessibilityEnabled || running,
@@ -575,16 +512,13 @@ class EngineStateRepository private constructor(
             speedMode = modelPreferences.getSpeedMode(),
             pinnedModel = pinnedModel,
             effectiveModel = effectiveModel,
-            availableModels = modelPreferences.getAvailableModels(activeProvider),
+            availableModels = modelPreferences.getAvailableModels(activeProvider, openAiBaseUrl),
             todayModelQuotas = quotas,
             lastSuccessfulReplacement = lastReplacement,
             systemsCheck = systemsCheck,
             setupState = setupState,
             historyEntries = history.toList(),
             weeklyCommandUsageCounts = weeklyCounts,
-            autoModel = autoModel,
-            activeRuntimeModel = activeRuntimeModel,
-            isPinnedFallbackActive = fallbackActive,
             triggerPrefix = modelPreferences.getTriggerPrefix(),
             saveHistoryEnabled = saveHistoryEnabled
         )
