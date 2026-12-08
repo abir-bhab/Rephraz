@@ -15,10 +15,10 @@ import java.time.ZoneId
 import java.time.ZonedDateTime
 
 /**
- * Plain-language failure category recorded per model for honest Today's Limit captions (Item 12)
- * and adaptive Auto health tracking (Item 9).
+ * Plain-language failure category recorded per model for honest Today's Limit captions.
  */
 enum class ModelFailureKind {
+    NO_CREDITS,
     UNSUPPORTED_MODEL_TYPE,
     MODEL_GONE,
     QUOTA_OVER,

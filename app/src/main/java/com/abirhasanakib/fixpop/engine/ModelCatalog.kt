@@ -172,13 +172,44 @@ data class CommandModelOverride(
 
 /**
  * Built-in model definitions, free-tier daily quota limits, Google `/v1beta/models` parser,
- * and deterministic fallback ordering across model classes.
+ * text-model filter, and the per-provider starter defaults used for manual model selection.
  */
 object ModelCatalog {
 
+    /** Starter default for Google Gemini (fresh installs and providers without a user selection). */
     const val DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
-    const val DEFAULT_GROQ_MODEL = "llama-3.1-8b-instant"
+    /** Starter default for Groq (fresh installs and providers without a user selection). */
+    const val DEFAULT_GROQ_MODEL = "allam-2-7b"
+    /** Starter default for the hosted OpenAI API (`api.openai.com`). */
+    const val DEFAULT_OPENAI_CLOUD_MODEL = "gpt-4.1-mini"
+    /** Offline built-in placeholder for a local OpenAI-compatible server (Ollama etc.). */
     const val DEFAULT_OPENAI_MODEL = "llama3"
+
+    /**
+     * Returns true iff [baseUrl] points at the hosted OpenAI API rather than a local
+     * OpenAI-compatible server such as Ollama or LM Studio.
+     */
+    fun isHostedOpenAiBaseUrl(baseUrl: String?): Boolean {
+        val lower = baseUrl?.trim()?.lowercase().orEmpty()
+        if (lower.isEmpty()) return false
+        val host = lower.substringAfter("://", lower).substringBefore('/').substringBefore(':')
+        return host == "api.openai.com" || host.endsWith(".openai.com")
+    }
+
+    /**
+     * The ONE starter model shipped for [provider] (manual model selection).
+     *
+     * - Google Gemini -> [DEFAULT_GEMINI_MODEL]
+     * - Groq -> [DEFAULT_GROQ_MODEL]
+     * - OpenAI (hosted `api.openai.com`) -> [DEFAULT_OPENAI_CLOUD_MODEL]
+     * - OpenAI-compatible local server (Ollama etc.) -> null: the user's own local setup has no
+     *   shipped cloud default.
+     */
+    fun starterDefaultFor(provider: Provider, openAiBaseUrl: String? = null): String? = when (provider) {
+        Provider.GEMINI -> DEFAULT_GEMINI_MODEL
+        Provider.GROQ -> DEFAULT_GROQ_MODEL
+        Provider.OPENAI -> if (isHostedOpenAiBaseUrl(openAiBaseUrl)) DEFAULT_OPENAI_CLOUD_MODEL else null
+    }
 
     /**
      * Known free-tier Requests-Per-Day (RPD) limits for listed models.
@@ -272,9 +303,18 @@ object ModelCatalog {
         ModelDescriptor(
             id = DEFAULT_GROQ_MODEL,
             provider = Provider.GROQ,
-            displayName = "Llama 3.1 8B Instant",
+            displayName = "ALLaM 2 7B",
             modelClass = ModelClass.LITE,
             dailyFreeLimit = KNOWN_DAILY_LIMITS[DEFAULT_GROQ_MODEL],
+            supportsThinkingControl = false,
+            family = ModelFamily.OTHER
+        ),
+        ModelDescriptor(
+            id = "llama-3.1-8b-instant",
+            provider = Provider.GROQ,
+            displayName = "Llama 3.1 8B Instant",
+            modelClass = ModelClass.LITE,
+            dailyFreeLimit = KNOWN_DAILY_LIMITS["llama-3.1-8b-instant"],
             supportsThinkingControl = false,
             family = ModelFamily.OTHER
         ),
@@ -284,6 +324,18 @@ object ModelCatalog {
             displayName = "Llama 3.3 70B Versatile",
             modelClass = ModelClass.FLASH,
             dailyFreeLimit = KNOWN_DAILY_LIMITS["llama-3.3-70b-versatile"],
+            supportsThinkingControl = false,
+            family = ModelFamily.OTHER
+        )
+    )
+
+    private val BUILT_IN_OPENAI_CLOUD: List<ModelDescriptor> = listOf(
+        ModelDescriptor(
+            id = DEFAULT_OPENAI_CLOUD_MODEL,
+            provider = Provider.OPENAI,
+            displayName = "GPT-4.1 mini",
+            modelClass = ModelClass.LITE,
+            dailyFreeLimit = null,
             supportsThinkingControl = false,
             family = ModelFamily.OTHER
         )
@@ -301,10 +353,10 @@ object ModelCatalog {
         )
     )
 
-    fun builtInModels(provider: Provider): List<ModelDescriptor> = when (provider) {
+    fun builtInModels(provider: Provider, openAiBaseUrl: String? = null): List<ModelDescriptor> = when (provider) {
         Provider.GEMINI -> BUILT_IN_GEMINI
         Provider.GROQ -> BUILT_IN_GROQ
-        Provider.OPENAI -> BUILT_IN_OPENAI
+        Provider.OPENAI -> if (isHostedOpenAiBaseUrl(openAiBaseUrl)) BUILT_IN_OPENAI_CLOUD else BUILT_IN_OPENAI
     }
 
     fun knownDailyLimit(modelId: String): Int? {
@@ -360,6 +412,7 @@ object ModelCatalog {
         "audio",
         "imagen",
         "dall-e",
+        "nano-banana",
         "embedding",
         "moderation",
         "rerank",
@@ -374,13 +427,22 @@ object ModelCatalog {
         "voice",
         "robotics",
         "computer-use",
+        "deep-research",
         "dialog",
         "guard",
         "text-to-speech",
         "speech-to-text"
     )
 
-    private val NON_TEXT_TOKEN_REGEX = Regex("""(?:^|[-_/.])(tts|stt|bark|veo|aqa|live)(?:$|[-_/.])""")
+    private val NON_TEXT_TOKEN_REGEX =
+        Regex("""(?:^|[-_/.])(tts|stt|bark|veo|aqa|live|image|images|img|sora|embed|babbage|davinci)(?:$|[-_/.])""")
+
+    private val NON_TEXT_DISPLAY_SUBSTRINGS = listOf(
+        "nano banana",
+        "image generation",
+        "text-to-speech",
+        "speech-to-text"
+    )
 
     /**
      * Map [speedMode] to the Gemini 3 `thinkingConfig.thinkingLevel` string for [modelId] (Items 1 & 2).
@@ -407,17 +469,26 @@ object ModelCatalog {
     }
 
     /**
-     * Returns true iff [modelId] is eligible for text-generation commands on [provider] (Items 0 & 12).
-     * Excludes blank/`"null"` IDs and speech, TTS, STT, audio, transcription, voice, image, video,
-     * embedding, moderation, rerank, vision-only, realtime/live, and AQA models across all providers.
+     * Returns true iff [modelId] (and optional [displayName]) is eligible for text-generation commands
+     * on [provider]. Excludes blank/`"null"` IDs and image, video, speech, TTS, STT, audio,
+     * transcription, voice, embedding, moderation, rerank, vision-only, realtime/live, and AQA models
+     * across all providers (including `gemini-2.5-flash-image` / "Nano Banana" and `canopylabs/orpheus-v1-english`).
      */
     @Suppress("UNUSED_PARAMETER")
-    fun isTextGenerationModel(modelId: String, provider: Provider): Boolean {
+    fun isTextGenerationModel(
+        modelId: String,
+        provider: Provider,
+        displayName: String? = null
+    ): Boolean {
         val id = normalizeModelId(modelId)
         if (id.isEmpty() || id.equals("null", ignoreCase = true)) return false
         val lower = id.lowercase()
         if (NON_TEXT_SUBSTRINGS.any { it in lower }) return false
         if (NON_TEXT_TOKEN_REGEX.containsMatchIn(lower)) return false
+        val displayLower = displayName?.trim()?.lowercase().orEmpty()
+        if (displayLower.isNotEmpty() && NON_TEXT_DISPLAY_SUBSTRINGS.any { it in displayLower }) {
+            return false
+        }
         return true
     }
 
@@ -452,7 +523,7 @@ object ModelCatalog {
 
     /**
      * Parse Google's `GET /v1beta/models` response into usable text-generation [ModelDescriptor]s.
-     * Excludes non-text / embedding / media-only / speech models.
+     * Excludes non-text / image / video / embedding / media-only / speech models.
      */
     fun parseGoogleModelsResponse(responseBody: String): List<ModelDescriptor> {
         val json = runCatching { JSONObject(responseBody) }.getOrNull() ?: return emptyList()
@@ -465,9 +536,10 @@ object ModelCatalog {
             val rawName = SafeJson.optCleanString(obj, "name") ?: continue
             val id = normalizeModelId(rawName)
             val lower = id.lowercase()
+            val displayName = SafeJson.optCleanString(obj, "displayName") ?: id
 
             if (!lower.startsWith("gemini-") && !lower.startsWith("gemma-")) continue
-            if (!isTextGenerationModel(id, Provider.GEMINI)) continue
+            if (!isTextGenerationModel(id, Provider.GEMINI, displayName)) continue
 
             val methods = obj.optJSONArray("supportedGenerationMethods")
             var supportsGenerate = false
@@ -482,7 +554,6 @@ object ModelCatalog {
             if (!supportsGenerate) continue
 
             if (seen.add(id)) {
-                val displayName = SafeJson.optCleanString(obj, "displayName") ?: id
                 result.add(classifyModel(id, Provider.GEMINI, displayName))
             }
         }
@@ -508,222 +579,5 @@ object ModelCatalog {
             }
         }
         return result
-    }
-
-    /**
-     * Adaptively rank the install's available models for Auto mode (Item 9).
-     *
-     * Rules:
-     * - Excludes non-text models ([isTextGenerationModel]) and per-key 404-unavailable models.
-     * - Deduplicates by normalized model ID, preserving the install's catalog order.
-     * - Ranks healthy, quota-available models ahead of degraded/failing, exhausted, or unproven
-     *   zero-free-tier models.
-     * - Among healthy quota-available models, ranks by observed reliability (smoothed success rate),
-     *   remaining quota pressure (only demoting models running low < 20% remaining to avoid ping-pong),
-     *   and observed speed (lower EWMA latency).
-     * - With no runtime telemetry yet, falls back cleanly to the install's catalog order (no hardcoded hero).
-     */
-    fun rankAutoModels(
-        models: List<ModelDescriptor>,
-        quotaTracker: QuotaTracker? = null,
-        unavailableModels: Set<String> = emptySet(),
-        keyFingerprint: String? = null
-    ): List<ModelDescriptor> {
-        if (models.isEmpty()) return emptyList()
-        val normalizedUnavailable = if (unavailableModels.isEmpty()) {
-            emptySet()
-        } else {
-            unavailableModels.map { normalizeModelId(it) }.filter { it.isNotEmpty() }.toSet()
-        }
-
-        val deduped = mutableListOf<IndexedValue<ModelDescriptor>>()
-        val seen = HashSet<String>()
-        for ((idx, desc) in models.withIndex()) {
-            val normId = normalizeModelId(desc.id)
-            if (!isTextGenerationModel(normId, desc.provider)) continue
-            if (normId in normalizedUnavailable) continue
-            if (seen.add(normId)) {
-                val cleanDesc = if (desc.id == normId) desc else desc.copy(id = normId)
-                deduped.add(IndexedValue(idx, cleanDesc))
-            }
-        }
-        if (deduped.isEmpty()) return emptyList()
-
-        data class RankedEntry(
-            val catalogIndex: Int,
-            val descriptor: ModelDescriptor,
-            val tier: Int,
-            val score: Double
-        )
-
-        val scored = deduped.map { (catalogIdx, desc) ->
-            val quota = quotaTracker?.getModelQuota(desc.id)
-            val health = quotaTracker?.getModelHealth(desc.id, keyFingerprint)
-            val isExhausted = quota?.isExhausted == true
-            val totalSuccesses = health?.totalSuccesses ?: 0
-            val totalFailures = health?.totalFailures ?: 0
-            val consecutiveFailures = health?.consecutiveFailures ?: 0
-            val effectiveDailyLimit = desc.dailyFreeLimit ?: quota?.dailyLimit
-            val isZeroQuotaUnproven = effectiveDailyLimit == 0 && totalSuccesses == 0
-
-            val tier = when {
-                isExhausted || isZeroQuotaUnproven -> 3
-                consecutiveFailures >= 3 -> 2
-                consecutiveFailures > 0 -> 1
-                else -> 0
-            }
-
-            // Smoothed reliability: neutral prior 0.80 when untested; proven reliable > untested > flaky
-            val reliabilityScore = (totalSuccesses + 2.0) / (totalSuccesses + totalFailures + 2.5)
-
-            // Quota score: full 1.0 when unknown or >= 20% remaining (prevents single-request ping-pong);
-            // scales smoothly toward 0.0 when running low (< 20% remaining).
-            val quotaScore = when {
-                isExhausted -> 0.0
-                effectiveDailyLimit == null -> 1.0
-                effectiveDailyLimit <= 0 -> 0.0
-                else -> {
-                    val used = quota?.todayCount ?: 0
-                    val remainingRatio = (effectiveDailyLimit - used).coerceAtLeast(0).toDouble() /
-                        effectiveDailyLimit.toDouble()
-                    if (remainingRatio >= 0.20) 1.0 else (remainingRatio / 0.20)
-                }
-            }
-
-            // Speed score: neutral 0.50 when no latency measured; faster EWMA latency scores higher.
-            val ewmaMs = health?.ewmaLatencyMs ?: 0.0
-            val speedScore = if (ewmaMs <= 0.0) {
-                0.50
-            } else {
-                1.0 / (1.0 + ewmaMs / 2000.0)
-            }
-
-            val compositeScore = (0.55 * reliabilityScore) + (0.25 * quotaScore) + (0.20 * speedScore)
-            RankedEntry(
-                catalogIndex = catalogIdx,
-                descriptor = desc,
-                tier = tier,
-                score = compositeScore
-            )
-        }
-
-        return scored
-            .sortedWith(
-                compareBy<RankedEntry> { it.tier }
-                    .thenByDescending { it.score }
-                    .thenBy { it.catalogIndex }
-            )
-            .map { it.descriptor }
-    }
-
-    /**
-     * Compute deterministic model fallback order for [provider] and [speedMode].
-     *
-     * On [SpeedMode.FAST] for Gemini, effective order is 3.x-first:
-     * `gemini-3.5-flash-lite` -> other Lite -> Flash (`gemini-3.5-flash` -> `gemini-3.8-flash` -> other Flash)
-     * -> Gemma (`gemma-3-27b-it` -> `gemma-3-12b-it`), never ranking limit-0 Pro models into FAST fallback.
-     */
-    fun fallbackOrderFor(
-        provider: Provider,
-        speedMode: SpeedMode,
-        availableModels: List<ModelDescriptor> = builtInModels(provider)
-    ): List<ModelDescriptor> {
-        val pool = availableModels.ifEmpty { builtInModels(provider) }
-
-        val classPriority: List<ModelClass> = when (speedMode) {
-            SpeedMode.FAST -> listOf(ModelClass.LITE, ModelClass.FLASH, ModelClass.GEMMA, ModelClass.PRO)
-            SpeedMode.BALANCED -> listOf(ModelClass.FLASH, ModelClass.LITE, ModelClass.GEMMA, ModelClass.PRO)
-            SpeedMode.QUALITY -> listOf(ModelClass.PRO, ModelClass.FLASH, ModelClass.LITE, ModelClass.GEMMA)
-        }
-
-        val ordered = mutableListOf<ModelDescriptor>()
-        val addedIds = HashSet<String>()
-
-        // In FAST mode on Gemini, prefer DEFAULT_GEMINI_MODEL first whenever present
-        if (provider == Provider.GEMINI && speedMode == SpeedMode.FAST) {
-            pool.find { it.id == DEFAULT_GEMINI_MODEL }?.let {
-                ordered.add(it)
-                addedIds.add(it.id)
-            }
-        }
-
-        for (targetClass in classPriority) {
-            // Within FAST mode, keep Pro out of routine daily-quota/unavailable fallback chain
-            if (speedMode == SpeedMode.FAST && targetClass == ModelClass.PRO) continue
-
-            val classModels = pool
-                .filter { it.modelClass == targetClass && it.id !in addedIds }
-                .sortedWith(modelPreferenceComparator(provider))
-            for (model in classModels) {
-                ordered.add(model)
-                addedIds.add(model.id)
-            }
-        }
-
-        // If pool only contained Pro models on FAST mode, never rank limit-0 Pro models into FAST fallback
-        if (ordered.isEmpty()) {
-            val eligibleFallback = if (speedMode == SpeedMode.FAST) {
-                pool.filterNot { it.modelClass == ModelClass.PRO && it.dailyFreeLimit == 0 }
-            } else {
-                pool
-            }
-            ordered.addAll(eligibleFallback.sortedWith(modelPreferenceComparator(provider)))
-        }
-
-        return ordered
-    }
-
-    fun defaultModelFor(
-        provider: Provider,
-        speedMode: SpeedMode,
-        availableModels: List<ModelDescriptor> = builtInModels(provider)
-    ): ModelDescriptor {
-        return fallbackOrderFor(provider, speedMode, availableModels).firstOrNull()
-            ?: builtInModels(provider).first()
-    }
-
-    /**
-     * Sort models within the same class so built-in 3.x-first models rank first, followed by
-     * newer stable versions and non-preview/non-exp models ahead of older or experimental variants.
-     */
-    private fun modelPreferenceComparator(provider: Provider): Comparator<ModelDescriptor> {
-        val builtInOrder = builtInModels(provider).mapIndexed { idx, d -> d.id to idx }.toMap()
-        return Comparator { a, b ->
-            val aBuiltIn = builtInOrder[a.id]
-            val bBuiltIn = builtInOrder[b.id]
-            if (aBuiltIn != null && bBuiltIn != null) return@Comparator aBuiltIn.compareTo(bBuiltIn)
-            if (aBuiltIn != null) return@Comparator -1
-            if (bBuiltIn != null) return@Comparator 1
-
-            val aVersion = extractVersionScore(a.id)
-            val bVersion = extractVersionScore(b.id)
-            if (aVersion != bVersion) return@Comparator bVersion.compareTo(aVersion)
-
-            val aPreview = isPreviewOrExp(a.id)
-            val bPreview = isPreviewOrExp(b.id)
-            if (aPreview != bPreview) return@Comparator if (aPreview) 1 else -1
-
-            a.id.compareTo(b.id)
-        }
-    }
-
-    private fun extractVersionScore(modelId: String): Int {
-        val dotMatch = Regex("(\\d+)\\.(\\d+)").find(modelId)
-        if (dotMatch != null) {
-            val major = dotMatch.groupValues[1].toIntOrNull() ?: 0
-            val minor = dotMatch.groupValues[2].toIntOrNull() ?: 0
-            return major * 100 + minor
-        }
-        val singleMatch = Regex("(?:gemini|gemma)-(\\d+)", RegexOption.IGNORE_CASE).find(modelId)
-        if (singleMatch != null) {
-            val major = singleMatch.groupValues[1].toIntOrNull() ?: 0
-            return major * 100
-        }
-        return 0
-    }
-
-    private fun isPreviewOrExp(modelId: String): Boolean {
-        val lower = modelId.lowercase()
-        return "preview" in lower || "exp" in lower || "experimental" in lower
     }
 }
