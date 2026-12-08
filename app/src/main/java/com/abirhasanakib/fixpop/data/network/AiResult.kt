@@ -4,9 +4,10 @@ package com.abirhasanakib.fixpop.data.network
 import com.abirhasanakib.fixpop.data.secure.KeyManager
 
 /**
- * Structured error category for plain-language user messaging (P7) and retry/fallback handling (P4/P5).
+ * Structured error category for plain-language user messaging and retry handling.
  */
 enum class AiErrorKind {
+    NO_CREDITS,
     DAILY_QUOTA_EXHAUSTED,
     RATE_LIMITED,
     MODEL_UNAVAILABLE,
@@ -35,19 +36,11 @@ sealed class AiResult {
      * @param text The replacement text to inject into the text field.
      * @param modelUsed The concrete model ID that produced the response.
      * @param providerUsed The provider that produced the response.
-     * @param switchedFromModel Non-null when an automatic fallback switched away from an exhausted or unavailable model.
-     * @param exhaustedResetTimeMs Reset epoch ms of [switchedFromModel] when a daily-quota fallback switch occurred.
-     * @param switchedBecauseUnavailable True when the automatic switch occurred because [switchedFromModel] was unavailable (404) for the key.
-     * @param switchedFromPinnedModel True when the request fell back away from a user-pinned model to an Auto/other-provider candidate (Item 3).
      */
     data class Success(
         val text: String,
         val modelUsed: String? = null,
-        val providerUsed: KeyManager.Provider? = null,
-        val switchedFromModel: String? = null,
-        val exhaustedResetTimeMs: Long? = null,
-        val switchedBecauseUnavailable: Boolean = false,
-        val switchedFromPinnedModel: Boolean = false
+        val providerUsed: KeyManager.Provider? = null
     ) : AiResult()
 
     /**
@@ -56,11 +49,12 @@ sealed class AiResult {
      * @param message A human-readable error description for logging/debugging.
      * @param code Optional HTTP status code from the last failed attempt (0 for network/timeout).
      * @param isTimeout True when the failure was caused by a socket or call timeout.
-     * @param kind Structured error category for P7 user-facing messaging.
+     * @param kind Structured error category for plain-language user-facing messaging.
      * @param modelId Optional model ID involved in the failure.
      * @param resetTimeMs Optional quota reset epoch ms (for daily quota exhaustion).
-     * @param isPinnedModel True if the failure occurred on a user-pinned model that was not auto-switched.
-     * @param userMessage Plain-language user-visible reason for the failure (Item 12).
+     * @param isPinnedModel True if the failure occurred on a per-command pinned model.
+     * @param userMessage Plain-language user-visible reason for the failure.
+     * @param provider Optional provider involved in the failure.
      */
     data class Error(
         val message: String,
@@ -70,7 +64,8 @@ sealed class AiResult {
         val modelId: String? = null,
         val resetTimeMs: Long? = null,
         val isPinnedModel: Boolean = false,
-        val userMessage: String? = null
+        val userMessage: String? = null,
+        val provider: KeyManager.Provider? = null
     ) : AiResult()
 
     /**

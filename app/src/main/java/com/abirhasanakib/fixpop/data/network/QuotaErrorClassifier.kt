@@ -10,9 +10,11 @@ import java.net.SocketException
 import java.net.UnknownHostException
 
 /**
- * Classification of HTTP 429 rate-limit / quota responses (P4).
+ * Classification of HTTP 429 rate-limit / quota / billing responses.
  */
 enum class RateLimitType {
+    /** Account or key has no credits / insufficient quota / inactive billing -> fail fast, 0 retries. */
+    NO_CREDITS,
     /** Daily quota exhausted (RPD / TPD / daily free tier) -> fail fast, 0 retries, mark exhausted. */
     DAILY_QUOTA,
     /** Short-window rate limit (RPM / TPM / burst) -> bounded short backoff retry. */
@@ -21,14 +23,35 @@ enum class RateLimitType {
 
 /**
  * Pure-Kotlin classifier that distinguishes:
- * - daily-quota 429s vs per-minute 429s using response JSON details (`quotaId`, `quotaMetric`,
- *   `error.message`) and HTTP headers,
+ * - account-dead / no-credits / billing 429s (`NO_CREDITS`),
+ * - daily-quota 429s (`DAILY_QUOTA`) vs per-minute 429s (`PER_MINUTE`) using response JSON details
+ *   (`quotaId`, `quotaMetric`, `error.message`, `error.code`, `error.type`) and HTTP headers,
  * - unsupported / non-text model errors (speech, audio, TTS, STT, embedding, modality mismatch)
- *   so they are NEVER misclassified as daily quota (Items 3 & 12), and
- * - unreachable server exceptions (connection refused, DNS failure, no route to host) so the
- *   client fails fast with 0 retries and falls back across providers (Items 3 & 12).
+ *   so they are NEVER misclassified as daily quota, and
+ * - unreachable server exceptions (connection refused, DNS failure, no route to host).
  */
 object QuotaErrorClassifier {
+
+    private val NO_CREDITS_INDICATORS = listOf(
+        "no credits remaining",
+        "no credits",
+        "out of credits",
+        "insufficient credits",
+        "insufficient_credits",
+        "insufficient_quota",
+        "credit balance is too low",
+        "credit balance",
+        "add credits",
+        "purchase credits",
+        "billing_not_active",
+        "billing_hard_limit_reached",
+        "billing hard limit",
+        "billing is not active",
+        "account is not active",
+        "payment required",
+        "please add a payment method",
+        "hard limit has been reached"
+    )
 
     private val DAILY_INDICATORS = listOf(
         "perday",
@@ -111,10 +134,19 @@ object QuotaErrorClassifier {
         retryAfterHeader: String? = null,
         rateLimitResetHeader: String? = null
     ): RateLimitType {
-        // 0. Zero-quota / free-tier disabled models (e.g., Pro with limit: 0 or quotaValue: "0")
-        //    will never succeed on retry -> treat immediately as DAILY_QUOTA (0 retries, mark exhausted).
+        // 0. Inspect body for account-dead / no-credits / billing errors, zero-quota limits,
+        //    and structured Google Gemini QuotaFailure details.
         if (!responseBody.isNullOrBlank()) {
             val bodyLower = responseBody.lowercase()
+
+            // Explicit account-dead / no-credits / insufficient_quota / billing-inactive 429s
+            // (e.g. OpenAI "You have no credits remaining", "insufficient_quota").
+            if (isNoCreditsBody(bodyLower)) {
+                return RateLimitType.NO_CREDITS
+            }
+
+            // Zero-quota / free-tier disabled models (e.g., Pro with limit: 0 or quotaValue: "0")
+            // will never succeed on retry -> treat immediately as DAILY_QUOTA (0 retries, mark exhausted).
             if (isZeroLimitBody(bodyLower)) {
                 return RateLimitType.DAILY_QUOTA
             }
@@ -152,13 +184,25 @@ object QuotaErrorClassifier {
             return RateLimitType.PER_MINUTE
         }
 
-        // Google / OpenAI "You exceeded your current quota" without minute/RPM mention indicates daily/plan exhaustion
+        // OpenAI-style billing/quota message without Google free-tier/daily indicators -> NO_CREDITS
+        if ("exceeded your current quota" in bodyLower &&
+            "billing" in bodyLower &&
+            "free_tier" !in bodyLower
+        ) {
+            return RateLimitType.NO_CREDITS
+        }
+
+        // Google free-tier quota message without minute/RPM mention indicates daily/plan exhaustion
         if ("exceeded your current quota" in bodyLower || "free_tier_requests" in bodyLower) {
             return RateLimitType.DAILY_QUOTA
         }
 
         // Default ambiguous 429 (e.g. generic "Resource exhausted" / "Rate limit exceeded") to PER_MINUTE
         return RateLimitType.PER_MINUTE
+    }
+
+    private fun isNoCreditsBody(bodyLower: String): Boolean {
+        return NO_CREDITS_INDICATORS.any { it in bodyLower }
     }
 
     /**
