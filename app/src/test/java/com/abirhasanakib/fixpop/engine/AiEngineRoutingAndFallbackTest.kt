@@ -267,11 +267,17 @@ class AiEngineRoutingAndFallbackTest {
             assertFalse("Gemini 3-class must NEVER send thinkingBudget for $trig", rawBody.contains("thinkingBudget"))
             val bodyJson = JSONObject(rawBody)
             val genConfig = bodyJson.getJSONObject("generationConfig")
-            assertFalse("Gemini 3-class must NOT send thinkingConfig for $trig", genConfig.has("thinkingConfig"))
+            assertEquals(
+                "Gemini 3-class FAST mode must send thinkingLevel=minimal for $trig",
+                "minimal",
+                genConfig.getJSONObject("thinkingConfig").getString("thinkingLevel")
+            )
         }
 
-        assertTrue("Expected at least 56 triggers (53 JSON + 3 aliases), got ${allTriggers.size}", allTriggers.size >= 56)
+        assertTrue("Expected at least 56 triggers (54 JSON + 3 aliases), got ${allTriggers.size}", allTriggers.size >= 56)
         assertEquals(allTriggers.size, quotaTracker.getModelQuota("gemini-3.5-flash-lite").todayCount)
+        assertEquals(allTriggers.size, quotaTracker.getModelQuota("gemini-3.5-flash-lite").successCount)
+        assertEquals(0, quotaTracker.getModelQuota("gemini-3.5-flash-lite").failedCount)
         assertEquals(KeyStatus.WORKING, engineState.snapshot().keyStatus)
         assertEquals("9876", engineState.snapshot().activeKeyLast4)
         assertEquals("user key (…9876)", engineState.snapshot().keySourceLabel)
@@ -313,19 +319,25 @@ class AiEngineRoutingAndFallbackTest {
         val debugReq = server.takeRequest(2, TimeUnit.SECONDS)!!
         val fixReq = server.takeRequest(2, TimeUnit.SECONDS)!!
         assertEquals("/v1beta/models/gemini-3.5-pro:generateContent", debugReq.path)
-        assertFalse(
-            "Overridden thinking-ON Pro command must not force thinkingBudget=0",
-            JSONObject(debugReq.body.readUtf8()).getJSONObject("generationConfig").has("thinkingConfig")
+        val debugRaw = debugReq.body.readUtf8()
+        assertFalse("Gemini 3 Pro must never send thinkingBudget", debugRaw.contains("thinkingBudget"))
+        assertEquals(
+            "Gemini 3 Pro in FAST mode must send thinkingLevel=low",
+            "low",
+            JSONObject(debugRaw).getJSONObject("generationConfig").getJSONObject("thinkingConfig").getString("thinkingLevel")
         )
         assertEquals("/v1beta/models/gemini-3.5-flash-lite:generateContent", fixReq.path)
-        assertFalse(
-            "Gemini 3.5 Flash-Lite must NEVER send thinkingConfig",
-            JSONObject(fixReq.body.readUtf8()).getJSONObject("generationConfig").has("thinkingConfig")
+        val fixRaw = fixReq.body.readUtf8()
+        assertFalse("Gemini 3.5 Flash-Lite must NEVER send thinkingBudget", fixRaw.contains("thinkingBudget"))
+        assertEquals(
+            "Gemini 3.5 Flash-Lite in FAST mode must send thinkingLevel=minimal",
+            "minimal",
+            JSONObject(fixRaw).getJSONObject("generationConfig").getJSONObject("thinkingConfig").getString("thinkingLevel")
         )
     }
 
     // ──────────────────────────────────────────────
-    // P2: Fetch available models + offline fallback + Speed Modes
+    // P2 + Items 1 & 2: Fetch available models + offline fallback + Speed Modes
     // ──────────────────────────────────────────────
 
     @Test
@@ -391,36 +403,58 @@ class AiEngineRoutingAndFallbackTest {
             retryDelayMs = { 0L }
         )
 
-        repeat(4) { server.enqueue(geminiSuccessResponse("ok $it")) }
+        repeat(8) { server.enqueue(geminiSuccessResponse("ok $it")) }
 
-        // Fast -> Gemini 3.5 Lite, NO thinkingConfig (Gemini 3-class never sends thinkingBudget)
+        // Items 1 & 2: SpeedModes apply thinkingLevel on the chosen Auto model WITHOUT switching model class
         modelPreferences.setSpeedMode(SpeedMode.FAST)
         val fastRes = client.transform("hello", AiCommand.FIX) as AiResult.Success
         assertEquals("gemini-3.5-flash-lite", fastRes.modelUsed)
-        val fastBody = JSONObject(server.takeRequest(2, TimeUnit.SECONDS)!!.body.readUtf8())
-        assertFalse(fastBody.getJSONObject("generationConfig").has("thinkingConfig"))
+        val fastRaw = server.takeRequest(2, TimeUnit.SECONDS)!!.body.readUtf8()
+        assertFalse(fastRaw.contains("thinkingBudget"))
+        assertEquals("minimal", JSONObject(fastRaw).getJSONObject("generationConfig").getJSONObject("thinkingConfig").getString("thinkingLevel"))
 
-        // Balanced -> Gemini 3.5 Flash, NO thinkingConfig
         modelPreferences.setSpeedMode(SpeedMode.BALANCED)
         val balRes = client.transform("hello", AiCommand.FIX) as AiResult.Success
-        assertEquals("gemini-3.5-flash", balRes.modelUsed)
-        val balBody = JSONObject(server.takeRequest(2, TimeUnit.SECONDS)!!.body.readUtf8())
-        assertFalse(balBody.getJSONObject("generationConfig").has("thinkingConfig"))
+        assertEquals("gemini-3.5-flash-lite", balRes.modelUsed)
+        val balRaw = server.takeRequest(2, TimeUnit.SECONDS)!!.body.readUtf8()
+        assertFalse(balRaw.contains("thinkingBudget"))
+        assertEquals("low", JSONObject(balRaw).getJSONObject("generationConfig").getJSONObject("thinkingConfig").getString("thinkingLevel"))
 
-        // Quality -> Gemini 3.5 Pro, NO thinkingConfig
         modelPreferences.setSpeedMode(SpeedMode.QUALITY)
         val qualRes = client.transform("hello", AiCommand.FIX) as AiResult.Success
-        assertEquals("gemini-3.5-pro", qualRes.modelUsed)
-        val qualBody = JSONObject(server.takeRequest(2, TimeUnit.SECONDS)!!.body.readUtf8())
-        assertFalse(qualBody.getJSONObject("generationConfig").has("thinkingConfig"))
+        assertEquals("gemini-3.5-flash-lite", qualRes.modelUsed)
+        val qualRaw = server.takeRequest(2, TimeUnit.SECONDS)!!.body.readUtf8()
+        assertFalse(qualRaw.contains("thinkingBudget"))
+        assertEquals("high", JSONObject(qualRaw).getJSONObject("generationConfig").getJSONObject("thinkingConfig").getString("thinkingLevel"))
 
-        // Gemini 2.5 on Fast -> thinkingBudget = 0 IS sent
-        modelPreferences.setSpeedMode(SpeedMode.FAST)
+        // Pinned Gemini 3 Pro also honors all 3 modes without class switching (low / medium / high)
+        modelPreferences.setPinnedModel(Provider.GEMINI, "gemini-3.5-pro")
+        for ((mode, expectedLevel) in listOf(
+            SpeedMode.FAST to "low",
+            SpeedMode.BALANCED to "medium",
+            SpeedMode.QUALITY to "high"
+        )) {
+            modelPreferences.setSpeedMode(mode)
+            val proRes = client.transform("hello", AiCommand.FIX) as AiResult.Success
+            assertEquals("gemini-3.5-pro", proRes.modelUsed)
+            val proRaw = server.takeRequest(2, TimeUnit.SECONDS)!!.body.readUtf8()
+            assertFalse(proRaw.contains("thinkingBudget"))
+            assertEquals(expectedLevel, JSONObject(proRaw).getJSONObject("generationConfig").getJSONObject("thinkingConfig").getString("thinkingLevel"))
+        }
+
+        // Gemini 2.5 on Fast -> thinkingBudget = 0 IS sent; on Quality -> thinkingConfig omitted
         modelPreferences.setPinnedModel(Provider.GEMINI, "gemini-2.5-flash")
-        val g25Res = client.transform("hello", AiCommand.FIX) as AiResult.Success
-        assertEquals("gemini-2.5-flash", g25Res.modelUsed)
-        val g25Body = JSONObject(server.takeRequest(2, TimeUnit.SECONDS)!!.body.readUtf8())
-        assertEquals(0, g25Body.getJSONObject("generationConfig").getJSONObject("thinkingConfig").getInt("thinkingBudget"))
+        modelPreferences.setSpeedMode(SpeedMode.FAST)
+        val g25Fast = client.transform("hello", AiCommand.FIX) as AiResult.Success
+        assertEquals("gemini-2.5-flash", g25Fast.modelUsed)
+        val g25FastBody = JSONObject(server.takeRequest(2, TimeUnit.SECONDS)!!.body.readUtf8())
+        assertEquals(0, g25FastBody.getJSONObject("generationConfig").getJSONObject("thinkingConfig").getInt("thinkingBudget"))
+
+        modelPreferences.setSpeedMode(SpeedMode.QUALITY)
+        val g25Qual = client.transform("hello", AiCommand.FIX) as AiResult.Success
+        assertEquals("gemini-2.5-flash", g25Qual.modelUsed)
+        val g25QualBody = JSONObject(server.takeRequest(2, TimeUnit.SECONDS)!!.body.readUtf8())
+        assertFalse(g25QualBody.getJSONObject("generationConfig").has("thinkingConfig"))
     }
 
     // ──────────────────────────────────────────────
@@ -452,7 +486,7 @@ class AiEngineRoutingAndFallbackTest {
     }
 
     @Test
-    fun p4_perMinute429_retriesAtMostTwiceAndThenReturnsRateLimited() = runBlocking {
+    fun p4_perMinute429_retriesAtMostOnceAndThenReturnsRateLimited() = runBlocking {
         val keyManager = KeyManager.createForTesting(
             keys = mapOf(Provider.GEMINI to listOf("test-gemini-key-4444"))
         )
@@ -470,7 +504,7 @@ class AiEngineRoutingAndFallbackTest {
             }
         )
 
-        // Enqueue 5 per-minute 429s — must stop after 1 initial + 2 retries = 3 total HTTP requests
+        // Enqueue 5 per-minute 429s — under Item 3 retry cap (MAX_RETRIES = 2), must stop after 1 initial + 1 retry = 2 HTTP requests
         repeat(5) { server.enqueue(perMinute429Response()) }
 
         val result = client.transform("hello", AiCommand.FIX)
@@ -478,13 +512,14 @@ class AiEngineRoutingAndFallbackTest {
         val err = result as AiResult.Error
         assertEquals(AiErrorKind.RATE_LIMITED, err.kind)
         assertEquals(429, err.code)
-        assertEquals(listOf(1, 2), backoffCalls)
-        assertEquals("Per-minute 429 must make at most 1 initial + 2 retries = 3 requests", 3, server.requestCount)
+        assertEquals(UserMessages.RATE_LIMITED, err.userMessage)
+        assertEquals(listOf(1), backoffCalls)
+        assertEquals("Per-minute 429 must make at most 1 initial + 1 retry = 2 requests", 2, server.requestCount)
         assertFalse("Per-minute 429 must NOT mark model daily-exhausted", quotaTracker.isExhausted("gemini-3.5-flash-lite"))
     }
 
     // ──────────────────────────────────────────────
-    // P1 + P4 + P5: Daily quota fail-fast, auto fallback (Lite -> Flash -> Gemma -> other provider), pin respect
+    // P1 + P4 + P5 + Item 3: Daily quota fail-fast, auto & pinned fallback, skip exhausted
     // ──────────────────────────────────────────────
 
     @Test
@@ -562,7 +597,7 @@ class AiEngineRoutingAndFallbackTest {
     }
 
     @Test
-    fun p5_pinnedModel_respectsPinAndDoesNotAutoSwitchOnDailyQuota429() = runBlocking {
+    fun item3_pinnedModel_fallsBackToAutoOnDailyQuota429_neverHardBlocksAndSkipsExhaustedPin() = runBlocking {
         val keyManager = KeyManager.createForTesting(
             keys = mapOf(
                 Provider.GEMINI to listOf("test-gemini-key-6666"),
@@ -575,6 +610,7 @@ class AiEngineRoutingAndFallbackTest {
             speedMode = SpeedMode.FAST,
             pinnedModels = mapOf(Provider.GEMINI to "gemini-2.5-flash")
         )
+        val fallbackEvents = mutableListOf<Pair<String, String>>()
         val client = AiProviderClient(
             keyManager = keyManager,
             quotaTracker = quotaTracker,
@@ -583,24 +619,38 @@ class AiEngineRoutingAndFallbackTest {
                 server.url("/v1beta/models/$modelId:generateContent").toString()
             },
             groqChatUrl = server.url("/openai/v1/chat/completions").toString(),
-            retryDelayMs = { 0L }
+            retryDelayMs = { 0L },
+            onPinnedFallback = { from, to -> fallbackEvents.add(from to to) }
         )
 
         server.enqueue(dailyQuota429Response("gemini-2.5-flash"))
+        server.enqueue(geminiSuccessResponse("Auto rescued dead pin"))
 
         val first = client.transform("hello", AiCommand.FIX)
-        assertTrue(first is AiResult.Error)
-        val err1 = first as AiResult.Error
-        assertEquals(AiErrorKind.DAILY_QUOTA_EXHAUSTED, err1.kind)
-        assertTrue("Pinned flag must be surfaced", err1.isPinnedModel)
-        assertEquals("gemini-2.5-flash", err1.modelId)
-        assertEquals("Must fail fast with 1 HTTP call and NO switch", 1, server.requestCount)
+        assertTrue("Expected Auto fallback to rescue dead pinned model, got $first", first is AiResult.Success)
+        val ok1 = first as AiResult.Success
+        assertEquals("Auto rescued dead pin", ok1.text)
+        assertEquals("gemini-3.5-flash-lite", ok1.modelUsed)
+        assertEquals("gemini-2.5-flash", ok1.switchedFromModel)
+        assertTrue("switchedFromPinnedModel must be true", ok1.switchedFromPinnedModel)
+        assertEquals(listOf("gemini-2.5-flash" to "gemini-3.5-flash-lite"), fallbackEvents)
+        assertEquals("Must fail fast (0 retries on pin) + 1 fallback call = 2 HTTP calls", 2, server.requestCount)
+        assertTrue(quotaTracker.isExhausted("gemini-2.5-flash"))
 
-        // Second call while still exhausted -> 0 HTTP calls!
+        // Second call while pinned model is still exhausted -> skips pinned model with 0 HTTP calls to it, goes straight to Auto!
+        server.enqueue(geminiSuccessResponse("Direct to Auto fallback"))
         val second = client.transform("hello again", AiCommand.FIX)
-        assertTrue(second is AiResult.Error)
-        assertEquals(AiErrorKind.DAILY_QUOTA_EXHAUSTED, (second as AiResult.Error).kind)
-        assertEquals("Must not send any HTTP request to locally exhausted pinned model", 1, server.requestCount)
+        assertTrue(second is AiResult.Success)
+        val ok2 = second as AiResult.Success
+        assertEquals("gemini-3.5-flash-lite", ok2.modelUsed)
+        assertTrue(ok2.switchedFromPinnedModel)
+        assertEquals("Must skip cached exhausted pinned model and make only 1 HTTP call", 3, server.requestCount)
+        val req1 = server.takeRequest(2, TimeUnit.SECONDS)!!
+        val req2 = server.takeRequest(2, TimeUnit.SECONDS)!!
+        val req3 = server.takeRequest(2, TimeUnit.SECONDS)!!
+        assertEquals("/v1beta/models/gemini-2.5-flash:generateContent", req1.path)
+        assertEquals("/v1beta/models/gemini-3.5-flash-lite:generateContent", req2.path)
+        assertEquals("/v1beta/models/gemini-3.5-flash-lite:generateContent", req3.path)
     }
 
     @Test
@@ -668,7 +718,7 @@ class AiEngineRoutingAndFallbackTest {
         val registry = CommandRegistry.Builder()
             .registerLocalTriggers("?undo", "?redo", "?cut")
             .register("?sig", "Best regards, Abir", isAi = false, fromDatabase = true)
-            .register("/email", "abir@example.com", isAi = false, fromDatabase = true)
+            .register("?email", "abir@example.com", isAi = false, fromDatabase = true)
             .build()
         coordinator.updateRegistry(registry)
 
@@ -700,7 +750,7 @@ class AiEngineRoutingAndFallbackTest {
 
         // Standalone static snippet
         nowMs += 500L
-        port.type("/email ")
+        port.type("?email ")
         assertTrue(coordinator.onTextCandidates(listOf(port.text), port))
         assertEquals("abir@example.com", port.text)
 
@@ -967,14 +1017,19 @@ class AiEngineRoutingAndFallbackTest {
             keys = mapOf(Provider.GEMINI to listOf("test-gemini-key-pinned-404"))
         )
         val quotaTracker = QuotaTracker.createForTesting()
-        val modelPreferences = ModelPreferences.createForTesting(
+        val singleModelPrefs = ModelPreferences.createForTesting(
             speedMode = SpeedMode.FAST,
-            pinnedModels = mapOf(Provider.GEMINI to "gemini-2.5-flash-lite")
+            pinnedModels = mapOf(Provider.GEMINI to "gemini-2.5-flash-lite"),
+            fetchedModels = mapOf(
+                Provider.GEMINI to listOf(
+                    ModelCatalog.classifyModel("gemini-2.5-flash-lite", Provider.GEMINI)
+                )
+            )
         )
-        val client = AiProviderClient(
+        val singleModelClient = AiProviderClient(
             keyManager = keyManager,
             quotaTracker = quotaTracker,
-            modelPreferences = modelPreferences,
+            modelPreferences = singleModelPrefs,
             geminiModelUrlBuilder = { modelId, _ ->
                 server.url("/v1beta/models/$modelId:generateContent").toString()
             },
@@ -982,62 +1037,88 @@ class AiEngineRoutingAndFallbackTest {
         )
 
         var nowMs = 1_000L
-        val coordinator = ReplacementCoordinator(
+        val singleCoordinator = ReplacementCoordinator(
             scope = this,
-            clientProvider = { client },
+            clientProvider = { singleModelClient },
             clockMs = { nowMs },
             mainDispatcher = kotlinx.coroutines.Dispatchers.Unconfined
         )
-        coordinator.updateRegistry(
+        singleCoordinator.updateRegistry(
             CommandRegistry.Builder().register("?fix", AiCommand.FIX.instruction, isAi = true, isBuiltInAi = true).build()
         )
         val port = RecordingTextFieldPort()
 
-        // 1. Pinned unavailable model returns 404 -> 0 retries -> exact plain-language toast
+        // 1. Pinned unavailable model with NO fallback left returns 404 -> 0 retries -> exact plain-language toast
         server.enqueue(modelNotFound404Response("gemini-2.5-flash-lite"))
         port.type("first pinned test ?fix ")
-        assertTrue(coordinator.onTextCandidates(listOf(port.text), port))
+        assertTrue(singleCoordinator.onTextCandidates(listOf(port.text), port))
         val deadline1 = System.currentTimeMillis() + 5_000L
-        while (coordinator.isReplacing && System.currentTimeMillis() < deadline1) {
+        while (singleCoordinator.isReplacing && System.currentTimeMillis() < deadline1) {
             delay(5L)
         }
-        assertFalse("Coordinator must release isReplacing", coordinator.isReplacing)
+        assertFalse("Coordinator must release isReplacing", singleCoordinator.isReplacing)
         assertEquals(1, server.requestCount)
         assertEquals(
             "This model isn't available with your key — pick another in FixPop.",
             port.toasts.last()
         )
 
-        // 2. Second attempt on same pinned model -> 0 additional HTTP calls (cached unavailable) + same plain-language toast
+        // 2. Second attempt on same single-model pinned 404 -> 0 additional HTTP calls (cached unavailable) + same plain-language toast
         nowMs += 5_000L
         port.type("second pinned test ?fix ")
-        assertTrue(coordinator.onTextCandidates(listOf(port.text), port))
+        assertTrue(singleCoordinator.onTextCandidates(listOf(port.text), port))
         val deadline2 = System.currentTimeMillis() + 5_000L
-        while (coordinator.isReplacing && System.currentTimeMillis() < deadline2) {
+        while (singleCoordinator.isReplacing && System.currentTimeMillis() < deadline2) {
             delay(5L)
         }
-        assertFalse("Coordinator must release isReplacing", coordinator.isReplacing)
+        assertFalse("Coordinator must release isReplacing", singleCoordinator.isReplacing)
         assertEquals("Cached pinned unavailable model must make 0 HTTP calls", 1, server.requestCount)
         assertEquals(
             "This model isn't available with your key — pick another in FixPop.",
             port.toasts.last()
         )
 
-        // 3. Unpin -> Auto mode -> 3.5-flash-lite returns 404 -> switches to 3.5-flash -> exact switched toast
-        modelPreferences.setPinnedModel(Provider.GEMINI, null)
+        // 3. Item 3: Pinned unavailable model WITH Auto fallbacks available -> auto-switches (never hard-blocks!)
+        val fallbackLog = mutableListOf<Pair<String, String>>()
+        val multiModelPrefs = ModelPreferences.createForTesting(
+            speedMode = SpeedMode.FAST,
+            pinnedModels = mapOf(Provider.GEMINI to "gemini-2.5-flash-lite")
+        )
+        val multiClient = AiProviderClient(
+            keyManager = keyManager,
+            quotaTracker = quotaTracker,
+            modelPreferences = multiModelPrefs,
+            geminiModelUrlBuilder = { modelId, _ ->
+                server.url("/v1beta/models/$modelId:generateContent").toString()
+            },
+            retryDelayMs = { 0L },
+            onPinnedFallback = { from, to -> fallbackLog.add(from to to) }
+        )
+        val multiCoordinator = ReplacementCoordinator(
+            scope = this,
+            clientProvider = { multiClient },
+            clockMs = { nowMs },
+            mainDispatcher = kotlinx.coroutines.Dispatchers.Unconfined
+        )
+        multiCoordinator.updateRegistry(
+            CommandRegistry.Builder().register("?fix", AiCommand.FIX.instruction, isAi = true, isBuiltInAi = true).build()
+        )
+
+        // 2.5-flash-lite is already cached 404 -> skipped with 0 HTTP calls; 3.5-flash-lite returns 404 -> switches to 3.5-flash!
         server.enqueue(modelNotFound404Response("gemini-3.5-flash-lite"))
         server.enqueue(geminiSuccessResponse("Fixed via 3.5 Flash"))
         nowMs += 5_000L
         port.type("auto fallback test ?fix ")
-        assertTrue(coordinator.onTextCandidates(listOf(port.text), port))
+        assertTrue(multiCoordinator.onTextCandidates(listOf(port.text), port))
         val deadline3 = System.currentTimeMillis() + 5_000L
-        while (coordinator.isReplacing && System.currentTimeMillis() < deadline3) {
+        while (multiCoordinator.isReplacing && System.currentTimeMillis() < deadline3) {
             delay(5L)
         }
-        assertFalse("Coordinator must release isReplacing", coordinator.isReplacing)
+        assertFalse("Coordinator must release isReplacing", multiCoordinator.isReplacing)
         assertEquals("Fixed via 3.5 Flash", port.text)
+        assertEquals(listOf("gemini-2.5-flash-lite" to "gemini-3.5-flash"), fallbackLog)
         assertEquals(
-            "gemini-3.5-flash-lite isn't available with your key. Switched to gemini-3.5-flash.",
+            "gemini-2.5-flash-lite isn't available with your key. Switched to gemini-3.5-flash.",
             port.toasts.last()
         )
     }

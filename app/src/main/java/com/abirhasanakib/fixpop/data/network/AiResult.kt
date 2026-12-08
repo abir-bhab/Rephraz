@@ -10,6 +10,8 @@ enum class AiErrorKind {
     DAILY_QUOTA_EXHAUSTED,
     RATE_LIMITED,
     MODEL_UNAVAILABLE,
+    UNSUPPORTED_MODEL_TYPE,
+    SERVER_UNREACHABLE,
     AUTH_INVALID,
     NETWORK,
     TIMEOUT,
@@ -36,6 +38,7 @@ sealed class AiResult {
      * @param switchedFromModel Non-null when an automatic fallback switched away from an exhausted or unavailable model.
      * @param exhaustedResetTimeMs Reset epoch ms of [switchedFromModel] when a daily-quota fallback switch occurred.
      * @param switchedBecauseUnavailable True when the automatic switch occurred because [switchedFromModel] was unavailable (404) for the key.
+     * @param switchedFromPinnedModel True when the request fell back away from a user-pinned model to an Auto/other-provider candidate (Item 3).
      */
     data class Success(
         val text: String,
@@ -43,7 +46,8 @@ sealed class AiResult {
         val providerUsed: KeyManager.Provider? = null,
         val switchedFromModel: String? = null,
         val exhaustedResetTimeMs: Long? = null,
-        val switchedBecauseUnavailable: Boolean = false
+        val switchedBecauseUnavailable: Boolean = false,
+        val switchedFromPinnedModel: Boolean = false
     ) : AiResult()
 
     /**
@@ -56,6 +60,7 @@ sealed class AiResult {
      * @param modelId Optional model ID involved in the failure.
      * @param resetTimeMs Optional quota reset epoch ms (for daily quota exhaustion).
      * @param isPinnedModel True if the failure occurred on a user-pinned model that was not auto-switched.
+     * @param userMessage Plain-language user-visible reason for the failure (Item 12).
      */
     data class Error(
         val message: String,
@@ -64,7 +69,8 @@ sealed class AiResult {
         val kind: AiErrorKind = if (isTimeout) AiErrorKind.TIMEOUT else AiErrorKind.UNKNOWN,
         val modelId: String? = null,
         val resetTimeMs: Long? = null,
-        val isPinnedModel: Boolean = false
+        val isPinnedModel: Boolean = false,
+        val userMessage: String? = null
     ) : AiResult()
 
     /**

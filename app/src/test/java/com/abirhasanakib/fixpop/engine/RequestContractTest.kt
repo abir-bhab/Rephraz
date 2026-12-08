@@ -97,7 +97,7 @@ class RequestContractTest {
     }
 
     // ──────────────────────────────────────────────
-    // Item 7: Exact JSON request contract per model family
+    // Items 1 & 2: Exact JSON request contract per model family & SpeedMode
     // ──────────────────────────────────────────────
 
     @Test
@@ -118,7 +118,6 @@ class RequestContractTest {
 
         val rawBody = recorded.body.readUtf8()
         assertFalse("Gemini 3-class raw JSON must never contain thinkingBudget", rawBody.contains("thinkingBudget"))
-        assertFalse("Gemini 3-class raw JSON must never contain thinkingConfig", rawBody.contains("thinkingConfig"))
 
         val json = JSONObject(rawBody)
         assertEquals(
@@ -127,28 +126,44 @@ class RequestContractTest {
         )
         assertStandardSystemInstruction(json)
         assertStandardUserContents(json, AiCommand.FIX.instruction, payload)
-        assertGenerationConfigWithoutThinking(json.getJSONObject("generationConfig"))
+        assertGenerationConfigWithThinkingLevel(
+            json.getJSONObject("generationConfig"),
+            expectedLevel = "minimal",
+            context = "gemini-3.5-flash-lite/FAST"
+        )
     }
 
     @Test
-    fun gemini3Class_exactJsonSchema_acrossFastBalancedQuality_neverSendsThinkingConfig() = runBlocking {
-        val gemini3Models = listOf("gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-3.8-flash")
+    fun gemini3Class_exactJsonSchema_acrossFastBalancedQuality_sendsThinkingLevelAndNeverThinkingBudget() = runBlocking {
+        val gemini3Models = listOf(
+            "gemini-3.5-flash-lite",
+            "gemini-3.5-flash",
+            "gemini-3.8-flash",
+            "gemini-3.5-pro",
+            "gemini-3.1-pro"
+        )
         val payload = "thier meeting starts at 3pm with Dr. Patel"
 
         for (modelId in gemini3Models) {
+            val serializedBodiesByMode = linkedMapOf<SpeedMode, String>()
             for (mode in SpeedMode.entries) {
                 val client = createClient(speedMode = mode, pinnedModel = modelId)
                 server.enqueue(geminiSuccessResponse("Their meeting starts at 3pm with Dr. Patel."))
 
                 val result = client.transform(payload, AiCommand.FIX)
                 assertTrue("Expected success for $modelId/$mode, got $result", result is AiResult.Success)
+                assertEquals(
+                    "SpeedMode must NOT switch model class away from pinned $modelId",
+                    modelId,
+                    (result as AiResult.Success).modelUsed
+                )
 
                 val recorded = server.takeRequest(2, TimeUnit.SECONDS)!!
                 assertEquals("/v1beta/models/$modelId:generateContent", recorded.path)
 
                 val rawBody = recorded.body.readUtf8()
-                assertFalse("$modelId/$mode must NOT contain thinkingBudget", rawBody.contains("thinkingBudget"))
-                assertFalse("$modelId/$mode must NOT contain thinkingConfig", rawBody.contains("thinkingConfig"))
+                serializedBodiesByMode[mode] = rawBody
+                assertFalse("$modelId/$mode must NEVER contain thinkingBudget", rawBody.contains("thinkingBudget"))
 
                 val json = JSONObject(rawBody)
                 assertEquals(
@@ -158,8 +173,21 @@ class RequestContractTest {
                 )
                 assertStandardSystemInstruction(json)
                 assertStandardUserContents(json, AiCommand.FIX.instruction, payload)
-                assertGenerationConfigWithoutThinking(json.getJSONObject("generationConfig"), "$modelId/$mode")
+
+                val expectedLevel = ModelCatalog.gemini3ThinkingLevel(mode, modelId)
+                assertGenerationConfigWithThinkingLevel(
+                    json.getJSONObject("generationConfig"),
+                    expectedLevel = expectedLevel,
+                    context = "$modelId/$mode"
+                )
             }
+
+            // Item 2: All 3 speed modes MUST produce strictly distinct serialized JSON on the same pinned model
+            assertEquals(
+                "FAST, BALANCED, QUALITY must produce 3 distinct request payloads for $modelId",
+                3,
+                serializedBodiesByMode.values.toSet().size
+            )
         }
     }
 
@@ -237,6 +265,7 @@ class RequestContractTest {
             val rawBody = recorded.body.readUtf8()
             assertFalse("Gemma must NOT contain thinkingConfig", rawBody.contains("thinkingConfig"))
             assertFalse("Gemma must NOT contain thinkingBudget", rawBody.contains("thinkingBudget"))
+            assertFalse("Gemma must NOT contain thinkingLevel", rawBody.contains("thinkingLevel"))
             assertFalse("Gemma must NOT contain system_instruction", rawBody.contains("system_instruction"))
 
             val json = JSONObject(rawBody)
@@ -281,6 +310,7 @@ class RequestContractTest {
             val rawBody = recorded.body.readUtf8()
             assertFalse("Legacy Gemini must NOT contain thinkingConfig", rawBody.contains("thinkingConfig"))
             assertFalse("Legacy Gemini must NOT contain thinkingBudget", rawBody.contains("thinkingBudget"))
+            assertFalse("Legacy Gemini must NOT contain thinkingLevel", rawBody.contains("thinkingLevel"))
 
             val json = JSONObject(rawBody)
             assertEquals(
@@ -295,7 +325,7 @@ class RequestContractTest {
     }
 
     // ──────────────────────────────────────────────
-    // Item 8: Output Faithfulness guardrail in EVERY command's system prompt
+    // Items 8 & 15: Output Faithfulness + Same-Language/Script Guardrail in EVERY command
     // ──────────────────────────────────────────────
 
     @Test
@@ -324,6 +354,17 @@ class RequestContractTest {
         assertTrue(
             "Guardrail must demand outputting ONLY transformed text",
             lower.contains("output only the transformed text")
+        )
+        // Item 15: Same-language / same-script rule and translation faithfulness rule
+        assertTrue(
+            "Guardrail must enforce same-language and same-script rule including Bangla",
+            lower.contains("same language and script") &&
+                lower.contains("bangla") &&
+                lower.contains("never silently translate to english")
+        )
+        assertTrue(
+            "Guardrail must enforce translation faithfulness rule",
+            lower.contains("translation faithfulness rule") && lower.contains("target language")
         )
 
         // Collect every built-in AI command from FixPop_commands.json + AiCommand enum + aliases
@@ -361,7 +402,9 @@ class RequestContractTest {
             assertTrue("Command $trigger failed: $res", res is AiResult.Success)
 
             val recorded = server.takeRequest(2, TimeUnit.SECONDS)!!
-            val body = JSONObject(recorded.body.readUtf8())
+            val rawBody = recorded.body.readUtf8()
+            assertFalse("Gemini 3.5 Lite must NEVER send thinkingBudget for $trigger", rawBody.contains("thinkingBudget"))
+            val body = JSONObject(rawBody)
             val sysText = body
                 .getJSONObject("system_instruction")
                 .getJSONArray("parts")
@@ -380,9 +423,10 @@ class RequestContractTest {
                 "$instruction\n\n---\n\n$samplePayload",
                 userText
             )
-            assertFalse(
-                "Default Gemini 3.5 Lite request for $trigger must never contain thinkingConfig",
-                body.getJSONObject("generationConfig").has("thinkingConfig")
+            assertGenerationConfigWithThinkingLevel(
+                body.getJSONObject("generationConfig"),
+                expectedLevel = "minimal",
+                context = "default FAST $trigger"
             )
         }
     }
@@ -419,6 +463,23 @@ class RequestContractTest {
         assertEquals("maxOutputTokens mismatch ($context)", 4096, genConfig.getInt("maxOutputTokens"))
         assertEquals("topP mismatch ($context)", 0.9, genConfig.getDouble("topP"), 1e-6)
         assertEquals("topK mismatch ($context)", 40, genConfig.getInt("topK"))
+    }
+
+    private fun assertGenerationConfigWithThinkingLevel(
+        genConfig: JSONObject,
+        expectedLevel: String,
+        context: String = ""
+    ) {
+        assertEquals(
+            "Exact generationConfig keys mismatch ($context)",
+            setOf("temperature", "maxOutputTokens", "topP", "topK", "thinkingConfig"),
+            genConfig.keySet()
+        )
+        assertBaseGenerationParams(genConfig, context)
+        val thinkingConfig = genConfig.getJSONObject("thinkingConfig")
+        assertEquals("thinkingConfig must contain ONLY thinkingLevel ($context)", setOf("thinkingLevel"), thinkingConfig.keySet())
+        assertEquals("thinkingLevel mismatch ($context)", expectedLevel, thinkingConfig.getString("thinkingLevel"))
+        assertFalse("thinkingBudget must NEVER appear on Gemini 3 ($context)", thinkingConfig.has("thinkingBudget"))
     }
 
     private fun assertGenerationConfigWithoutThinking(genConfig: JSONObject, context: String = "") {
