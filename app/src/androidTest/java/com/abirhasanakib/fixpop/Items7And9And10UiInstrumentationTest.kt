@@ -374,18 +374,25 @@ class Items7And9And10UiInstrumentationTest {
                 val fullShot = File(picturesDir, "today_limit_home.png")
                 assertTrue("Emulator screenshot capture must succeed", device.takeScreenshot(fullShot))
 
+                val cardShot = File(picturesDir, "today_limit_card.png")
                 val fullBitmap = BitmapFactory.decodeFile(fullShot.absolutePath)
                 if (fullBitmap != null) {
                     val top = (titleObj.visibleBounds.top - 72).coerceAtLeast(0)
                     val bottom = (switchObj.visibleBounds.bottom + 72).coerceAtMost(fullBitmap.height)
                     val cropHeight = (bottom - top).coerceAtLeast(1)
                     val cropped = Bitmap.createBitmap(fullBitmap, 0, top, fullBitmap.width, cropHeight)
-                    val cardShot = File(picturesDir, "today_limit_card.png")
                     FileOutputStream(cardShot).use { out ->
                         cropped.compress(Bitmap.CompressFormat.PNG, 100, out)
                     }
                     cropped.recycle()
                     fullBitmap.recycle()
+                }
+
+                // Stage copies in /data/local/tmp so adb pull can retrieve them after test runner teardown
+                runShellCommand(instrumentation, "mkdir -p /data/local/tmp/fixpop-screenshots")
+                runShellCommand(instrumentation, "cp ${fullShot.absolutePath} /data/local/tmp/fixpop-screenshots/today_limit_home.png")
+                if (cardShot.exists()) {
+                    runShellCommand(instrumentation, "cp ${cardShot.absolutePath} /data/local/tmp/fixpop-screenshots/today_limit_card.png")
                 }
 
                 // Regression 1: Live quota count updates directly from QuotaTracker
@@ -445,5 +452,10 @@ class Items7And9And10UiInstrumentationTest {
             result = cm.primaryClip?.getItemAt(0)?.text?.toString().orEmpty()
         }
         return result
+    }
+
+    private fun runShellCommand(instrumentation: android.app.Instrumentation, command: String) {
+        val pfd = instrumentation.uiAutomation.executeShellCommand(command)
+        android.os.ParcelFileDescriptor.AutoCloseInputStream(pfd).use { it.readBytes() }
     }
 }
