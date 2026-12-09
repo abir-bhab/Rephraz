@@ -90,8 +90,12 @@ class AiProviderClient(
             "https://api.groq.com/openai/v1/models"
 
         // Bounded same-model retry limits & total command deadline budget
-        internal const val MAX_RETRIES = 2 // 1 initial + at most 1 retry on the SAME model for transient 429-RPM/5xx/timeout/IO
-        internal const val MAX_RPM_RETRIES = 1 // at most 1 short backoff retry for per-minute 429
+        internal const val MAX_RETRIES = 2 // 1 initial + at most 1 retry on the SAME model for transient 429-RPM/OTPM/5xx/timeout/IO
+        internal const val MAX_RPM_RETRIES = 1 // at most 1 retry for per-minute 429
+        internal const val MAX_REQUEST_TOO_LARGE_RETRIES = 1 // at most 1 reduced-max_tokens retry for OTPM / Request too large 429
+        internal const val DEFAULT_MAX_OUTPUT_TOKENS = 4096
+        internal const val PER_MINUTE_WAIT_BUFFER_MS = 300L // small safety buffer added to provider-stated per-minute wait
+        private const val MIN_RETRY_EXECUTION_MARGIN_MS = 500L // leave room inside total budget for the retry round-trip
         private const val MAX_RPM_BACKOFF_MS = 1_500L
         internal const val OVERALL_BUDGET_MS = 15_000L // Hard wall-clock cap well under 25s
 
@@ -165,8 +169,12 @@ class AiProviderClient(
             }
         }
 
+        internal fun formatWaitSeconds(ms: Long): String =
+            String.format(java.util.Locale.US, "%.1fs", ms.coerceAtLeast(0L) / 1_000.0)
+
         internal fun mapToModelFailureKind(kind: AiErrorKind): ModelFailureKind = when (kind) {
             AiErrorKind.NO_CREDITS -> ModelFailureKind.NO_CREDITS
+            AiErrorKind.REQUEST_TOO_LARGE -> ModelFailureKind.REQUEST_TOO_LARGE
             AiErrorKind.UNSUPPORTED_MODEL_TYPE -> ModelFailureKind.UNSUPPORTED_MODEL_TYPE
             AiErrorKind.MODEL_UNAVAILABLE -> ModelFailureKind.MODEL_GONE
             AiErrorKind.DAILY_QUOTA_EXHAUSTED -> ModelFailureKind.QUOTA_OVER
@@ -189,6 +197,7 @@ class AiProviderClient(
             resetTimeMs: Long? = null
         ): String = when (kind) {
             AiErrorKind.NO_CREDITS -> UserMessages.noCreditsMessage(provider)
+            AiErrorKind.REQUEST_TOO_LARGE -> UserMessages.REQUEST_TOO_LARGE
             AiErrorKind.UNSUPPORTED_MODEL_TYPE -> UserMessages.UNSUPPORTED_MODEL_TYPE
             AiErrorKind.SERVER_UNREACHABLE -> UserMessages.SERVER_UNREACHABLE
             AiErrorKind.MODEL_UNAVAILABLE -> UserMessages.MODEL_UNAVAILABLE_SELECTED
@@ -248,8 +257,9 @@ class AiProviderClient(
     private sealed class SingleRequestOutcome {
         data class Success(val text: String, val latencyMs: Long) : SingleRequestOutcome()
         data class NoCredits429(val message: String) : SingleRequestOutcome()
+        data class RequestTooLarge429(val message: String, val statedLimit: Int?) : SingleRequestOutcome()
         data class DailyQuota429(val message: String, val resetEpochMs: Long) : SingleRequestOutcome()
-        data class PerMinute429(val message: String) : SingleRequestOutcome()
+        data class PerMinute429(val message: String, val retryDelayMs: Long?) : SingleRequestOutcome()
         data class ModelUnavailable(val message: String, val code: Int = 404) : SingleRequestOutcome()
         data class UnsupportedModelType(val message: String, val code: Int) : SingleRequestOutcome()
         data class ServerUnreachable(val message: String) : SingleRequestOutcome()
@@ -460,7 +470,13 @@ class AiProviderClient(
 
         val totalKeys = keys.size
         val triedKeys = mutableSetOf<String>()
+        val learnedCap = quotaTracker.getLearnedOutputCap(provider, candidate.modelId)
+        var activeMaxOutputTokens = learnedCap?.coerceIn(
+            QuotaErrorClassifier.MIN_REDUCED_MAX_TOKENS,
+            DEFAULT_MAX_OUTPUT_TOKENS
+        ) ?: DEFAULT_MAX_OUTPUT_TOKENS
         var rpmRetriesUsed = 0
+        var requestTooLargeRetriesUsed = 0
         var lastError: AiResult.Error? = null
 
         for (attempt in 1..MAX_RETRIES) {
@@ -474,18 +490,33 @@ class AiProviderClient(
             triedKeys.add(apiKey)
 
             val thinkingDesc = describeThinkingControl(candidate, provider)
+            val capSuffix = if (activeMaxOutputTokens != DEFAULT_MAX_OUTPUT_TOKENS) {
+                " max_tokens=$activeMaxOutputTokens"
+            } else {
+                ""
+            }
             Log.d(
                 TAG,
                 "Attempt $attempt/$MAX_RETRIES provider=${provider.name} model=${candidate.modelId} " +
-                    "mode=${candidate.speedMode.name} thinking=$thinkingDesc pinned=$isPinned"
+                    "mode=${candidate.speedMode.name} thinking=$thinkingDesc pinned=$isPinned$capSuffix"
             )
             onDiagnostic?.invoke(
                 "NET_REQ",
                 "${provider.name}/${candidate.modelId} mode=${candidate.speedMode.name} " +
-                    "thinking=$thinkingDesc pinned=$isPinned attempt=$attempt/$MAX_RETRIES"
+                    "thinking=$thinkingDesc pinned=$isPinned attempt=$attempt/$MAX_RETRIES$capSuffix"
             )
 
-            when (val outcome = executeSingleRequest(provider, candidate, apiKey, payloadText, instruction, deadlineNanos)) {
+            when (
+                val outcome = executeSingleRequest(
+                    provider = provider,
+                    candidate = candidate,
+                    apiKey = apiKey,
+                    payloadText = payloadText,
+                    instruction = instruction,
+                    deadlineNanos = deadlineNanos,
+                    maxOutputTokens = activeMaxOutputTokens
+                )
+            ) {
                 is SingleRequestOutcome.Success -> {
                     quotaTracker.recordSuccess(candidate.modelId, outcome.latencyMs, keyFingerprint = keyFp)
                     onKeyValidationResult?.invoke(provider, true)
@@ -511,6 +542,49 @@ class AiProviderClient(
                         modelId = candidate.modelId,
                         isPinnedModel = isPinned,
                         userMessage = UserMessages.noCreditsMessage(provider),
+                        provider = provider
+                    )
+                }
+
+                is SingleRequestOutcome.RequestTooLarge429 -> {
+                    // Oversized request / OTPM 429 -> shrink maxOutputTokens under stated limit and retry ONCE.
+                    // Never resend an identical oversized request and never apply per-minute wait behaviour.
+                    val statedLimit = outcome.statedLimit
+                    val reducedMaxTokens = statedLimit?.let { QuotaErrorClassifier.computeReducedMaxTokens(it) }
+                    val remaining = remainingBudgetMs(deadlineNanos)
+                    val canShrinkAndRetry = requestTooLargeRetriesUsed < MAX_REQUEST_TOO_LARGE_RETRIES &&
+                        attempt < MAX_RETRIES &&
+                        remaining > 0L &&
+                        reducedMaxTokens != null &&
+                        reducedMaxTokens < activeMaxOutputTokens
+
+                    if (canShrinkAndRetry) {
+                        val nextMaxTokens = reducedMaxTokens!!
+                        requestTooLargeRetriesUsed++
+                        val previousMaxTokens = activeMaxOutputTokens
+                        activeMaxOutputTokens = nextMaxTokens
+                        quotaTracker.recordLearnedOutputCap(provider, candidate.modelId, nextMaxTokens)
+                        onDiagnostic?.invoke(
+                            "NET_RETRY",
+                            "attempt=$attempt/$MAX_RETRIES provider=${provider.name} model=${candidate.modelId} " +
+                                "code=429 type=REQUEST_TOO_LARGE limit=$statedLimit max_tokens=$nextMaxTokens prev_max_tokens=$previousMaxTokens"
+                        )
+                        continue
+                    }
+
+                    quotaTracker.recordFailure(candidate.modelId, ModelFailureKind.REQUEST_TOO_LARGE, keyFingerprint = keyFp)
+                    onDiagnostic?.invoke(
+                        "REQUEST_TOO_LARGE",
+                        "${provider.name}/${candidate.modelId} type=REQUEST_TOO_LARGE limit=${statedLimit ?: "unknown"} max_tokens=$activeMaxOutputTokens"
+                    )
+                    return AiResult.Error(
+                        message = outcome.message,
+                        code = 429,
+                        isTimeout = false,
+                        kind = AiErrorKind.REQUEST_TOO_LARGE,
+                        modelId = candidate.modelId,
+                        isPinnedModel = isPinned,
+                        userMessage = UserMessages.REQUEST_TOO_LARGE,
                         provider = provider
                     )
                 }
@@ -602,8 +676,8 @@ class AiProviderClient(
                 }
 
                 is SingleRequestOutcome.PerMinute429 -> {
-                    // Genuine per-minute rate limit -> at most 1 short backoff retry on the SAME model within budget
-                    quotaTracker.recordFailure(candidate.modelId, ModelFailureKind.RATE_LIMITED, keyFingerprint = keyFp)
+                    // Genuine per-minute rate limit -> wait provider-stated delay (+buffer) within total budget,
+                    // retry the SAME model once, and only mark failed if this command ultimately fails.
                     val error = AiResult.Error(
                         message = outcome.message,
                         code = 429,
@@ -617,15 +691,39 @@ class AiProviderClient(
                     lastError = error
                     val remaining = remainingBudgetMs(deadlineNanos)
                     if (rpmRetriesUsed < MAX_RPM_RETRIES && attempt < MAX_RETRIES && remaining > 0L) {
-                        rpmRetriesUsed++
-                        onDiagnostic?.invoke(
-                            "NET_RETRY",
-                            "attempt=$attempt/$MAX_RETRIES provider=${provider.name} model=${candidate.modelId} code=429 type=RPM"
-                        )
-                        val backoffMs = minOf(retryDelayMs(attempt), MAX_RPM_BACKOFF_MS, remaining)
-                        if (backoffMs > 0L) delay(backoffMs)
-                        continue
+                        val statedDelayMs = outcome.retryDelayMs
+                        if (statedDelayMs != null) {
+                            val waitMs = statedDelayMs + PER_MINUTE_WAIT_BUFFER_MS
+                            if (waitMs + MIN_RETRY_EXECUTION_MARGIN_MS > remaining) {
+                                onDiagnostic?.invoke(
+                                    "NET_RETRY_SKIP",
+                                    "attempt=$attempt/$MAX_RETRIES provider=${provider.name} model=${candidate.modelId} " +
+                                        "code=429 wait=${formatWaitSeconds(statedDelayMs)} remaining=${formatWaitSeconds(remaining)} reason=PER_MINUTE"
+                                )
+                                quotaTracker.recordFailure(candidate.modelId, ModelFailureKind.RATE_LIMITED, keyFingerprint = keyFp)
+                                return error
+                            }
+                            rpmRetriesUsed++
+                            onDiagnostic?.invoke(
+                                "NET_RETRY",
+                                "attempt=$attempt/$MAX_RETRIES provider=${provider.name} model=${candidate.modelId} " +
+                                    "code=429 wait=${formatWaitSeconds(statedDelayMs)} actualWait=${formatWaitSeconds(waitMs)} reason=PER_MINUTE"
+                            )
+                            delay(waitMs)
+                            continue
+                        } else {
+                            rpmRetriesUsed++
+                            val backoffMs = minOf(retryDelayMs(attempt), MAX_RPM_BACKOFF_MS, remaining)
+                            onDiagnostic?.invoke(
+                                "NET_RETRY",
+                                "attempt=$attempt/$MAX_RETRIES provider=${provider.name} model=${candidate.modelId} " +
+                                    "code=429 wait=${formatWaitSeconds(backoffMs)} reason=PER_MINUTE"
+                            )
+                            if (backoffMs > 0L) delay(backoffMs)
+                            continue
+                        }
                     }
+                    quotaTracker.recordFailure(candidate.modelId, ModelFailureKind.RATE_LIMITED, keyFingerprint = keyFp)
                     return error
                 }
 
@@ -730,13 +828,14 @@ class AiProviderClient(
         apiKey: String,
         payloadText: String,
         instruction: String,
-        deadlineNanos: Long
+        deadlineNanos: Long,
+        maxOutputTokens: Int = DEFAULT_MAX_OUTPUT_TOKENS
     ): SingleRequestOutcome {
         return try {
             val request = when (provider) {
-                Provider.GEMINI -> buildGeminiRequest(candidate, apiKey, payloadText, instruction)
-                Provider.GROQ -> buildGroqRequest(candidate, apiKey, payloadText, instruction)
-                Provider.OPENAI -> buildOpenAiRequest(candidate, apiKey, payloadText, instruction)
+                Provider.GEMINI -> buildGeminiRequest(candidate, apiKey, payloadText, instruction, maxOutputTokens)
+                Provider.GROQ -> buildGroqRequest(candidate, apiKey, payloadText, instruction, maxOutputTokens)
+                Provider.OPENAI -> buildOpenAiRequest(candidate, apiKey, payloadText, instruction, maxOutputTokens)
             }
 
             val reqStartNanos = System.nanoTime()
@@ -789,13 +888,32 @@ class AiProviderClient(
                             retryAfterHeader = retryAfter,
                             rateLimitResetHeader = resetHeader
                         )
+                        val parsedDelayMs = if (limitType == RateLimitType.PER_MINUTE) {
+                            QuotaErrorClassifier.parseRetryDelayMs(responseBody, retryAfter)
+                        } else {
+                            null
+                        }
+                        val parsedTokenLimit = if (limitType == RateLimitType.REQUEST_TOO_LARGE) {
+                            QuotaErrorClassifier.parseTokenLimit(responseBody)
+                        } else {
+                            null
+                        }
+                        val diagExtra = when (limitType) {
+                            RateLimitType.REQUEST_TOO_LARGE -> " limit=${parsedTokenLimit ?: "unknown"}"
+                            RateLimitType.PER_MINUTE -> parsedDelayMs?.let { " wait=${formatWaitSeconds(it)}" } ?: ""
+                            else -> ""
+                        }
                         onDiagnostic?.invoke(
                             "NET_HTTP_429",
-                            "${provider.name}/${candidate.modelId} type=$limitType: ${errorMsg.take(MAX_DIAGNOSTIC_ERROR_CHARS)}"
+                            "${provider.name}/${candidate.modelId} type=$limitType$diagExtra: ${errorMsg.take(MAX_DIAGNOSTIC_ERROR_CHARS)}"
                         )
                         return when (limitType) {
                             RateLimitType.NO_CREDITS -> SingleRequestOutcome.NoCredits429(
                                 message = "HTTP 429 (no credits): $errorMsg"
+                            )
+                            RateLimitType.REQUEST_TOO_LARGE -> SingleRequestOutcome.RequestTooLarge429(
+                                message = "HTTP 429 (request too large): $errorMsg",
+                                statedLimit = parsedTokenLimit
                             )
                             RateLimitType.DAILY_QUOTA -> {
                                 val resetMs = QuotaErrorClassifier.resolveResetEpochMs(
@@ -809,7 +927,8 @@ class AiProviderClient(
                                 )
                             }
                             RateLimitType.PER_MINUTE -> SingleRequestOutcome.PerMinute429(
-                                message = "HTTP 429 (rate limit): $errorMsg"
+                                message = "HTTP 429 (rate limit): $errorMsg",
+                                retryDelayMs = parsedDelayMs
                             )
                         }
                     }
@@ -1010,7 +1129,8 @@ class AiProviderClient(
     internal fun buildGeminiRequestPayload(
         candidate: ModelCandidate,
         payloadText: String,
-        instruction: String
+        instruction: String,
+        maxOutputTokens: Int = DEFAULT_MAX_OUTPUT_TOKENS
     ): JSONObject {
         val family = ModelCatalog.modelFamily(candidate.modelId, Provider.GEMINI)
         val isGemma = family == ModelFamily.GEMMA
@@ -1041,7 +1161,7 @@ class AiProviderClient(
 
             put("generationConfig", JSONObject().apply {
                 put("temperature", 0.3)
-                put("maxOutputTokens", 4096)
+                put("maxOutputTokens", maxOutputTokens)
                 put("topP", 0.9)
                 put("topK", 40)
                 when (family) {
@@ -1068,11 +1188,12 @@ class AiProviderClient(
         candidate: ModelCandidate,
         apiKey: String,
         payloadText: String,
-        instruction: String
+        instruction: String,
+        maxOutputTokens: Int = DEFAULT_MAX_OUTPUT_TOKENS
     ): Request {
         val url = geminiUrlBuilder?.invoke(apiKey)
             ?: geminiModelUrlBuilder(candidate.modelId, apiKey)
-        val payload = buildGeminiRequestPayload(candidate, payloadText, instruction)
+        val payload = buildGeminiRequestPayload(candidate, payloadText, instruction, maxOutputTokens)
 
         return Request.Builder()
             .url(url)
@@ -1086,12 +1207,14 @@ class AiProviderClient(
         candidate: ModelCandidate,
         apiKey: String,
         payloadText: String,
-        instruction: String
+        instruction: String,
+        maxOutputTokens: Int = DEFAULT_MAX_OUTPUT_TOKENS
     ): Request {
         val payload = buildChatCompletionPayload(
             model = candidate.modelId,
             payloadText = payloadText,
-            instruction = instruction
+            instruction = instruction,
+            maxOutputTokens = maxOutputTokens
         )
 
         return Request.Builder()
@@ -1106,7 +1229,8 @@ class AiProviderClient(
         candidate: ModelCandidate,
         apiKey: String,
         payloadText: String,
-        instruction: String
+        instruction: String,
+        maxOutputTokens: Int = DEFAULT_MAX_OUTPUT_TOKENS
     ): Request {
         val baseUrl = keyManager.getOpenAiBaseUrl().trimEnd('/')
         val url = "$baseUrl/chat/completions"
@@ -1114,7 +1238,8 @@ class AiProviderClient(
         val payload = buildChatCompletionPayload(
             model = candidate.modelId,
             payloadText = payloadText,
-            instruction = instruction
+            instruction = instruction,
+            maxOutputTokens = maxOutputTokens
         )
 
         return Request.Builder()
@@ -1128,7 +1253,8 @@ class AiProviderClient(
     private fun buildChatCompletionPayload(
         model: String,
         payloadText: String,
-        instruction: String
+        instruction: String,
+        maxOutputTokens: Int = DEFAULT_MAX_OUTPUT_TOKENS
     ): JSONObject {
         return JSONObject().apply {
             put("model", model)
@@ -1143,7 +1269,7 @@ class AiProviderClient(
                 })
             })
             put("temperature", 0.3)
-            put("max_tokens", 4096)
+            put("max_tokens", maxOutputTokens)
         }
     }
 

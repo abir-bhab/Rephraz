@@ -100,7 +100,8 @@ object TriggerEngine {
 
     /**
      * Match a dynamic `<activePrefix>translate:<lang>` trigger at the end of [cleanString]
-     * preceded by start-of-string or whitespace (Item 15).
+     * regardless of whether the character immediately before `<activePrefix>` is whitespace,
+     * a letter, a digit, or punctuation.
      *
      * Returns the canonical trigger string (e.g. `"?translate:es"`, `"!translate:fr"`) or null.
      */
@@ -114,21 +115,24 @@ object TriggerEngine {
         val lastToken = if (lastSpaceIdx < 0) cleanString else cleanString.substring(lastSpaceIdx + 1)
         val lowerToken = lastToken.lowercase()
         val dynamicHeader = "${prefix}translate:"
-        if (!lowerToken.startsWith(dynamicHeader)) return null
-        val langPart = lowerToken.substring(dynamicHeader.length)
+        val headerIdx = lowerToken.lastIndexOf(dynamicHeader)
+        if (headerIdx < 0) return null
+        val langPart = lowerToken.substring(headerIdx + dynamicHeader.length)
         if (!DYNAMIC_TRANSLATE_LANG_REGEX.matches(langPart)) return null
         val bareTrigger = "translate:$langPart"
         return AiCommand.resolveDynamicTranslationCommand(bareTrigger, prefix)?.trigger
     }
 
     /**
-     * Find the first trigger in [sortedTriggers] (or a dynamic `<activePrefix>translate:<lang>` trigger)
-     * that matches the end of [cleanString] (case-insensitive) AND is preceded by start-of-string
-     * or whitespace (word boundary).
+     * Find the longest registered trigger in [sortedTriggers] (or a dynamic
+     * `<activePrefix>translate:<lang>` trigger) that matches the exact end of [cleanString]
+     * (case-insensitive), regardless of whether the character before the trigger symbol is
+     * whitespace, a letter, a digit, or punctuation.
      *
      * Note: [cleanString] is already trimmed of trailing whitespace. For live typing events,
-     * prefer [matchTriggerWithDelimiter] or [matchBestCandidate] which also require an
-     * explicit trailing whitespace delimiter.
+     * prefer [matchTriggerWithDelimiter] or [matchBestCandidate] which require an explicit
+     * trailing whitespace activation boundary so mid-typing tokens like `?fixation` or
+     * `?important` never misfire.
      */
     fun matchSuffixTrigger(
         cleanString: String,
@@ -137,22 +141,22 @@ object TriggerEngine {
     ): String? {
         if (cleanString.isEmpty()) return null
         val staticMatch = sortedTriggers.firstOrNull { trigger ->
-            if (!cleanString.endsWith(trigger, ignoreCase = true)) {
-                false
-            } else {
-                val beforeIndex = cleanString.length - trigger.length
-                beforeIndex == 0 || cleanString[beforeIndex - 1].isWhitespace()
-            }
+            cleanString.endsWith(trigger, ignoreCase = true)
         }
-        if (staticMatch != null) return staticMatch
-        return matchDynamicTranslationTrigger(cleanString, activePrefix)
+        val dynamicMatch = matchDynamicTranslationTrigger(cleanString, activePrefix)
+        return when {
+            staticMatch == null -> dynamicMatch
+            dynamicMatch == null -> staticMatch
+            dynamicMatch.length > staticMatch.length -> dynamicMatch
+            else -> staticMatch
+        }
     }
 
     /**
      * Match a registered trigger ONLY when [raw] ends with an explicit trailing delimiter
-     * (' ', '\u00A0', '\n', '\t') and the token immediately preceding trailing whitespace
-     * is a registered trigger (or dynamic `<activePrefix>translate:<lang>`) preceded by
-     * start-of-string or whitespace.
+     * (' ', '\u00A0', '\n', '\t') and the text immediately preceding trailing whitespace
+     * ends with an exact registered trigger (or dynamic `<activePrefix>translate:<lang>`),
+     * with or without a separating space before the trigger symbol.
      *
      * @return Pair of (cleanStringWithoutTrailingWhitespace, matchedTrigger) or null.
      */
@@ -200,7 +204,8 @@ object TriggerEngine {
 
     /**
      * Expand a non-AI static snippet literally in-place, preserving any text typed
-     * before [matchedTrigger].
+     * before [matchedTrigger] and ensuring spaced (`Thanks, ?sig`) and no-space
+     * (`Thanks,?sig`) invocations produce identical expanded output.
      *
      * @return Pair of (originalTextBeforeTrigger, expandedText)
      */
@@ -210,7 +215,12 @@ object TriggerEngine {
         literalBody: String
     ): Pair<String, String> {
         val prefix = cleanString.substring(0, cleanString.length - matchedTrigger.length)
-        return prefix.trimEnd() to (prefix + literalBody)
+        val expanded = when {
+            prefix.isEmpty() -> literalBody
+            prefix.last().isWhitespace() -> prefix + literalBody
+            else -> "$prefix $literalBody"
+        }
+        return prefix.trimEnd() to expanded
     }
 
     private fun matchesLocalCommand(trigger: String, commandName: String, activePrefix: String): Boolean {

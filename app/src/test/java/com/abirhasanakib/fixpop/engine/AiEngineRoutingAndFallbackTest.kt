@@ -492,6 +492,7 @@ class AiEngineRoutingAndFallbackTest {
         )
         val quotaTracker = QuotaTracker.createForTesting()
         val backoffCalls = mutableListOf<Int>()
+        val diagnostics = mutableListOf<Pair<String, String>>()
         val client = AiProviderClient(
             keyManager = keyManager,
             quotaTracker = quotaTracker,
@@ -501,19 +502,37 @@ class AiEngineRoutingAndFallbackTest {
             retryDelayMs = { attempt ->
                 backoffCalls.add(attempt)
                 0L
-            }
+            },
+            onDiagnostic = { tag, detail -> diagnostics.add(tag to detail) }
         )
 
-        // Enqueue 5 per-minute 429s — under Item 3 retry cap (MAX_RETRIES = 2), must stop after 1 initial + 1 retry = 2 HTTP requests
+        // Enqueue 5 per-minute 429s with Retry-After: 2 — must wait the provider-stated 2s (+buffer),
+        // retry at most once (2 total HTTP requests), and return RATE_LIMITED.
         repeat(5) { server.enqueue(perMinute429Response()) }
 
+        val startMs = System.currentTimeMillis()
         val result = client.transform("hello", AiCommand.FIX)
+        val elapsedMs = System.currentTimeMillis() - startMs
+
         assertTrue(result is AiResult.Error)
         val err = result as AiResult.Error
         assertEquals(AiErrorKind.RATE_LIMITED, err.kind)
         assertEquals(429, err.code)
         assertEquals(UserMessages.RATE_LIMITED, err.userMessage)
-        assertEquals(listOf(1), backoffCalls)
+        assertTrue(
+            "Provider-stated Retry-After: 2 must replace fixed short backoff (backoffCalls=$backoffCalls)",
+            backoffCalls.isEmpty()
+        )
+        assertTrue(
+            "Retry must wait at least the provider-stated 2s before attempt 2 (elapsed=${elapsedMs}ms)",
+            elapsedMs >= 2_000L
+        )
+        assertTrue(
+            "NET_RETRY diagnostic must record parsed wait and PER_MINUTE reason: $diagnostics",
+            diagnostics.any { (tag, detail) ->
+                tag == "NET_RETRY" && detail.contains("wait=2.0s") && detail.contains("reason=PER_MINUTE")
+            }
+        )
         assertEquals("Per-minute 429 must make at most 1 initial + 1 retry = 2 requests", 2, server.requestCount)
         assertFalse("Per-minute 429 must NOT mark model daily-exhausted", quotaTracker.isExhausted("gemini-3.5-flash-lite"))
     }
