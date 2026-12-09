@@ -9,28 +9,36 @@ import java.net.NoRouteToHostException
 import java.net.SocketException
 import java.net.UnknownHostException
 
+import kotlin.math.ceil
+
 /**
  * Classification of HTTP 429 rate-limit / quota / billing responses.
  */
 enum class RateLimitType {
     /** Account or key has no credits / insufficient quota / inactive billing -> fail fast, 0 retries. */
     NO_CREDITS,
+    /** Request exceeds model's token/output-token limit (e.g. Groq OTPM / "Request too large" / "reduce max_tokens"). */
+    REQUEST_TOO_LARGE,
     /** Daily quota exhausted (RPD / TPD / daily free tier) -> fail fast, 0 retries, mark exhausted. */
     DAILY_QUOTA,
-    /** Short-window rate limit (RPM / TPM / burst) -> bounded short backoff retry. */
+    /** Short-window rate limit (RPM / TPM / burst) -> wait provider-stated delay within command budget. */
     PER_MINUTE
 }
 
 /**
  * Pure-Kotlin classifier that distinguishes:
  * - account-dead / no-credits / billing 429s (`NO_CREDITS`),
+ * - oversized-request / OTPM / reduce-max_tokens 429s (`REQUEST_TOO_LARGE`),
  * - daily-quota 429s (`DAILY_QUOTA`) vs per-minute 429s (`PER_MINUTE`) using response JSON details
  *   (`quotaId`, `quotaMetric`, `error.message`, `error.code`, `error.type`) and HTTP headers,
+ * - provider-stated retry delays (`try again in Xs`, `Retry-After`) and stated token limits (`Limit N`),
  * - unsupported / non-text model errors (speech, audio, TTS, STT, embedding, modality mismatch)
  *   so they are NEVER misclassified as daily quota, and
  * - unreachable server exceptions (connection refused, DNS failure, no route to host).
  */
 object QuotaErrorClassifier {
+
+    internal const val MIN_REDUCED_MAX_TOKENS = 32
 
     private val NO_CREDITS_INDICATORS = listOf(
         "no credits remaining",
@@ -51,6 +59,18 @@ object QuotaErrorClassifier {
         "payment required",
         "please add a payment method",
         "hard limit has been reached"
+    )
+
+    private val REQUEST_TOO_LARGE_INDICATORS = listOf(
+        "request too large",
+        "otpm",
+        "output tokens per minute",
+        "output_tokens_per_minute",
+        "reduce max_tokens",
+        "reduce `max_tokens`",
+        "reduce maxoutputtokens",
+        "reduce your message or max_tokens",
+        "please reduce your message size"
     )
 
     private val DAILY_INDICATORS = listOf(
@@ -128,35 +148,63 @@ object QuotaErrorClassifier {
 
     private val ZERO_LIMIT_REGEX = Regex("""\blimit\s*:\s*0\b""")
     private val ZERO_QUOTA_VALUE_REGEX = Regex(""""quotavalue"\s*:\s*"?0"?""")
+    private val TOKEN_LIMIT_REGEX = Regex("""\blimit\s*[:=]?\s*(\d[\d,]*)""", RegexOption.IGNORE_CASE)
+    private val RETRY_DELAY_MS_REGEX = Regex(
+        """(?:try\s+again\s+in|retry\s+(?:again\s+)?(?:in|after)|wait\s+(?:for\s+)?)\s*(\d+(?:\.\d+)?)\s*ms\b""",
+        RegexOption.IGNORE_CASE
+    )
+    private val RETRY_DELAY_MIN_SEC_REGEX = Regex(
+        """(?:try\s+again\s+in|retry\s+(?:again\s+)?(?:in|after)|wait\s+(?:for\s+)?)\s*(\d+)\s*m(?!s)(?:in(?:ute)?s?)?\s*(?:(\d+(?:\.\d+)?)\s*s(?:ec(?:ond)?s?)?)?""",
+        RegexOption.IGNORE_CASE
+    )
+    private val RETRY_DELAY_SEC_REGEX = Regex(
+        """(?:try\s+again\s+in|retry\s+(?:again\s+)?(?:in|after)|wait\s+(?:for\s+)?)\s*(\d+(?:\.\d+)?)\s*s(?:ec(?:ond)?s?)?\b""",
+        RegexOption.IGNORE_CASE
+    )
+    private val STRUCTURED_RETRY_DELAY_REGEX = Regex(
+        """"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"""",
+        RegexOption.IGNORE_CASE
+    )
 
+    /**
+     * Classify any HTTP 429 response in strict precedence order:
+     * (a) NO_CREDITS -> (b) REQUEST_TOO_LARGE -> (c) DAILY_QUOTA -> (d) PER_MINUTE.
+     */
     fun classify429(
         responseBody: String?,
         retryAfterHeader: String? = null,
         rateLimitResetHeader: String? = null
     ): RateLimitType {
-        // 0. Inspect body for account-dead / no-credits / billing errors, zero-quota limits,
-        //    and structured Google Gemini QuotaFailure details.
-        if (!responseBody.isNullOrBlank()) {
-            val bodyLower = responseBody.lowercase()
+        val bodyLower = responseBody?.lowercase().orEmpty()
 
-            // Explicit account-dead / no-credits / insufficient_quota / billing-inactive 429s
-            // (e.g. OpenAI "You have no credits remaining", "insufficient_quota").
+        // (a) Account-dead / no-credits / insufficient_quota / billing-inactive 429s
+        if (bodyLower.isNotEmpty()) {
             if (isNoCreditsBody(bodyLower)) {
                 return RateLimitType.NO_CREDITS
             }
+            if ("exceeded your current quota" in bodyLower &&
+                "billing" in bodyLower &&
+                "free_tier" !in bodyLower
+            ) {
+                return RateLimitType.NO_CREDITS
+            }
+        }
 
-            // Zero-quota / free-tier disabled models (e.g., Pro with limit: 0 or quotaValue: "0")
-            // will never succeed on retry -> treat immediately as DAILY_QUOTA (0 retries, mark exhausted).
+        // (b) Oversized request / OTPM / reduce max_tokens 429s — waiting cannot fix these
+        if (bodyLower.isNotEmpty() && isRequestTooLargeBody(bodyLower)) {
+            return RateLimitType.REQUEST_TOO_LARGE
+        }
+
+        // (c) Daily-quota / zero-limit 429s (structured details, headers, or body indicators)
+        if (!responseBody.isNullOrBlank()) {
             if (isZeroLimitBody(bodyLower)) {
                 return RateLimitType.DAILY_QUOTA
             }
 
-            // 1. Inspect structured Google Gemini QuotaFailure details first (most authoritative)
             val structured = inspectStructuredQuotaDetails(responseBody)
             if (structured != null) return structured
         }
 
-        // 2. Check headers for long reset durations (>= 5 minutes or hours indicate daily quota)
         val retryAfterSeconds = parseRetryAfterSeconds(retryAfterHeader)
         if (retryAfterSeconds != null && retryAfterSeconds >= 300L) {
             return RateLimitType.DAILY_QUOTA
@@ -168,28 +216,14 @@ object QuotaErrorClassifier {
             }
         }
 
-        // 3. Inspect body text / error message
-        val bodyLower = responseBody?.lowercase().orEmpty()
         val hasDailyText = DAILY_INDICATORS.any { it in bodyLower }
         val hasPerMinuteText = PER_MINUTE_INDICATORS.any { it in bodyLower }
 
-        if (hasDailyText && !hasPerMinuteText) {
-            return RateLimitType.DAILY_QUOTA
-        }
-        if (hasDailyText && hasPerMinuteText) {
-            // If both words appear, check whether a daily quota violation is explicitly named
+        if (hasDailyText) {
             return RateLimitType.DAILY_QUOTA
         }
         if (hasPerMinuteText) {
             return RateLimitType.PER_MINUTE
-        }
-
-        // OpenAI-style billing/quota message without Google free-tier/daily indicators -> NO_CREDITS
-        if ("exceeded your current quota" in bodyLower &&
-            "billing" in bodyLower &&
-            "free_tier" !in bodyLower
-        ) {
-            return RateLimitType.NO_CREDITS
         }
 
         // Google free-tier quota message without minute/RPM mention indicates daily/plan exhaustion
@@ -197,12 +231,101 @@ object QuotaErrorClassifier {
             return RateLimitType.DAILY_QUOTA
         }
 
-        // Default ambiguous 429 (e.g. generic "Resource exhausted" / "Rate limit exceeded") to PER_MINUTE
+        // (d) Default ambiguous 429 (e.g. generic "Resource exhausted" / "Rate limit exceeded") to PER_MINUTE
         return RateLimitType.PER_MINUTE
+    }
+
+    /**
+     * Parse the provider's stated retry wait duration in milliseconds from a PER_MINUTE 429
+     * error body (e.g. `"Please try again in 6.24s"`, `"try again in 2s"`, `"retryDelay": "4s"`)
+     * and/or the numeric `Retry-After` header (seconds form).
+     *
+     * Returns null when neither body nor header specifies a positive wait duration.
+     */
+    fun parseRetryDelayMs(
+        responseBody: String?,
+        retryAfterHeader: String? = null
+    ): Long? {
+        val bodyDelayMs = parseRetryDelayFromBodyMs(responseBody)
+        val headerDelayMs = parseRetryAfterDelayMs(retryAfterHeader)
+        return when {
+            bodyDelayMs != null && headerDelayMs != null -> maxOf(bodyDelayMs, headerDelayMs)
+            bodyDelayMs != null -> bodyDelayMs
+            else -> headerDelayMs
+        }
+    }
+
+    private fun parseRetryDelayFromBodyMs(responseBody: String?): Long? {
+        if (responseBody.isNullOrBlank()) return null
+
+        RETRY_DELAY_MS_REGEX.find(responseBody)?.let { match ->
+            val ms = match.groupValues[1].toDoubleOrNull()
+            if (ms != null && ms.isFinite() && ms > 0.0) {
+                return ceil(ms).toLong().coerceAtLeast(1L)
+            }
+        }
+
+        RETRY_DELAY_MIN_SEC_REGEX.find(responseBody)?.let { match ->
+            val mins = match.groupValues[1].toLongOrNull()
+            val secs = match.groupValues.getOrNull(2)?.takeIf { it.isNotEmpty() }?.toDoubleOrNull() ?: 0.0
+            if (mins != null && mins >= 0L && secs.isFinite() && secs >= 0.0) {
+                val totalMs = mins * 60_000L + ceil(secs * 1_000.0).toLong()
+                if (totalMs > 0L) return totalMs
+            }
+        }
+
+        RETRY_DELAY_SEC_REGEX.find(responseBody)?.let { match ->
+            val secs = match.groupValues[1].toDoubleOrNull()
+            if (secs != null && secs.isFinite() && secs > 0.0) {
+                return ceil(secs * 1_000.0).toLong().coerceAtLeast(1L)
+            }
+        }
+
+        STRUCTURED_RETRY_DELAY_REGEX.find(responseBody)?.let { match ->
+            val secs = match.groupValues[1].toDoubleOrNull()
+            if (secs != null && secs.isFinite() && secs > 0.0) {
+                return ceil(secs * 1_000.0).toLong().coerceAtLeast(1L)
+            }
+        }
+
+        return null
+    }
+
+    private fun parseRetryAfterDelayMs(header: String?): Long? {
+        val secs = header?.trim()?.toDoubleOrNull() ?: return null
+        if (!secs.isFinite() || secs <= 0.0) return null
+        return ceil(secs * 1_000.0).toLong().coerceAtLeast(1L)
+    }
+
+    /**
+     * Parse the stated token limit from a `REQUEST_TOO_LARGE` error body (e.g. `"Limit 1000"`).
+     * Returns null when no positive integer limit can be parsed.
+     */
+    fun parseTokenLimit(responseBody: String?): Int? {
+        if (responseBody.isNullOrBlank()) return null
+        val match = TOKEN_LIMIT_REGEX.find(responseBody) ?: return null
+        val digits = match.groupValues[1].replace(",", "")
+        return digits.toIntOrNull()?.takeIf { it > 0 }
+    }
+
+    /**
+     * Compute a reduced `maxOutputTokens` value that fits safely below [statedLimit]
+     * (leaving a 15% safety margin, clamped to 16..256 tokens).
+     * Returns null when [statedLimit] is too small to accommodate a usable output budget.
+     */
+    fun computeReducedMaxTokens(statedLimit: Int): Int? {
+        if (statedLimit <= 0) return null
+        val margin = (statedLimit * 15 / 100).coerceIn(16, 256)
+        val reduced = minOf(statedLimit - margin, statedLimit - 1)
+        return if (reduced >= MIN_REDUCED_MAX_TOKENS) reduced else null
     }
 
     private fun isNoCreditsBody(bodyLower: String): Boolean {
         return NO_CREDITS_INDICATORS.any { it in bodyLower }
+    }
+
+    private fun isRequestTooLargeBody(bodyLower: String): Boolean {
+        return REQUEST_TOO_LARGE_INDICATORS.any { it in bodyLower }
     }
 
     /**

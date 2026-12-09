@@ -42,7 +42,7 @@ import kotlinx.coroutines.withContext
  */
 class ProcessTextActivity : Activity() {
 
-    private data class ResolvedProcessCommand(
+    internal data class ResolvedProcessCommand(
         val trigger: String,
         val instruction: String
     )
@@ -82,13 +82,10 @@ class ProcessTextActivity : Activity() {
         val activePrefix = container.modelPreferences.getTriggerPrefix()
 
         // Determine the AI command from the text itself or default to <prefix>fix
-        val trimmedSelected = selectedText.trimEnd()
-        val detectedCommand = detectTrailingCommand(trimmedSelected, activePrefix)
+        val trimmedSelected = TriggerEngine.normalizeInput(selectedText)
+        val detectedCommand = resolveTrailingCommand(trimmedSelected, activePrefix)
         val payloadText = if (detectedCommand != null) {
-            trimmedSelected.substring(
-                0,
-                trimmedSelected.length - detectedCommand.trigger.length
-            ).trimEnd()
+            TriggerEngine.extractPayload(trimmedSelected, detectedCommand.trigger)
         } else {
             trimmedSelected
         }
@@ -236,45 +233,45 @@ class ProcessTextActivity : Activity() {
         }
     }
 
-    /**
-     * Detect if the selected text ends with a known AI command trigger or dynamic
-     * `<activePrefix>translate:<lang>` trigger using the active [activePrefix].
-     * e.g., "Some text ?formal" or "Some text !translate:es"
-     */
-    private fun detectTrailingCommand(
-        text: String,
-        activePrefix: String
-    ): ResolvedProcessCommand? {
-        val trimmed = text.trimEnd()
-        val lastSpace = trimmed.indexOfLast { it.isWhitespace() }
-        if (lastSpace < 0) {
-            return null
-        }
-        val lastWord = trimmed.substring(lastSpace + 1)
-        val prefix = activePrefix.trim().ifEmpty { TriggerEngine.DEFAULT_PREFIX }
-        if (!lastWord.startsWith(prefix, ignoreCase = true)) {
-            return null
-        }
-        val bare = TriggerEngine.stripPrefix(lastWord, prefix)
-        if (bare.isEmpty()) return null
-
-        AiCommand.resolveDynamicTranslationCommand(bare, prefix)?.let { dynamicCmd ->
-            return ResolvedProcessCommand(
-                trigger = lastWord,
-                instruction = TriggerEngine.sanitizePrompt(dynamicCmd.instruction)
-            )
-        }
-
-        val command = AiCommand.fromTrigger(bare) ?: return null
-        return ResolvedProcessCommand(
-            trigger = lastWord,
-            instruction = TriggerEngine.sanitizePrompt(command.instruction)
-        )
-    }
-
     override fun onDestroy() {
         super.onDestroy()
         processingScope?.cancel()
         processingScope = null
+    }
+
+    companion object {
+        /**
+         * Detect if the selected text ends with a known AI command trigger or dynamic
+         * `<activePrefix>translate:<lang>` trigger using the active [activePrefix],
+         * matching both spaced (`"Some text ?formal"`) and no-space (`"Some text?formal"`)
+         * forms via [TriggerEngine.matchSuffixTrigger].
+         */
+        internal fun resolveTrailingCommand(
+            text: String,
+            activePrefix: String
+        ): ResolvedProcessCommand? {
+            val clean = TriggerEngine.normalizeInput(text)
+            if (clean.isEmpty()) return null
+            val prefix = activePrefix.trim().lowercase().ifEmpty { TriggerEngine.DEFAULT_PREFIX }
+            val sortedTriggers = TriggerEngine.sortTriggers(
+                AiCommand.entries.flatMap { TriggerEngine.prefixedForms(it.trigger, prefix) }
+            )
+            val matched = TriggerEngine.matchSuffixTrigger(clean, sortedTriggers, prefix) ?: return null
+            val bare = TriggerEngine.stripPrefix(matched, prefix)
+            if (bare.isEmpty()) return null
+
+            AiCommand.resolveDynamicTranslationCommand(bare, prefix)?.let { dynamicCmd ->
+                return ResolvedProcessCommand(
+                    trigger = matched,
+                    instruction = TriggerEngine.sanitizePrompt(dynamicCmd.instruction)
+                )
+            }
+
+            val command = AiCommand.fromTrigger(bare) ?: return null
+            return ResolvedProcessCommand(
+                trigger = matched,
+                instruction = TriggerEngine.sanitizePrompt(command.instruction)
+            )
+        }
     }
 }

@@ -84,19 +84,28 @@ class TriggerEngineTest {
     }
 
     @Test
-    fun matchSuffixTrigger_enforcesWordBoundaryAndIgnoresOrdinaryWordsAndUrls() {
+    fun matchSuffixTrigger_ignoresOrdinaryWordsAndUnknownSuffixesAndSupportsNoSpaceTriggers() {
         val rawTriggers = listOf("?en", "?ft", "?red", "?fix", "?ans", "?bn")
         val triggers = TriggerEngine.sortTriggers(rawTriggers.flatMap { TriggerEngine.prefixedForms(it) })
 
+        // Ordinary words without trigger symbol NEVER match
         assertNull(TriggerEngine.matchSuffixTrigger("I have seen", triggers))
         assertNull(TriggerEngine.matchSuffixTrigger("Turn left", triggers))
         assertNull(TriggerEngine.matchSuffixTrigger("Everything is covered", triggers))
         assertNull(TriggerEngine.matchSuffixTrigger("Add a prefix", triggers))
         assertNull(TriggerEngine.matchSuffixTrigger("Check the plans", triggers))
-        // Word boundary prevents firing on URLs or glued tokens
-        assertNull(TriggerEngine.matchSuffixTrigger("https://example.com?en", triggers))
-        assertNull(TriggerEngine.matchTriggerWithDelimiter("https://example.com?en ", triggers))
-        assertNull(TriggerEngine.matchTriggerWithDelimiter("foo?fix ", triggers))
+
+        // Extended / unknown suffixes after trigger symbol NEVER match
+        assertNull(TriggerEngine.matchTriggerWithDelimiter("foo?fixation ", triggers))
+        assertNull(TriggerEngine.matchTriggerWithDelimiter("foo?fixes ", triggers))
+        assertNull(TriggerEngine.matchTriggerWithDelimiter("foo?unknown ", triggers))
+        assertNull(TriggerEngine.matchTriggerWithDelimiter("https://example.com?lang=en ", triggers))
+
+        // No-space exact triggers match cleanly at the activation boundary (Item 2)
+        assertEquals("?fix", TriggerEngine.matchSuffixTrigger("foo?fix", triggers))
+        assertEquals("foo?fix" to "?fix", TriggerEngine.matchTriggerWithDelimiter("foo?fix ", triggers))
+        assertEquals("?en", TriggerEngine.matchSuffixTrigger("hello?en", triggers))
+        assertEquals("hello?en" to "?en", TriggerEngine.matchTriggerWithDelimiter("hello?en ", triggers))
 
         // Standalone trigger at start-of-string IS allowed (e.g., "?undo ", "?sig ")
         assertEquals("?fix", TriggerEngine.matchSuffixTrigger("?fix", triggers))
@@ -342,7 +351,7 @@ class TriggerEngineTest {
     }
 
     @Test
-    fun item15_dynamicTranslateTriggerMatchesAnyLanguageAndActivePrefixWithWordBoundary() {
+    fun item15_dynamicTranslateTriggerMatchesAnyLanguageAndActivePrefixWithSpacedAndNoSpaceForms() {
         val qRegistry = CommandRegistry.Builder("?")
             .register("?fix", AiCommand.FIX.instruction, isAi = true, isBuiltInAi = true)
             .build()
@@ -352,8 +361,16 @@ class TriggerEngineTest {
             qRegistry.matchBestCandidate(listOf("Good morning ?translate:es "))
         )
         assertEquals(
+            "Good morning?translate:es" to "?translate:es",
+            qRegistry.matchBestCandidate(listOf("Good morning?translate:es "))
+        )
+        assertEquals(
             "Hello world ?translate:japanese" to "?translate:japanese",
             qRegistry.matchBestCandidate(listOf("Hello world ?translate:japanese "))
+        )
+        assertEquals(
+            "Hello world?translate:bn" to "?translate:bn",
+            qRegistry.matchBestCandidate(listOf("Hello world?translate:bn "))
         )
         assertTrue(qRegistry.containsTrigger("?translate:fr"))
         val spanishInstruction = qRegistry.getInstruction("?translate:es")
@@ -366,12 +383,14 @@ class TriggerEngineTest {
             spanishInstruction == CommandRegistry.DEFAULT_FALLBACK_INSTRUCTION
         )
 
-        // Word boundary & malformed guards
-        assertNull(qRegistry.matchBestCandidate(listOf("https://example.com?translate:es ")))
+        // Malformed, mid-text, and wrong-prefix guards
+        assertNull(qRegistry.matchBestCandidate(listOf("hello ?translate:es world ")))
         assertNull(qRegistry.matchBestCandidate(listOf("hello ?translate: ")))
+        assertNull(qRegistry.matchBestCandidate(listOf("hello?translate: ")))
         assertNull(qRegistry.matchBestCandidate(listOf("hello !translate:es ")))
+        assertNull(qRegistry.matchBestCandidate(listOf("hello!translate:es ")))
 
-        // Non-default prefix ('!') works for dynamic translate and rejects '?'
+        // Non-default prefix ('!') works for dynamic translate (spaced & no-space) and rejects '?'
         val bangRegistry = CommandRegistry.Builder("!")
             .register("?fix", AiCommand.FIX.instruction, isAi = true, isBuiltInAi = true)
             .build()
@@ -379,7 +398,12 @@ class TriggerEngineTest {
             "Hello world !translate:fr" to "!translate:fr",
             bangRegistry.matchBestCandidate(listOf("Hello world !translate:fr "))
         )
+        assertEquals(
+            "Hello world!translate:fr" to "!translate:fr",
+            bangRegistry.matchBestCandidate(listOf("Hello world!translate:fr "))
+        )
         assertNull(bangRegistry.matchBestCandidate(listOf("Hello world ?translate:fr ")))
+        assertNull(bangRegistry.matchBestCandidate(listOf("Hello world?translate:fr ")))
         val frenchInstruction = bangRegistry.getInstruction("!translate:fr")
         assertTrue(
             "Dynamic instruction should target French, got: $frenchInstruction",
