@@ -21,6 +21,7 @@ object UserMessages {
     const val NETWORK_PROBLEM = "Network problem — check connection."
     const val REQUEST_TIMED_OUT = "Request timed out — check connection and try again."
     const val RATE_LIMITED = "Too many requests — wait a moment and try again."
+    const val REQUEST_TOO_LARGE = "This model's output limit is very small — try a shorter text or switch model."
     const val AUTH_INVALID = "API key rejected — open FixPop to check your key."
     const val SERVER_ERROR = "AI service temporarily unavailable — try again shortly."
     const val EMPTY_RESPONSE = "Couldn't transform text — empty response from AI."
@@ -75,6 +76,7 @@ object UserMessages {
         provider: Provider? = null
     ): String = when (kind) {
         ModelFailureKind.NO_CREDITS -> noCreditsCaption(provider)
+        ModelFailureKind.REQUEST_TOO_LARGE -> "Model output limit too small"
         ModelFailureKind.UNSUPPORTED_MODEL_TYPE -> "Can't process text (wrong model type)"
         ModelFailureKind.MODEL_GONE -> "Model gone (404)"
         ModelFailureKind.QUOTA_OVER -> {
@@ -126,6 +128,7 @@ object UserMessages {
         val explicitMessage = error.userMessage?.trim()?.takeIf { it.isNotEmpty() }
         return when (error.kind) {
             AiErrorKind.NO_CREDITS -> explicitMessage ?: noCreditsMessage(error.provider)
+            AiErrorKind.REQUEST_TOO_LARGE -> explicitMessage ?: REQUEST_TOO_LARGE
             AiErrorKind.DAILY_QUOTA_EXHAUSTED -> dailyLimitReached(error.modelId, error.resetTimeMs, zoneId)
             AiErrorKind.MODEL_UNAVAILABLE -> explicitMessage ?: MODEL_UNAVAILABLE_SELECTED
             AiErrorKind.UNSUPPORTED_MODEL_TYPE -> explicitMessage ?: UNSUPPORTED_MODEL_TYPE

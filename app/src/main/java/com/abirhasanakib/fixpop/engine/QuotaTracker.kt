@@ -4,6 +4,7 @@ package com.abirhasanakib.fixpop.engine
 import android.content.Context
 import android.content.SharedPreferences
 import android.util.Log
+import com.abirhasanakib.fixpop.data.secure.KeyManager.Provider
 import com.abirhasanakib.fixpop.service.ServiceDiagnostics
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -19,6 +20,7 @@ import java.time.ZonedDateTime
  */
 enum class ModelFailureKind {
     NO_CREDITS,
+    REQUEST_TOO_LARGE,
     UNSUPPORTED_MODEL_TYPE,
     MODEL_GONE,
     QUOTA_OVER,
@@ -145,6 +147,22 @@ class QuotaTracker private constructor(
             return clean
         }
 
+        private fun normalizeOutputCapKey(provider: Provider, modelId: String): String? {
+            val normModel = normalizeValidKey(modelId) ?: return null
+            return "${provider.name}|$normModel"
+        }
+
+        private fun parseStoredOutputCapKey(rawKey: String?): String? {
+            val trimmed = rawKey?.trim() ?: return null
+            val sep = trimmed.indexOf('|')
+            if (sep <= 0 || sep >= trimmed.length - 1) return null
+            val providerName = trimmed.substring(0, sep).trim()
+            val provider = Provider.entries.find { it.name.equals(providerName, ignoreCase = true) }
+                ?: return null
+            val normModel = normalizeValidKey(trimmed.substring(sep + 1)) ?: return null
+            return "${provider.name}|$normModel"
+        }
+
         private fun logDiscard(detail: String) {
             runCatching { Log.w(TAG, "QUOTA_DISCARD: $detail") }
             ServiceDiagnostics.log("QUOTA_DISCARD", detail)
@@ -159,6 +177,8 @@ class QuotaTracker private constructor(
     private val lastFailureKinds = mutableMapOf<String, ModelFailureKind>()
     private val exhaustedUntil = mutableMapOf<String, Long>()
     private val unavailableByKey = mutableMapOf<String, MutableSet<String>>()
+    // "PROVIDER|normalizedModelId" -> learned reduced maxOutputTokens cap (Item 6)
+    private val learnedOutputCaps = mutableMapOf<String, Int>()
     // scope ("" = global default, or non-reversible keyFingerprint) -> (modelId -> stats)
     private val healthStatsByScope = mutableMapOf<String, MutableMap<String, ModelHealthStats>>()
 
@@ -443,6 +463,45 @@ class QuotaTracker private constructor(
     }
 
     /**
+     * Persist a learned reduced `maxOutputTokens` cap for [provider] + [modelId] after a
+     * `REQUEST_TOO_LARGE` / OTPM rejection so subsequent commands use the smaller output limit
+     * from attempt 1. Scoped strictly to [provider] + [modelId] — never global.
+     */
+    fun recordLearnedOutputCap(provider: Provider, modelId: String, maxOutputTokens: Int) {
+        if (maxOutputTokens <= 0) return
+        val key = normalizeOutputCapKey(provider, modelId) ?: return
+        synchronized(lock) {
+            if (learnedOutputCaps[key] != maxOutputTokens) {
+                learnedOutputCaps[key] = maxOutputTokens
+                saveToPrefsLocked()
+            }
+        }
+    }
+
+    /**
+     * Return the previously learned reduced `maxOutputTokens` cap for [provider] + [modelId],
+     * or null if no cap has been learned (default 4096 applies).
+     */
+    fun getLearnedOutputCap(provider: Provider, modelId: String): Int? {
+        val key = normalizeOutputCapKey(provider, modelId) ?: return null
+        return synchronized(lock) {
+            learnedOutputCaps[key]
+        }
+    }
+
+    /**
+     * Clear any learned output cap recorded for [provider] + [modelId].
+     */
+    fun clearLearnedOutputCap(provider: Provider, modelId: String) {
+        val key = normalizeOutputCapKey(provider, modelId) ?: return
+        synchronized(lock) {
+            if (learnedOutputCaps.remove(key) != null) {
+                saveToPrefsLocked()
+            }
+        }
+    }
+
+    /**
      * Return today's quota snapshot for [modelId] (attempt count, honest success/failure counts,
      * failure reason, known free-tier daily limit or null, and exhausted state).
      */
@@ -483,6 +542,7 @@ class QuotaTracker private constructor(
             lastFailureKinds.clear()
             exhaustedUntil.clear()
             unavailableByKey.clear()
+            learnedOutputCaps.clear()
             healthStatsByScope.clear()
             saveToPrefsLocked()
             publishLocked(now)
@@ -687,6 +747,23 @@ class QuotaTracker private constructor(
                 }.onFailure { logDiscard("healthStatsByKey entry fp=$rawFp err=${it.javaClass.simpleName}") }
             }
         }.onFailure { logDiscard("healthStatsByKey err=${it.javaClass.simpleName}") }
+
+        runCatching {
+            val capsObj = root.optJSONObject("learnedOutputCaps") ?: return@runCatching
+            val keys = capsObj.keys()
+            while (keys.hasNext()) {
+                val rawKey = keys.next()
+                runCatching {
+                    val key = parseStoredOutputCapKey(rawKey)
+                    val value = SafeJson.optPositiveIntOrNull(capsObj, rawKey)
+                    if (key != null && value != null) {
+                        learnedOutputCaps[key] = value
+                    } else {
+                        logDiscard("learnedOutputCaps invalid entry key=$rawKey val=${capsObj.opt(rawKey)}")
+                    }
+                }.onFailure { logDiscard("learnedOutputCaps entry key=$rawKey err=${it.javaClass.simpleName}") }
+            }
+        }.onFailure { logDiscard("learnedOutputCaps err=${it.javaClass.simpleName}") }
     }
 
     private fun parseHealthStatsMapLocked(
@@ -791,6 +868,11 @@ class QuotaTracker private constructor(
                         }
                     }
                 })
+                if (learnedOutputCaps.isNotEmpty()) {
+                    put("learnedOutputCaps", JSONObject().apply {
+                        learnedOutputCaps.forEach { (k, v) -> put(k, v) }
+                    })
+                }
                 val globalHealth = healthStatsByScope[GLOBAL_HEALTH_SCOPE].orEmpty()
                 put("healthStats", serializeHealthStatsMapLocked(globalHealth))
                 put("healthStatsByKey", JSONObject().apply {
