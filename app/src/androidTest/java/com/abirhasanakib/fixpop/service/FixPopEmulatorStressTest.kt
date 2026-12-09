@@ -19,8 +19,10 @@ import com.abirhasanakib.fixpop.engine.SettingsIntents
 import com.abirhasanakib.fixpop.engine.SetupManager
 import com.abirhasanakib.fixpop.engine.SpeedMode
 import okhttp3.OkHttpClient
+import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
 import okhttp3.mockwebserver.SocketPolicy
 import org.json.JSONArray
 import org.json.JSONObject
@@ -35,6 +37,7 @@ import org.junit.runner.RunWith
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.net.InetAddress
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.TimeUnit
 
 /**
@@ -147,6 +150,22 @@ class FixPopEmulatorStressTest {
     @Test
     fun twentyPlusConsecutiveReplacements_includingTimeoutRecoveryAndAllKeyCommands() {
         val targetPackage = InstrumentationRegistry.getInstrumentation().targetContext.packageName
+        // Non-blocking dispatcher: any Cycle #12 timeout retry/fallback request (body contains "will time out")
+        // ALWAYS gets NO_RESPONSE without ever blocking on a QueueDispatcher or stealing Cycle #13+'s response.
+        val responseQueue = ConcurrentLinkedQueue<MockResponse>()
+        mockWebServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val bodyText = request.body.clone().readUtf8()
+                if (bodyText.contains("will time out")) {
+                    return MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE)
+                }
+                return responseQueue.poll()
+                    ?: MockResponse()
+                        .setResponseCode(500)
+                        .setBody("""{"error":{"message":"Unexpected request with empty test queue"}}""")
+            }
+        }
+
         ActivityScenario.launch(TestEditorActivity::class.java).use { scenario ->
             // Wait until TestEditorActivity has window focus and EditText holds input focus.
             // If a headless-emulator system dialog/keyguard steals focus, dismiss it via shell
@@ -196,7 +215,7 @@ class FixPopEmulatorStressTest {
             )
             for ((index, spec) in firstBatch.withIndex()) {
                 val (prefix, delimiter, aiOutput) = spec
-                mockWebServer.enqueue(geminiSuccessResponse(aiOutput))
+                responseQueue.add(geminiSuccessResponse(aiOutput))
                 if (index == 0) {
                     // Append Space to the already-typed "hello wrld ?human"
                     appendEditorText(scenario, delimiter)
@@ -231,19 +250,15 @@ class FixPopEmulatorStressTest {
             awaitReplacement(scenario, "", "Cycle 10 ?redo after ?cut")
 
             // ── 5. Cycle 11: Transient HTTP 503 -> automatic retry -> succeeds! ──
-            mockWebServer.enqueue(MockResponse().setResponseCode(503).setBody("""{"error":{"message":"Temporarily overloaded"}}"""))
-            mockWebServer.enqueue(geminiSuccessResponse("Recovered after 503"))
+            responseQueue.add(MockResponse().setResponseCode(503).setBody("""{"error":{"message":"Temporarily overloaded"}}"""))
+            responseQueue.add(geminiSuccessResponse("Recovered after 503"))
             setEditorText(scenario, "retry test ?fix ")
             awaitReplacement(scenario, "Recovered after 503", "Cycle 11 HTTP 503 recovery")
 
-            // ── 6. Cycle 12: Server timeout across all 3 attempts -> NET_RESET + releases lock ──
-            repeat(3) {
-                mockWebServer.enqueue(
-                    MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE)
-                )
-            }
+            // ── 6. Cycle 12: Server timeout across retries/fallbacks -> NET_RESET + releases lock ──
+            // Dispatcher returns NO_RESPONSE for every request carrying "will time out".
             setEditorText(scenario, "will time out ?fix ")
-            waitUntil(timeoutMs = 15_000L, description = "Cycle 12 timeout completes and releases isReplacing") {
+            waitUntil(timeoutMs = 20_000L, description = "Cycle 12 timeout completes and releases isReplacing") {
                 val svc = TextReplaceService.instance
                 val snap = ServiceDiagnostics.snapshot()
                 svc != null && !svc.isReplacingForTesting() &&
@@ -259,7 +274,7 @@ class FixPopEmulatorStressTest {
             postRecoveryTriggers.forEachIndexed { idx, trigger ->
                 val cycleNum = 13 + idx
                 val expected = "Post-recovery #$cycleNum via $trigger"
-                mockWebServer.enqueue(geminiSuccessResponse(expected))
+                responseQueue.add(geminiSuccessResponse(expected))
                 setEditorText(scenario, "message $cycleNum $trigger ")
                 awaitReplacement(scenario, expected, "Cycle #$cycleNum ($trigger)")
             }
@@ -293,14 +308,24 @@ class FixPopEmulatorStressTest {
             assertTrue("Expected at least 16 successful AI cycles, got ${health.successCount}", health.successCount >= 16)
             assertTrue("Expected at least 1 NET_RESET, got ${health.netResetCount}", health.netResetCount >= 1)
             assertTrue(
-                "Default Lite model quota counter must track requests",
-                testQuotaTracker.getModelQuota(ModelCatalog.DEFAULT_GEMINI_MODEL).todayCount >= 16
+                "Default Lite model quota counter must track initial requests",
+                testQuotaTracker.getModelQuota(ModelCatalog.DEFAULT_GEMINI_MODEL).todayCount >= 6
+            )
+            val totalTrackedRequests = testQuotaTracker.snapshot().values.sumOf { it.todayCount }
+            val totalTrackedSuccesses = testQuotaTracker.snapshot().values.sumOf { it.successCount }
+            assertTrue(
+                "Quota tracker must record all requests for the selected model (>= 16), got $totalTrackedRequests",
+                totalTrackedRequests >= 16
+            )
+            assertTrue(
+                "Quota tracker must record all honest successes for the selected model (>= 16), got $totalTrackedSuccesses",
+                totalTrackedSuccesses >= 16
             )
         }
     }
 
     @Test
-    fun dailyQuotaFallback_setupDetection_andEngineSnapshot_onRealEmulator() {
+    fun manualModelSelection_daily429And404FailFast_setupDetection_andEngineSnapshot_onRealEmulator() {
         val targetContext = InstrumentationRegistry.getInstrumentation().targetContext
         val targetPackage = targetContext.packageName
 
@@ -322,7 +347,7 @@ class FixPopEmulatorStressTest {
 
         ActivityScenario.launch(TestEditorActivity::class.java).use { scenario ->
             var lastNudgeMs = System.currentTimeMillis()
-            waitUntil(timeoutMs = 15_000L, description = "TestEditorActivity focus for fallback test") {
+            waitUntil(timeoutMs = 15_000L, description = "TestEditorActivity focus for manual model test") {
                 var hasWinFocus = false
                 var hasEditFocus = false
                 scenario.onActivity { activity ->
@@ -341,7 +366,7 @@ class FixPopEmulatorStressTest {
                 false
             }
 
-            // 1. Primary default model (gemini-3.5-flash-lite) hits daily-quota 429 -> 0 retries -> auto-falls back to gemini-3.5-flash!
+            // 1. Starter default (gemini-3.5-flash-lite) hits daily-quota 429 -> 0 retries, NO automatic fallback!
             val daily429Body = """
                 {
                   "error": {
@@ -360,26 +385,31 @@ class FixPopEmulatorStressTest {
                 }
             """.trimIndent()
             mockWebServer.enqueue(MockResponse().setResponseCode(429).setBody(daily429Body))
-            mockWebServer.enqueue(geminiSuccessResponse("Fallback 3.5 Flash succeeded"))
 
             setEditorText(scenario, "daily quota test ?fix ")
-            awaitReplacement(scenario, "Fallback 3.5 Flash succeeded", "Daily 429 automatic 3.x Flash fallback")
+            waitUntil(timeoutMs = 10_000L, description = "Daily 429 fail-fast on starter default") {
+                val svc = TextReplaceService.instance
+                testQuotaTracker.isExhausted("gemini-3.5-flash-lite") && svc != null && !svc.isReplacingForTesting()
+            }
 
             val req1 = mockWebServer.takeRequest(2, TimeUnit.SECONDS)!!
-            val req2 = mockWebServer.takeRequest(2, TimeUnit.SECONDS)!!
             assertEquals("/v1beta/models/gemini-3.5-flash-lite:generateContent", req1.path)
-            assertEquals("/v1beta/models/gemini-3.5-flash:generateContent", req2.path)
-
+            assertEquals("Daily 429 must attempt ONLY the selected model (1 HTTP request)", 1, mockWebServer.requestCount)
             val req1Body = req1.body.readUtf8()
-            val req2Body = req2.body.readUtf8()
             assertFalse("Gemini 3.5 Flash-Lite must NEVER send thinkingBudget", req1Body.contains("thinkingBudget"))
-            assertFalse("Gemini 3.5 Flash-Lite must NEVER send thinkingConfig", JSONObject(req1Body).getJSONObject("generationConfig").has("thinkingConfig"))
-            assertFalse("Gemini 3.5 Flash must NEVER send thinkingBudget", req2Body.contains("thinkingBudget"))
-            assertFalse("Gemini 3.5 Flash must NEVER send thinkingConfig", JSONObject(req2Body).getJSONObject("generationConfig").has("thinkingConfig"))
-            assertTrue("Primary model must be marked exhausted locally", testQuotaTracker.isExhausted("gemini-3.5-flash-lite"))
+            assertEquals(
+                "Gemini 3.5 Flash-Lite FAST must send thinkingLevel=minimal",
+                "minimal",
+                JSONObject(req1Body).getJSONObject("generationConfig").getJSONObject("thinkingConfig").getString("thinkingLevel")
+            )
+            assertTrue("Canonical service connection state must be true", TextReplaceService.isServiceConnected())
+            assertTrue("Starter model must be marked exhausted locally", testQuotaTracker.isExhausted("gemini-3.5-flash-lite"))
 
-            // 2. Subsequent command MUST skip exhausted gemini-3.5-flash-lite; if gemini-3.5-flash returns 404 (unavailable),
-            //    0 retries -> marks unavailable for key -> auto-switches to gemini-3.8-flash!
+            // Wait past failure cooldown before triggering next command
+            Thread.sleep(1_500L)
+
+            // 2. User manually switches to gemini-3.5-flash -> hits 404 -> 0 retries, NO fallback, persisted per key!
+            testModelPreferences.setSelectedModel(KeyManager.Provider.GEMINI, "gemini-3.5-flash")
             val model404Body = """
                 {
                   "error": {
@@ -390,30 +420,34 @@ class FixPopEmulatorStressTest {
                 }
             """.trimIndent()
             mockWebServer.enqueue(MockResponse().setResponseCode(404).setBody(model404Body))
-            mockWebServer.enqueue(geminiSuccessResponse("Fallback 3.8 Flash after 404"))
             setEditorText(scenario, "model unavailable 404 test ?fix ")
-            awaitReplacement(scenario, "Fallback 3.8 Flash after 404", "HTTP 404 automatic 3.8 Flash fallback")
-
-            val req3 = mockWebServer.takeRequest(2, TimeUnit.SECONDS)!!
-            val req4 = mockWebServer.takeRequest(2, TimeUnit.SECONDS)!!
-            assertEquals("/v1beta/models/gemini-3.5-flash:generateContent", req3.path)
-            assertEquals("/v1beta/models/gemini-3.8-flash:generateContent", req4.path)
-            assertFalse("Gemini 3.8 Flash must NEVER send thinkingBudget", req4.body.readUtf8().contains("thinkingBudget"))
-
             val keyFp = KeyManager.keyFingerprint("emulator-test-key-4321")
+            waitUntil(timeoutMs = 10_000L, description = "HTTP 404 fail-fast on manually selected model") {
+                val svc = TextReplaceService.instance
+                testQuotaTracker.isUnavailableForKey(keyFp, "gemini-3.5-flash") && svc != null && !svc.isReplacingForTesting()
+            }
+
+            val req2 = mockWebServer.takeRequest(2, TimeUnit.SECONDS)!!
+            assertEquals("/v1beta/models/gemini-3.5-flash:generateContent", req2.path)
+            assertEquals("HTTP 404 must attempt ONLY the selected model (2 total HTTP requests)", 2, mockWebServer.requestCount)
             assertTrue(
                 "404 model must be persisted unavailable for active key",
                 testQuotaTracker.isUnavailableForKey(keyFp, "gemini-3.5-flash")
             )
 
-            // 3. Subsequent command MUST skip BOTH exhausted 3.5-flash-lite AND unavailable 3.5-flash -> direct to gemini-3.8-flash (1 HTTP call)!
+            // Wait past failure cooldown before triggering next command
+            Thread.sleep(1_500L)
+
+            // 3. User manually switches to gemini-3.8-flash -> succeeds cleanly in 1 HTTP call!
+            testModelPreferences.setSelectedModel(KeyManager.Provider.GEMINI, "gemini-3.8-flash")
             mockWebServer.enqueue(geminiSuccessResponse("Direct to 3.8 Flash"))
             setEditorText(scenario, "third test ?fix ")
-            awaitReplacement(scenario, "Direct to 3.8 Flash", "Skip exhausted and 404 unavailable models")
+            awaitReplacement(scenario, "Direct to 3.8 Flash", "Manual switch to 3.8 Flash succeeds")
 
-            val req5 = mockWebServer.takeRequest(2, TimeUnit.SECONDS)!!
-            assertEquals("/v1beta/models/gemini-3.8-flash:generateContent", req5.path)
-            assertEquals("Exactly 5 HTTP requests total (0 retries on 429/404, cached skips)", 5, mockWebServer.requestCount)
+            val req3 = mockWebServer.takeRequest(2, TimeUnit.SECONDS)!!
+            assertEquals("/v1beta/models/gemini-3.8-flash:generateContent", req3.path)
+            assertFalse("Gemini 3.8 Flash must NEVER send thinkingBudget", req3.body.readUtf8().contains("thinkingBudget"))
+            assertEquals("Exactly 3 HTTP requests total (zero retries, zero fallback)", 3, mockWebServer.requestCount)
 
             // 4. Verify EngineStateRepository snapshot reflects live connected service, history, last replacement & weekly usage
             val app = targetContext.applicationContext as FixPopApp
@@ -422,7 +456,7 @@ class FixPopEmulatorStressTest {
             assertNotNull("EngineState must record lastSuccessfulReplacement", engineSnap.lastSuccessfulReplacement)
             assertEquals(targetPackage, engineSnap.lastSuccessfulReplacement?.packageName)
             assertTrue("EngineState must record history entries", engineSnap.historyEntries.isNotEmpty())
-            assertTrue("EngineState must record weekly ?fix usage", (engineSnap.weeklyCommandUsageCounts["?fix"] ?: 0) >= 3)
+            assertTrue("EngineState must record weekly ?fix usage", (engineSnap.weeklyCommandUsageCounts["?fix"] ?: 0) >= 1)
         }
     }
 

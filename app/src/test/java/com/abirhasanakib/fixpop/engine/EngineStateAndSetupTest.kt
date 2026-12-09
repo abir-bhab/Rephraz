@@ -202,4 +202,214 @@ class EngineStateAndSetupTest {
         // Verify Display/Overlay and Battery are NEVER in setup steps
         assertEquals(setOf(SetupStepId.ALLOW_RESTRICTED_SETTINGS, SetupStepId.ENABLE_ACCESSIBILITY), SetupStepId.entries.toSet())
     }
+
+    // ──────────────────────────────────────────────
+    // D1: ReplacementHistoryEntry.speedMode recording & backwards-compatible serialization
+    // ──────────────────────────────────────────────
+
+    @Test
+    fun d1_historyEntry_recordsActiveSpeedModeForAiAndNullForStatic() {
+        val keyManager = KeyManager.createForTesting(
+            keys = mapOf(Provider.GEMINI to listOf("test-gemini-key-4321")),
+            activeProvider = Provider.GEMINI
+        )
+        val modelPreferences = ModelPreferences.createForTesting(speedMode = SpeedMode.BALANCED)
+        val repo = EngineStateRepository.createForTesting(
+            keyManager = keyManager,
+            modelPreferences = modelPreferences
+        )
+
+        repo.recordSuccessfulReplacement(
+            trigger = "?polish",
+            packageName = "com.whatsapp",
+            originalText = "hi there",
+            resultText = "Hello there.",
+            modelUsed = "gemini-3.5-flash",
+            providerUsed = Provider.GEMINI
+        )
+        modelPreferences.setSpeedMode(SpeedMode.QUALITY)
+        repo.recordSuccessfulReplacement(
+            trigger = "?formal",
+            packageName = "com.google.android.gm",
+            originalText = "yo",
+            resultText = "Dear Sir,",
+            modelUsed = "gemini-3.5-pro",
+            providerUsed = Provider.GEMINI
+        )
+        repo.recordSuccessfulReplacement(
+            trigger = "?sig",
+            packageName = "com.google.android.gm",
+            originalText = "?sig",
+            resultText = "Best regards,",
+            modelUsed = null,
+            providerUsed = null
+        )
+
+        val entries = repo.snapshot().historyEntries
+        assertEquals(3, entries.size)
+        assertEquals("?sig", entries[0].trigger)
+        assertNull("Static snippet should have null speedMode", entries[0].speedMode)
+        assertEquals("?formal", entries[1].trigger)
+        assertEquals(SpeedMode.QUALITY, entries[1].speedMode)
+        assertEquals("?polish", entries[2].trigger)
+        assertEquals(SpeedMode.BALANCED, entries[2].speedMode)
+    }
+
+    @Test
+    fun d1_historySerialization_roundTripsNewEntriesAndHandlesLegacyNullMissingSpeedMode() {
+        val newEntries = listOf(
+            ReplacementHistoryEntry(
+                timestampMs = 1_700_000_000_000L,
+                trigger = "?fix",
+                packageName = "com.whatsapp",
+                originalPreview = "helo wrld",
+                resultPreview = "Hello world",
+                modelUsed = "gemini-3.5-flash-lite",
+                providerUsed = "GEMINI",
+                speedMode = SpeedMode.FAST
+            ),
+            ReplacementHistoryEntry(
+                timestampMs = 1_700_000_005_000L,
+                trigger = "?sig",
+                packageName = "com.whatsapp",
+                originalPreview = "?sig",
+                resultPreview = "Best,",
+                modelUsed = null,
+                providerUsed = null,
+                speedMode = null
+            )
+        )
+
+        val serialized = EngineStateRepository.serializeHistoryEntries(newEntries)
+        val roundTripped = EngineStateRepository.deserializeHistoryEntries(serialized)
+        assertEquals(newEntries, roundTripped)
+
+        // Legacy persisted JSON without speedMode field, with explicit null, and with empty string
+        val legacyJson = """
+            [
+              {
+                "ts": 1700000000000,
+                "trigger": "?fix",
+                "pkg": "com.whatsapp",
+                "orig": "old text",
+                "res": "Fixed text",
+                "model": "gemini-3.5-flash-lite",
+                "provider": "GEMINI"
+              },
+              {
+                "ts": 1700000001000,
+                "trigger": "?polish",
+                "pkg": "com.whatsapp",
+                "orig": "rough",
+                "res": "Polished",
+                "speedMode": null
+              },
+              {
+                "ts": 1700000002000,
+                "trigger": "?formal",
+                "pkg": "com.whatsapp",
+                "orig": "hey",
+                "res": "Hello",
+                "speedMode": ""
+              },
+              {
+                "ts": 1700000003000,
+                "trigger": "?imp",
+                "pkg": "com.whatsapp",
+                "orig": "ok",
+                "res": "Great",
+                "speedMode": "BALANCED"
+              }
+            ]
+        """.trimIndent()
+
+        val deserialized = EngineStateRepository.deserializeHistoryEntries(legacyJson)
+        assertEquals(4, deserialized.size)
+        assertNull("Missing speedMode must deserialize to null", deserialized[0].speedMode)
+        assertEquals("?fix", deserialized[0].trigger)
+        assertNull("Null speedMode must deserialize to null", deserialized[1].speedMode)
+        assertNull("Empty speedMode must deserialize to null", deserialized[2].speedMode)
+        assertEquals(SpeedMode.BALANCED, deserialized[3].speedMode)
+    }
+
+    @Test
+    fun manualModelSelectionAndTriggerPrefixOnSnapshot() {
+        val keyManager = KeyManager.createForTesting(
+            keys = mapOf(Provider.GEMINI to listOf("test-key-1111")),
+            activeProvider = Provider.GEMINI
+        )
+        val modelPreferences = ModelPreferences.createForTesting(
+            pinnedModels = mapOf(Provider.GEMINI to "gemma-3-27b-it")
+        )
+        val repo = EngineStateRepository.createForTesting(
+            keyManager = keyManager,
+            modelPreferences = modelPreferences
+        )
+
+        val initial = repo.snapshot()
+        assertEquals("gemma-3-27b-it", initial.pinnedModel)
+        assertEquals("gemma-3-27b-it", initial.effectiveModel)
+        assertEquals("?", initial.triggerPrefix)
+
+        // Switching selected model updates effectiveModel on snapshot immediately
+        modelPreferences.setSelectedModel(Provider.GEMINI, "gemini-3.5-flash")
+        val switchedSnap = repo.refresh()
+        assertEquals("gemini-3.5-flash", switchedSnap.pinnedModel)
+        assertEquals("gemini-3.5-flash", switchedSnap.effectiveModel)
+
+        // Clearing explicit selection resolves back to provider starter default
+        modelPreferences.setPinnedModel(Provider.GEMINI, null)
+        val defaultSnap = repo.refresh()
+        assertNull(defaultSnap.pinnedModel)
+        assertEquals(ModelCatalog.DEFAULT_GEMINI_MODEL, defaultSnap.effectiveModel)
+
+        // Changing trigger prefix refreshes snapshot
+        modelPreferences.setTriggerPrefix("!")
+        assertEquals("!", repo.refresh().triggerPrefix)
+    }
+
+    @Test
+    fun item7_item18_historyCapsAt10NewestFirst_andSaveHistoryToggleDoesNotEraseExisting() {
+        val keyManager = KeyManager.createForTesting(
+            keys = mapOf(Provider.GEMINI to listOf("test-key-2222")),
+            activeProvider = Provider.GEMINI
+        )
+        val repo = EngineStateRepository.createForTesting(keyManager = keyManager)
+
+        for (i in 1..11) {
+            repo.recordSuccessfulReplacement(
+                trigger = "?fix",
+                packageName = "com.whatsapp",
+                originalText = "msg $i",
+                resultText = "Msg $i.",
+                modelUsed = "gemini-3.5-flash-lite",
+                providerUsed = Provider.GEMINI
+            )
+        }
+
+        val snap = repo.snapshot()
+        assertEquals(10, snap.historyEntries.size)
+        assertEquals("msg 11", snap.historyEntries.first().originalPreview)
+        assertEquals("msg 2", snap.historyEntries.last().originalPreview)
+
+        // Toggle Save History OFF: keeps existing 10 entries, stops recording 12th
+        repo.setSaveHistoryEnabled(false)
+        repo.recordSuccessfulReplacement(
+            trigger = "?polish",
+            packageName = "com.whatsapp",
+            originalText = "msg 12",
+            resultText = "Msg 12.",
+            modelUsed = "gemini-3.5-flash-lite",
+            providerUsed = Provider.GEMINI
+        )
+        val snapOff = repo.snapshot()
+        assertFalse(snapOff.saveHistoryEnabled)
+        assertEquals(10, snapOff.historyEntries.size)
+        assertEquals("msg 11", snapOff.historyEntries.first().originalPreview)
+        assertEquals("?polish", snapOff.lastSuccessfulReplacement?.trigger)
+
+        // Clear History empties completely
+        repo.clearHistory()
+        assertTrue(repo.snapshot().historyEntries.isEmpty())
+    }
 }

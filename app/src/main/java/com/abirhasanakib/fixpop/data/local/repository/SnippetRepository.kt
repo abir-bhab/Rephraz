@@ -3,6 +3,7 @@ package com.abirhasanakib.fixpop.data.local.repository
 
 import com.abirhasanakib.fixpop.data.local.dao.SnippetDao
 import com.abirhasanakib.fixpop.data.local.entity.SnippetEntity
+import com.abirhasanakib.fixpop.engine.ModelPreferences
 import kotlinx.coroutines.flow.Flow
 
 /**
@@ -39,16 +40,31 @@ class SnippetRepository(private val snippetDao: SnippetDao) {
         snippetDao.findByTrigger(trigger)
 
     /**
-     * Resolve trigger dynamically matching any case or prefix ("opt", "?opt", "/opt").
+     * Resolve trigger dynamically matching any case or prefix ("opt", "?opt", "/opt", or active prefix).
      */
-    suspend fun findMatchingTrigger(rawTrigger: String): SnippetEntity? {
+    suspend fun findMatchingTrigger(
+        rawTrigger: String,
+        activePrefix: String = ModelPreferences.DEFAULT_TRIGGER_PREFIX
+    ): SnippetEntity? {
         val clean = rawTrigger.trim()
-        val noPrefix = clean.trimStart('?', '/')
-        val withQuestion = "?$noPrefix"
-        val withSlash = "/$noPrefix"
-        return snippetDao.findMatchingTrigger(clean, withQuestion, withSlash, noPrefix)
+        val sanitizedPrefix = ModelPreferences.sanitizeTriggerPrefix(activePrefix)
+            ?: ModelPreferences.DEFAULT_TRIGGER_PREFIX
+        val noPrefix = when {
+            clean.startsWith(sanitizedPrefix) -> clean.substring(sanitizedPrefix.length)
+            else -> clean.trimStart('?', '/', '!')
+        }
+        val withActive = "$sanitizedPrefix$noPrefix"
+        val withAlt = if (sanitizedPrefix == "?") "/$noPrefix" else "?$noPrefix"
+        return snippetDao.findMatchingTrigger(clean, withActive, withAlt, noPrefix)
             ?: snippetDao.findByTrigger(clean)
     }
+
+    /**
+     * Atomically migrate all stored triggers starting with [oldPrefix] to [newPrefix] (Item 10).
+     * Avoids collisions/duplicates if a trigger with the target prefix already exists.
+     */
+    suspend fun migrateTriggerPrefix(oldPrefix: String, newPrefix: String): Int =
+        snippetDao.migrateTriggerPrefix(oldPrefix, newPrefix)
 
     /**
      * Check for duplicate trigger before insert.

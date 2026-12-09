@@ -3,7 +3,9 @@ package com.abirhasanakib.fixpop.engine
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.util.Log
 import com.abirhasanakib.fixpop.data.secure.KeyManager.Provider
+import com.abirhasanakib.fixpop.service.ServiceDiagnostics
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -17,11 +19,17 @@ data class ModelCandidate(
     val modelId: String,
     val thinkingOff: Boolean,
     val isCommandOverride: Boolean = false,
-    val family: ModelFamily = ModelCatalog.modelFamily(modelId, Provider.GEMINI)
+    val family: ModelFamily = ModelCatalog.modelFamily(modelId, Provider.GEMINI),
+    val speedMode: SpeedMode = SpeedMode.FAST,
+    val pinned: Boolean = false
 )
 
 /**
- * Resolved candidate list for executing a request on a given [provider].
+ * Resolved single-model execution plan for a command on a given [provider].
+ *
+ * Manual selection only: [candidates] always contains exactly ONE model — either the
+ * per-command pin (`isPinned = true`) or the active provider's selected model / starter default
+ * (`isPinned = false`). No fallback candidates are ever appended.
  */
 data class ModelResolutionPlan(
     val provider: Provider,
@@ -31,69 +39,122 @@ data class ModelResolutionPlan(
 )
 
 /**
- * Persisted model preferences, speed mode, fetched provider model lists (with offline built-in fallback),
- * and Rule A per-command overrides.
+ * Persisted model preferences, speed mode, trigger prefix, fetched provider model lists
+ * (with offline built-in fallback), and per-command model pins.
  *
- * Precedence order (Rule A + P2 + P5):
- * 1. Per-command override (Rule A) — always wins for that single command.
- * 2. Manual pinned model — respected strictly (no silent fallback on exhaustion or unavailability).
- * 3. Auto mode via [SpeedMode] — Lite (Fast) / Flash (Balanced) / Pro (Quality), with
- *    automatic daily-quota and 404-unavailable fallback (other Lite -> Flash -> Gemma).
+ * Precedence order (manual selection only — no Auto ranking, no fallback chains):
+ * 1. Per-command pin (`commandOverrides`) — runs ONLY that pinned model (`pinned = true`).
+ * 2. Active provider's manually selected model — runs ONLY that selected model (`pinned = false`).
+ * 3. Active provider's starter default — `gemini-3.5-flash-lite` (Gemini), `allam-2-7b` (Groq),
+ *    `gpt-4.1-mini` (hosted OpenAI), or local Ollama's own model list (no shipped cloud default).
  */
 class ModelPreferences private constructor(
     private val prefs: SharedPreferences?,
     initialSpeedMode: SpeedMode = SpeedMode.FAST,
     initialPinnedModels: Map<Provider, String> = emptyMap(),
     initialFetchedModels: Map<Provider, List<ModelDescriptor>> = emptyMap(),
-    initialCommandOverrides: Map<String, CommandModelOverride> = emptyMap()
+    initialCommandOverrides: Map<String, CommandModelOverride> = emptyMap(),
+    initialTriggerPrefix: String = DEFAULT_TRIGGER_PREFIX,
+    private val openAiBaseUrlProvider: () -> String? = { null }
 ) {
-    constructor(context: Context) : this(
-        prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    constructor(
+        context: Context,
+        openAiBaseUrlProvider: () -> String? = { null }
+    ) : this(
+        prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE),
+        openAiBaseUrlProvider = openAiBaseUrlProvider
     )
 
+    private sealed class StoredPinResult {
+        data class Explicit(val modelId: String) : StoredPinResult()
+        data object LegacyAuto : StoredPinResult()
+        data object CorruptOrNonText : StoredPinResult()
+    }
+
     companion object {
-        private const val PREFS_NAME = "fixpop_model_prefs"
+        private const val TAG = "ModelPreferences"
+        internal const val PREFS_NAME = "fixpop_model_prefs"
         private const val KEY_SPEED_MODE = "speed_mode"
         private const val KEY_PINNED_PREFIX = "pinned_model_"
         private const val KEY_FETCHED_PREFIX = "fetched_models_"
+        internal const val KEY_TRIGGER_PREFIX = "trigger_prefix"
+        internal const val KEY_MANUAL_MIGRATION_DONE = "manual_model_selection_migrated_v1"
+
+        const val DEFAULT_TRIGGER_PREFIX = "?"
 
         fun createForTesting(
             speedMode: SpeedMode = SpeedMode.FAST,
             pinnedModels: Map<Provider, String> = emptyMap(),
             fetchedModels: Map<Provider, List<ModelDescriptor>> = emptyMap(),
-            commandOverrides: Map<String, CommandModelOverride> = emptyMap()
+            commandOverrides: Map<String, CommandModelOverride> = emptyMap(),
+            triggerPrefix: String = DEFAULT_TRIGGER_PREFIX,
+            openAiBaseUrl: String? = null
         ): ModelPreferences = ModelPreferences(
             prefs = null,
             initialSpeedMode = speedMode,
             initialPinnedModels = pinnedModels,
             initialFetchedModels = fetchedModels,
-            initialCommandOverrides = commandOverrides
+            initialCommandOverrides = commandOverrides,
+            initialTriggerPrefix = triggerPrefix,
+            openAiBaseUrlProvider = { openAiBaseUrl }
         )
 
+        internal fun createWithPrefsForTesting(
+            prefs: SharedPreferences,
+            openAiBaseUrl: String? = null
+        ): ModelPreferences = ModelPreferences(
+            prefs = prefs,
+            openAiBaseUrlProvider = { openAiBaseUrl }
+        )
+
+        /**
+         * Validate and sanitize a user-chosen trigger symbol prefix.
+         * Accepts a 1–2 character non-whitespace, non-alphanumeric symbol (e.g. `?`, `!`, `/`, `@`, `::`).
+         * Rejects blank, whitespace, letters, digits, `"null"`, or strings longer than 2 characters.
+         */
+        fun sanitizeTriggerPrefix(raw: String?): String? {
+            val trimmed = raw?.trim() ?: return null
+            if (trimmed.isEmpty() || trimmed.length > 2) return null
+            if (trimmed.equals("null", ignoreCase = true)) return null
+            if (trimmed.any { it.isWhitespace() || it.isLetterOrDigit() }) return null
+            return trimmed
+        }
+
         private fun normalizeTrigger(trigger: String): String {
-            val clean = trigger.trim().lowercase().trimStart('?', '/')
+            val clean = trigger.trim().lowercase().dropWhile { !it.isLetterOrDigit() }
             return if (clean.isEmpty()) "" else "?$clean"
         }
 
         /**
          * Only [ModelFamily.GEMINI_2_5] supports disabling thinking via `thinkingBudget = 0`.
-         * Modern [ModelFamily.GEMINI_3], [ModelFamily.GEMINI_LEGACY], [ModelFamily.GEMMA],
-         * and non-Gemini models must never send `thinkingBudget`.
+         * Modern [ModelFamily.GEMINI_3] uses `thinkingLevel` via [ModelCandidate.speedMode], and
+         * [ModelFamily.GEMINI_LEGACY], [ModelFamily.GEMMA], and non-Gemini models never send `thinkingBudget`.
          */
         private fun effectiveThinkingOff(requestedThinkingOff: Boolean, family: ModelFamily): Boolean =
             requestedThinkingOff && family == ModelFamily.GEMINI_2_5
+
+        private fun logDiscard(detail: String) {
+            runCatching { Log.w(TAG, "PREFS_DISCARD: $detail") }
+            ServiceDiagnostics.log("PREFS_DISCARD", detail)
+        }
     }
 
     private val lock = Any()
 
     @Volatile
     private var cachedSpeedMode: SpeedMode = initialSpeedMode
+    @Volatile
+    private var cachedTriggerPrefix: String = sanitizeTriggerPrefix(initialTriggerPrefix) ?: DEFAULT_TRIGGER_PREFIX
+
     private val pinnedModels = mutableMapOf<Provider, String>()
     private val fetchedModels = mutableMapOf<Provider, List<ModelDescriptor>>()
     private val commandOverrides = mutableMapOf<String, CommandModelOverride>()
 
     private val _speedModeFlow = MutableStateFlow(initialSpeedMode)
     val speedModeFlow: StateFlow<SpeedMode> = _speedModeFlow.asStateFlow()
+
+    private val _triggerPrefixFlow = MutableStateFlow(cachedTriggerPrefix)
+    val triggerPrefixFlow: StateFlow<String> = _triggerPrefixFlow.asStateFlow()
 
     private val _pinnedModelsFlow = MutableStateFlow<Map<Provider, String?>>(emptyMap())
     val pinnedModelsFlow: StateFlow<Map<Provider, String?>> = _pinnedModelsFlow.asStateFlow()
@@ -103,27 +164,72 @@ class ModelPreferences private constructor(
 
     init {
         synchronized(lock) {
-            if (prefs != null) {
-                cachedSpeedMode = SpeedMode.fromName(prefs.getString(KEY_SPEED_MODE, SpeedMode.FAST.name))
+            val localPrefs = prefs
+            if (localPrefs != null) {
+                cachedSpeedMode = readSpeedModeLocked(localPrefs)
+                cachedTriggerPrefix = readTriggerPrefixLocked(localPrefs)
+
+                val alreadyMigrated = runCatching {
+                    localPrefs.getBoolean(KEY_MANUAL_MIGRATION_DONE, false)
+                }.getOrDefault(false)
+                val openAiBaseUrl = runCatching { openAiBaseUrlProvider() }.getOrNull()
+
                 for (provider in Provider.entries) {
-                    val pinned = prefs.getString(KEY_PINNED_PREFIX + provider.name, null)
-                        ?.trim()
-                        ?.takeIf { it.isNotEmpty() }
-                    if (pinned != null) {
-                        pinnedModels[provider] = ModelCatalog.normalizeModelId(pinned)
-                    }
                     val fetched = readFetchedModelsLocked(provider)
                     if (fetched.isNotEmpty()) {
                         fetchedModels[provider] = fetched
                     }
+                    when (val stored = readPinnedModelLocked(localPrefs, provider)) {
+                        is StoredPinResult.Explicit -> {
+                            pinnedModels[provider] = stored.modelId
+                        }
+                        is StoredPinResult.LegacyAuto -> {
+                            val hadExplicitAutoLiteral = runCatching {
+                                localPrefs.getString(KEY_PINNED_PREFIX + provider.name, null)
+                                    ?.trim()
+                                    ?.equals("auto", ignoreCase = true) == true
+                            }.getOrDefault(false)
+
+                            if (!alreadyMigrated || hadExplicitAutoLiteral) {
+                                val starter = ModelCatalog.starterDefaultFor(provider, openAiBaseUrl)
+                                if (starter != null) {
+                                    pinnedModels[provider] = starter
+                                    runCatching {
+                                        localPrefs.edit().putString(KEY_PINNED_PREFIX + provider.name, starter).apply()
+                                    }
+                                } else if (hadExplicitAutoLiteral) {
+                                    // Local Ollama has no shipped cloud default; clear legacy "Auto" literal
+                                    runCatching {
+                                        localPrefs.edit().remove(KEY_PINNED_PREFIX + provider.name).apply()
+                                    }
+                                }
+                            }
+                        }
+                        is StoredPinResult.CorruptOrNonText -> {
+                            // Bad/non-text value was already removed and logged by readPinnedModelLocked.
+                        }
+                    }
+                }
+
+                if (!alreadyMigrated) {
+                    runCatching {
+                        localPrefs.edit().putBoolean(KEY_MANUAL_MIGRATION_DONE, true).apply()
+                    }
                 }
             } else {
                 cachedSpeedMode = initialSpeedMode
+                cachedTriggerPrefix = sanitizeTriggerPrefix(initialTriggerPrefix) ?: DEFAULT_TRIGGER_PREFIX
                 initialPinnedModels.forEach { (p, m) ->
-                    pinnedModels[p] = ModelCatalog.normalizeModelId(m)
+                    val normalized = ModelCatalog.normalizeModelId(m)
+                    if (!normalized.equals("auto", ignoreCase = true) &&
+                        ModelCatalog.isTextGenerationModel(normalized, p)
+                    ) {
+                        pinnedModels[p] = normalized
+                    }
                 }
                 initialFetchedModels.forEach { (p, list) ->
-                    if (list.isNotEmpty()) fetchedModels[p] = list
+                    val cleaned = sanitizeModelList(p, list)
+                    if (cleaned.isNotEmpty()) fetchedModels[p] = cleaned
                 }
             }
 
@@ -138,47 +244,81 @@ class ModelPreferences private constructor(
 
     fun getSpeedMode(): SpeedMode = cachedSpeedMode
 
-    fun setSpeedMode(mode: SpeedMode, clearManualPinForProvider: Provider? = null) {
+    fun setSpeedMode(mode: SpeedMode) {
         synchronized(lock) {
             cachedSpeedMode = mode
             runCatching { prefs?.edit()?.putString(KEY_SPEED_MODE, mode.name)?.apply() }
-            if (clearManualPinForProvider != null) {
-                pinnedModels.remove(clearManualPinForProvider)
-                runCatching {
-                    prefs?.edit()?.remove(KEY_PINNED_PREFIX + clearManualPinForProvider.name)?.apply()
-                }
-            }
             publishLocked()
         }
     }
 
     /**
-     * Get the user's manually pinned model for [provider], or null when in Auto (SpeedMode) mode.
+     * Get the user's active trigger symbol prefix (default `"?"`).
+     */
+    fun getTriggerPrefix(): String = cachedTriggerPrefix
+
+    /**
+     * Validate, persist, and publish the user's trigger symbol prefix.
+     * Rejects blank/letters/digits/whitespace, falling back to [DEFAULT_TRIGGER_PREFIX].
+     * Returns the effective sanitized prefix.
+     */
+    fun setTriggerPrefix(prefix: String): String {
+        val sanitized = sanitizeTriggerPrefix(prefix) ?: DEFAULT_TRIGGER_PREFIX
+        synchronized(lock) {
+            cachedTriggerPrefix = sanitized
+            runCatching { prefs?.edit()?.putString(KEY_TRIGGER_PREFIX, sanitized)?.apply() }
+            publishLocked()
+        }
+        return sanitized
+    }
+
+    /**
+     * Get the explicitly persisted model selection for [provider], or null if none is stored yet.
      */
     fun getPinnedModel(provider: Provider): String? = synchronized(lock) {
         pinnedModels[provider]
     }
 
     /**
-     * Pin a specific model for [provider], or pass null to return to Auto mode.
+     * Persist an explicit text-generation model selection for [provider].
+     * Non-text, blank, or `"Auto"` IDs are rejected and logged via `PREFS_DISCARD`.
+     */
+    fun setSelectedModel(provider: Provider, modelId: String) {
+        setPinnedModel(provider, modelId)
+    }
+
+    /**
+     * Persist a text-generation model selection for [provider], or pass null to clear it back
+     * to the provider's starter default. Non-text, blank, or `"Auto"` IDs are rejected and logged.
      */
     fun setPinnedModel(provider: Provider, modelId: String?) {
         synchronized(lock) {
-            val normalized = modelId?.trim()?.takeIf { it.isNotEmpty() }?.let { ModelCatalog.normalizeModelId(it) }
-            if (normalized == null) {
+            if (modelId == null) {
                 pinnedModels.remove(provider)
                 runCatching { prefs?.edit()?.remove(KEY_PINNED_PREFIX + provider.name)?.apply() }
-            } else {
-                pinnedModels[provider] = normalized
-                runCatching { prefs?.edit()?.putString(KEY_PINNED_PREFIX + provider.name, normalized)?.apply() }
+                publishLocked()
+                return
             }
+            val normalized = ModelCatalog.normalizeModelId(modelId)
+            if (normalized.equals("auto", ignoreCase = true) ||
+                !ModelCatalog.isTextGenerationModel(normalized, provider)
+            ) {
+                logDiscard("rejected_pin provider=${provider.name} raw=$modelId")
+                pinnedModels.remove(provider)
+                runCatching { prefs?.edit()?.remove(KEY_PINNED_PREFIX + provider.name)?.apply() }
+                publishLocked()
+                return
+            }
+            pinnedModels[provider] = normalized
+            runCatching { prefs?.edit()?.putString(KEY_PINNED_PREFIX + provider.name, normalized)?.apply() }
             publishLocked()
         }
     }
 
     /**
-     * Persist models fetched from the provider's API, dropping any model marked unavailable in
-     * [dropUnavailable] for the active key. If the resulting list is empty, keeps existing/built-in fallback.
+     * Persist models fetched from the provider's API, dropping any non-text model and any model
+     * marked unavailable in [dropUnavailable] for the active key. If the resulting list is empty,
+     * keeps existing/built-in fallback.
      */
     fun updateFetchedModels(
         provider: Provider,
@@ -189,12 +329,13 @@ class ModelPreferences private constructor(
         val normalizedUnavailable = if (dropUnavailable.isEmpty()) {
             emptySet()
         } else {
-            dropUnavailable.map { ModelCatalog.normalizeModelId(it) }.toSet()
+            dropUnavailable.map { ModelCatalog.normalizeModelId(it) }.filter { it.isNotEmpty() }.toSet()
         }
+        val cleaned = sanitizeModelList(provider, models)
         val filtered = if (normalizedUnavailable.isEmpty()) {
-            models
+            cleaned
         } else {
-            models.filterNot { ModelCatalog.normalizeModelId(it.id) in normalizedUnavailable }
+            cleaned.filterNot { ModelCatalog.normalizeModelId(it.id) in normalizedUnavailable }
         }
         if (filtered.isEmpty()) return
         synchronized(lock) {
@@ -205,22 +346,42 @@ class ModelPreferences private constructor(
     }
 
     /**
-     * Return available models for [provider]: fetched list if available, else built-in offline fallback.
+     * Return available text-generation models for [provider]: fetched list if available,
+     * else built-in offline catalog.
      */
-    fun getAvailableModels(provider: Provider): List<ModelDescriptor> = synchronized(lock) {
-        getAvailableModelsLocked(provider)
+    fun getAvailableModels(
+        provider: Provider,
+        openAiBaseUrl: String? = null
+    ): List<ModelDescriptor> = synchronized(lock) {
+        getAvailableModelsLocked(provider, openAiBaseUrl)
     }
 
     /**
-     * Effective default model shown in UI/diagnostics for [provider] when no per-command override applies.
+     * Return the active selected model for [provider]: the user's explicit selection if set,
+     * otherwise that provider's starter default (or local Ollama model list).
+     * Guaranteed to always return a non-blank model ID.
      */
-    fun getEffectiveModel(provider: Provider): String = synchronized(lock) {
-        pinnedModels[provider]
-            ?: ModelCatalog.defaultModelFor(provider, cachedSpeedMode, getAvailableModelsLocked(provider)).id
+    fun getSelectedModel(
+        provider: Provider,
+        openAiBaseUrl: String? = null
+    ): String = synchronized(lock) {
+        getSelectedModelLocked(provider, openAiBaseUrl)
     }
 
     /**
-     * Configure a Rule A per-command model override (or pass null to remove it).
+     * Effective model shown in UI/diagnostics for [provider] when no per-command pin applies.
+     * Always resolves deterministically from explicit user selection -> starter default.
+     * Quota/health history never influences which model is returned.
+     */
+    fun getEffectiveModel(
+        provider: Provider,
+        openAiBaseUrl: String? = null
+    ): String = synchronized(lock) {
+        getSelectedModelLocked(provider, openAiBaseUrl)
+    }
+
+    /**
+     * Configure a per-command model pin (or pass null to remove it).
      */
     fun setCommandOverride(trigger: String, override: CommandModelOverride?) {
         val norm = normalizeTrigger(trigger)
@@ -246,150 +407,108 @@ class ModelPreferences private constructor(
     }
 
     /**
-     * Build the ordered execution plan for [provider], optional [trigger], and per-key [unavailableModels].
+     * Build the single-model execution plan for [provider] and optional [trigger].
      *
-     * - In Auto mode, any model in [unavailableModels] is excluded from `candidates`.
-     * - In Pinned mode, the pinned model is kept as the sole candidate so the client respects
-     *   the user's pin and surfaces unavailable / limit-0 errors plainly.
+     * Manual selection contract:
+     * - Returns EXACTLY ONE [ModelCandidate]. No fallback candidates are ever appended.
+     * - If a per-command pin exists for [trigger], runs ONLY that pinned model (`pinned = true`).
+     * - Otherwise runs ONLY the user's selected model for [provider], or that provider's starter
+     *   default (`pinned = false`).
+     * - Active [SpeedMode] thinking control applies on the chosen model.
      */
     fun resolvePlan(
         provider: Provider,
         trigger: String? = null,
-        unavailableModels: Set<String> = emptySet()
+        openAiBaseUrl: String? = null
     ): ModelResolutionPlan = synchronized(lock) {
         val speedMode = cachedSpeedMode
-        val available = getAvailableModelsLocked(provider)
-        val unavailable = if (unavailableModels.isEmpty()) {
-            emptySet()
-        } else {
-            unavailableModels.map { ModelCatalog.normalizeModelId(it) }.toSet()
-        }
+        val effectiveBaseUrl = openAiBaseUrl ?: runCatching { openAiBaseUrlProvider() }.getOrNull()
+        val available = getAvailableModelsLocked(provider, effectiveBaseUrl)
         val override = trigger?.let {
             val norm = normalizeTrigger(it)
             if (norm.isEmpty()) null else commandOverrides[norm]
         }
-        val pinned = pinnedModels[provider]
 
-        // 1. Per-command override (Rule A) always wins over SpeedMode & pin
+        fun buildCandidate(
+            modelId: String,
+            isCommandOverride: Boolean,
+            isPinnedCandidate: Boolean,
+            requestedThinkingOff: Boolean = speedMode.thinkingOff
+        ): ModelCandidate {
+            val family = ModelCatalog.modelFamily(modelId, provider)
+            return ModelCandidate(
+                modelId = modelId,
+                thinkingOff = effectiveThinkingOff(requestedThinkingOff, family),
+                isCommandOverride = isCommandOverride,
+                family = family,
+                speedMode = speedMode,
+                pinned = isPinnedCandidate
+            )
+        }
+
+        // 1. Per-command pin always wins — runs ONLY that pinned model (pinned=true)
         if (override != null) {
-            val eligibleForOverride = if (pinned == null && unavailable.isNotEmpty()) {
-                available.filterNot { ModelCatalog.normalizeModelId(it.id) in unavailable }.ifEmpty { available }
-            } else {
-                available
-            }
-            val overrideDescriptor = resolveOverrideDescriptor(provider, override, eligibleForOverride)
-            val overrideFamily = ModelCatalog.modelFamily(overrideDescriptor.id, provider)
-            val primaryCandidate = ModelCandidate(
+            val overrideDescriptor = resolveOverrideDescriptor(provider, override, available, effectiveBaseUrl)
+            val pinnedCandidate = buildCandidate(
                 modelId = overrideDescriptor.id,
-                thinkingOff = effectiveThinkingOff(override.thinkingOff, overrideFamily),
                 isCommandOverride = true,
-                family = overrideFamily
-            )
-            if (pinned != null) {
-                return@synchronized ModelResolutionPlan(
-                    provider = provider,
-                    primaryModelId = primaryCandidate.modelId,
-                    isPinned = true,
-                    candidates = listOf(primaryCandidate)
-                )
-            }
-            val fallbackList = ModelCatalog.fallbackOrderFor(provider, speedMode, available)
-                .filterNot { desc ->
-                    desc.id == primaryCandidate.modelId ||
-                        ModelCatalog.normalizeModelId(desc.id) in unavailable
-                }
-                .map { desc ->
-                    val family = ModelCatalog.modelFamily(desc.id, provider)
-                    ModelCandidate(
-                        modelId = desc.id,
-                        thinkingOff = effectiveThinkingOff(speedMode.thinkingOff, family),
-                        isCommandOverride = false,
-                        family = family
-                    )
-                }
-            val candidates = buildList {
-                if (ModelCatalog.normalizeModelId(primaryCandidate.modelId) !in unavailable) {
-                    add(primaryCandidate)
-                }
-                addAll(fallbackList)
-            }
-            return@synchronized ModelResolutionPlan(
-                provider = provider,
-                primaryModelId = candidates.firstOrNull()?.modelId ?: primaryCandidate.modelId,
-                isPinned = false,
-                candidates = candidates
-            )
-        }
-
-        // 2. Manual pin — strictly respected, no automatic substitution on daily quota exhaustion or 404
-        if (pinned != null) {
-            val descriptor = available.find { it.id == pinned }
-                ?: ModelCatalog.classifyModel(pinned, provider)
-            val family = ModelCatalog.modelFamily(descriptor.id, provider)
-            val candidate = ModelCandidate(
-                modelId = descriptor.id,
-                thinkingOff = effectiveThinkingOff(speedMode.thinkingOff, family),
-                isCommandOverride = false,
-                family = family
+                isPinnedCandidate = true,
+                requestedThinkingOff = override.thinkingOff
             )
             return@synchronized ModelResolutionPlan(
                 provider = provider,
-                primaryModelId = descriptor.id,
+                primaryModelId = pinnedCandidate.modelId,
                 isPinned = true,
-                candidates = listOf(candidate)
+                candidates = listOf(pinnedCandidate)
             )
         }
 
-        // 3. Auto mode — ordered by SpeedMode + 3.x-first fallback order, excluding per-key unavailable models
-        val ordered = ModelCatalog.fallbackOrderFor(provider, speedMode, available)
-        val filtered = if (unavailable.isEmpty()) {
-            ordered
-        } else {
-            ordered.filterNot { ModelCatalog.normalizeModelId(it.id) in unavailable }
-        }
-        val candidates = filtered.map { desc ->
-            val family = ModelCatalog.modelFamily(desc.id, provider)
-            ModelCandidate(
-                modelId = desc.id,
-                thinkingOff = effectiveThinkingOff(speedMode.thinkingOff, family),
-                isCommandOverride = false,
-                family = family
-            )
-        }
-        val primaryId = candidates.firstOrNull()?.modelId
-            ?: ordered.firstOrNull()?.id
-            ?: ModelCatalog.defaultModelFor(provider, speedMode, available).id
+        // 2. Active provider's selected model (or starter default) — runs ONLY that model (pinned=false)
+        val selectedId = getSelectedModelLocked(provider, effectiveBaseUrl)
+        val selectedCandidate = buildCandidate(
+            modelId = selectedId,
+            isCommandOverride = false,
+            isPinnedCandidate = false
+        )
         ModelResolutionPlan(
             provider = provider,
-            primaryModelId = primaryId,
+            primaryModelId = selectedCandidate.modelId,
             isPinned = false,
-            candidates = candidates
+            candidates = listOf(selectedCandidate)
         )
     }
 
     private fun resolveOverrideDescriptor(
         provider: Provider,
         override: CommandModelOverride,
-        available: List<ModelDescriptor>
+        available: List<ModelDescriptor>,
+        openAiBaseUrl: String?
     ): ModelDescriptor {
         override.explicitModelId?.let { explicitId ->
             val norm = ModelCatalog.normalizeModelId(explicitId)
             return available.find { it.id == norm } ?: ModelCatalog.classifyModel(norm, provider)
         }
         val targetClass = override.targetClass ?: ModelClass.FLASH
-        val modeForClass = when (targetClass) {
-            ModelClass.LITE -> SpeedMode.FAST
-            ModelClass.FLASH -> SpeedMode.BALANCED
-            ModelClass.PRO -> SpeedMode.QUALITY
-            ModelClass.GEMMA -> SpeedMode.FAST
-        }
         return available.firstOrNull { it.modelClass == targetClass }
-            ?: ModelCatalog.defaultModelFor(provider, modeForClass, available)
+            ?: ModelCatalog.builtInModels(provider, openAiBaseUrl).firstOrNull { it.modelClass == targetClass }
+            ?: available.firstOrNull()
+            ?: ModelCatalog.builtInModels(provider, openAiBaseUrl).first()
     }
 
-    private fun getAvailableModelsLocked(provider: Provider): List<ModelDescriptor> {
-        val base = fetchedModels[provider]?.takeIf { it.isNotEmpty() }
-            ?: ModelCatalog.builtInModels(provider)
+    private fun getCatalogModelsLocked(
+        provider: Provider,
+        openAiBaseUrl: String? = null
+    ): List<ModelDescriptor> {
+        val effectiveBaseUrl = openAiBaseUrl ?: runCatching { openAiBaseUrlProvider() }.getOrNull()
+        val fetched = fetchedModels[provider]?.takeIf { it.isNotEmpty() }
+        return fetched ?: ModelCatalog.builtInModels(provider, effectiveBaseUrl)
+    }
+
+    private fun getAvailableModelsLocked(
+        provider: Provider,
+        openAiBaseUrl: String? = null
+    ): List<ModelDescriptor> {
+        val base = getCatalogModelsLocked(provider, openAiBaseUrl)
         val pinned = pinnedModels[provider]
         return if (pinned != null && base.none { it.id == pinned }) {
             listOf(ModelCatalog.classifyModel(pinned, provider)) + base
@@ -398,61 +517,184 @@ class ModelPreferences private constructor(
         }
     }
 
+    private fun getSelectedModelLocked(
+        provider: Provider,
+        openAiBaseUrl: String? = null
+    ): String {
+        val effectiveBaseUrl = openAiBaseUrl ?: runCatching { openAiBaseUrlProvider() }.getOrNull()
+        pinnedModels[provider]?.takeIf { it.isNotBlank() }?.let { return it }
+        ModelCatalog.starterDefaultFor(provider, effectiveBaseUrl)?.let { return it }
+        val catalog = getCatalogModelsLocked(provider, effectiveBaseUrl)
+        return catalog.firstOrNull { ModelCatalog.isTextGenerationModel(it.id, provider, it.displayName) }
+            ?.id?.takeIf { it.isNotBlank() }
+            ?: ModelCatalog.builtInModels(provider, effectiveBaseUrl).first().id
+    }
+
+    private fun sanitizeModelList(provider: Provider, models: List<ModelDescriptor>): List<ModelDescriptor> {
+        val seen = HashSet<String>()
+        val result = ArrayList<ModelDescriptor>(models.size)
+        for (m in models) {
+            val normId = ModelCatalog.normalizeModelId(m.id)
+            val cleanDisplay = m.displayName.trim().takeIf { it.isNotEmpty() && !it.equals("null", ignoreCase = true) } ?: normId
+            if (!ModelCatalog.isTextGenerationModel(normId, provider, cleanDisplay)) continue
+            if (seen.add(normId)) {
+                result.add(
+                    m.copy(
+                        id = normId,
+                        provider = provider,
+                        displayName = cleanDisplay,
+                        supportsThinkingControl = ModelCatalog.supportsThinkingControl(normId, provider),
+                        family = ModelCatalog.modelFamily(normId, provider)
+                    )
+                )
+            }
+        }
+        return result
+    }
+
     private fun publishLocked() {
         _speedModeFlow.value = cachedSpeedMode
+        _triggerPrefixFlow.value = cachedTriggerPrefix
         _pinnedModelsFlow.value = Provider.entries.associateWith { pinnedModels[it] }
         _availableModelsFlow.value = Provider.entries.associateWith { getAvailableModelsLocked(it) }
     }
 
+    private fun readSpeedModeLocked(localPrefs: SharedPreferences): SpeedMode {
+        val raw = runCatching { localPrefs.getString(KEY_SPEED_MODE, null) }
+            .onFailure {
+                logDiscard("wrong_type key=$KEY_SPEED_MODE err=${it.javaClass.simpleName}")
+                runCatching { localPrefs.edit().remove(KEY_SPEED_MODE).apply() }
+            }
+            .getOrNull() ?: return SpeedMode.FAST
+        val match = SpeedMode.entries.find { it.name.equals(raw.trim(), ignoreCase = true) }
+        if (match == null) {
+            logDiscard("invalid_speed_mode val=$raw")
+            return SpeedMode.FAST
+        }
+        return match
+    }
+
+    private fun readTriggerPrefixLocked(localPrefs: SharedPreferences): String {
+        val raw = runCatching { localPrefs.getString(KEY_TRIGGER_PREFIX, null) }
+            .onFailure {
+                logDiscard("wrong_type key=$KEY_TRIGGER_PREFIX err=${it.javaClass.simpleName}")
+                runCatching { localPrefs.edit().remove(KEY_TRIGGER_PREFIX).apply() }
+            }
+            .getOrNull() ?: return DEFAULT_TRIGGER_PREFIX
+        val sanitized = sanitizeTriggerPrefix(raw)
+        if (sanitized == null) {
+            logDiscard("invalid_trigger_prefix val=$raw")
+            runCatching { localPrefs.edit().remove(KEY_TRIGGER_PREFIX).apply() }
+            return DEFAULT_TRIGGER_PREFIX
+        }
+        return sanitized
+    }
+
+    private fun readPinnedModelLocked(localPrefs: SharedPreferences, provider: Provider): StoredPinResult {
+        val key = KEY_PINNED_PREFIX + provider.name
+        if (!localPrefs.contains(key)) {
+            return StoredPinResult.LegacyAuto
+        }
+        val raw = runCatching { localPrefs.getString(key, null) }
+            .onFailure {
+                logDiscard("wrong_type key=$key err=${it.javaClass.simpleName}")
+                runCatching { localPrefs.edit().remove(key).apply() }
+            }
+            .getOrElse { return StoredPinResult.CorruptOrNonText }
+            ?: return StoredPinResult.LegacyAuto
+
+        val trimmed = raw.trim()
+        if (trimmed.equals("auto", ignoreCase = true)) {
+            return StoredPinResult.LegacyAuto
+        }
+
+        val normalized = ModelCatalog.normalizeModelId(trimmed)
+        if (!ModelCatalog.isTextGenerationModel(normalized, provider)) {
+            logDiscard("invalid_or_nontext_pin key=$key raw=$raw")
+            runCatching { localPrefs.edit().remove(key).apply() }
+            return StoredPinResult.CorruptOrNonText
+        }
+        return StoredPinResult.Explicit(normalized)
+    }
+
     private fun saveFetchedModelsLocked(provider: Provider, models: List<ModelDescriptor>) {
         val localPrefs = prefs ?: return
-        val arr = JSONArray()
-        for (m in models) {
-            arr.put(JSONObject().apply {
-                put("id", m.id)
-                put("displayName", m.displayName)
-                put("modelClass", m.modelClass.name)
-                if (m.dailyFreeLimit != null) put("dailyFreeLimit", m.dailyFreeLimit)
-                put("supportsThinkingControl", m.supportsThinkingControl)
-            })
+        runCatching {
+            val arr = JSONArray()
+            for (m in models) {
+                arr.put(JSONObject().apply {
+                    put("id", m.id)
+                    put("displayName", m.displayName)
+                    put("modelClass", m.modelClass.name)
+                    if (m.dailyFreeLimit != null) put("dailyFreeLimit", m.dailyFreeLimit)
+                    put("supportsThinkingControl", m.supportsThinkingControl)
+                })
+            }
+            localPrefs.edit().putString(KEY_FETCHED_PREFIX + provider.name, arr.toString()).apply()
+        }.onFailure {
+            runCatching { Log.w(TAG, "Failed to save fetched models for ${provider.name}: ${it.javaClass.simpleName}") }
         }
-        runCatching { localPrefs.edit().putString(KEY_FETCHED_PREFIX + provider.name, arr.toString()).apply() }
     }
 
     private fun readFetchedModelsLocked(provider: Provider): List<ModelDescriptor> {
-        val raw = runCatching { prefs?.getString(KEY_FETCHED_PREFIX + provider.name, null) }.getOrNull()
-            ?: return emptyList()
-        return runCatching {
-            val arr = JSONArray(raw)
-            buildList {
-                for (i in 0 until arr.length()) {
-                    val obj = arr.optJSONObject(i) ?: continue
-                    val id = obj.optString("id", "").trim()
-                    if (id.isEmpty()) continue
-                    val displayName = obj.optString("displayName", id).ifBlank { id }
-                    val modelClass = ModelClass.fromName(obj.optString("modelClass", ""))
-                    val dailyLimit = ModelCatalog.knownDailyLimit(id) ?: if (
-                        obj.has("dailyFreeLimit") && !obj.isNull("dailyFreeLimit")
-                    ) {
-                        obj.optInt("dailyFreeLimit")
-                    } else {
-                        null
-                    }
-                    val supportsThinking = ModelCatalog.supportsThinkingControl(id, provider)
-                    val family = ModelCatalog.modelFamily(id, provider)
-                    add(
-                        ModelDescriptor(
-                            id = id,
-                            provider = provider,
-                            displayName = displayName,
-                            modelClass = modelClass,
-                            dailyFreeLimit = dailyLimit,
-                            supportsThinkingControl = supportsThinking,
-                            family = family
-                        )
-                    )
+        val key = KEY_FETCHED_PREFIX + provider.name
+        val raw = runCatching { prefs?.getString(key, null) }
+            .onFailure { logDiscard("wrong_type key=$key err=${it.javaClass.simpleName}") }
+            .getOrNull() ?: return emptyList()
+
+        val arr = runCatching { JSONArray(raw) }
+            .onFailure { logDiscard("malformed_json key=$key err=${it.javaClass.simpleName}") }
+            .getOrNull() ?: return emptyList()
+
+        val seen = HashSet<String>()
+        val result = ArrayList<ModelDescriptor>()
+        for (i in 0 until arr.length()) {
+            runCatching {
+                val obj = arr.optJSONObject(i)
+                if (obj == null) {
+                    logDiscard("fetched_non_object provider=${provider.name} idx=$i")
+                    return@runCatching
                 }
+                val rawId = SafeJson.optCleanString(obj, "id")
+                if (rawId == null) {
+                    logDiscard("fetched_missing_or_null_id provider=${provider.name} idx=$i")
+                    return@runCatching
+                }
+                val id = ModelCatalog.normalizeModelId(rawId)
+                val displayName = SafeJson.optCleanString(obj, "displayName") ?: id
+                if (!ModelCatalog.isTextGenerationModel(id, provider, displayName)) {
+                    logDiscard("fetched_nontext_model provider=${provider.name} id=$id")
+                    return@runCatching
+                }
+                if (!seen.add(id)) {
+                    logDiscard("fetched_duplicate_id provider=${provider.name} id=$id")
+                    return@runCatching
+                }
+                val modelClass = SafeJson.optCleanString(obj, "modelClass")
+                    ?.let { ModelClass.fromName(it) }
+                    ?: ModelCatalog.classifyModel(id, provider).modelClass
+                val parsedLimit = SafeJson.optNonNegativeIntOrNull(obj, "dailyFreeLimit")
+                if (obj.has("dailyFreeLimit") && !obj.isNull("dailyFreeLimit") && parsedLimit == null) {
+                    logDiscard("fetched_bad_dailyFreeLimit provider=${provider.name} id=$id raw=${obj.opt("dailyFreeLimit")}")
+                }
+                val dailyLimit = ModelCatalog.knownDailyLimit(id) ?: parsedLimit
+                val supportsThinking = ModelCatalog.supportsThinkingControl(id, provider)
+                val family = ModelCatalog.modelFamily(id, provider)
+                result.add(
+                    ModelDescriptor(
+                        id = id,
+                        provider = provider,
+                        displayName = displayName,
+                        modelClass = modelClass,
+                        dailyFreeLimit = dailyLimit,
+                        supportsThinkingControl = supportsThinking,
+                        family = family
+                    )
+                )
+            }.onFailure {
+                logDiscard("fetched_entry_error provider=${provider.name} idx=$i err=${it.javaClass.simpleName}")
             }
-        }.getOrDefault(emptyList())
+        }
+        return result
     }
 }

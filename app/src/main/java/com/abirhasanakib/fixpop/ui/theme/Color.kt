@@ -4,40 +4,40 @@ package com.abirhasanakib.fixpop.ui.theme
 import androidx.compose.ui.graphics.Color
 
 /**
- * FixPop color palette — AMOLED-first dark theme.
+ * FixPop Calm Dark design system color tokens (dark-only).
  *
- * True black surfaces (#000000) for OLED power savings.
- * Cool blue accent for interactive elements and status indicators.
- * High-contrast text colors for readability on pure black.
+ * Soft-black ground (#0B0B0E), charcoal cards (#17171C) framed by subtle 1dp hairlines (#26262D),
+ * elevated interactive surfaces (#1F1F26), soft white primary actions (#F2F2F3),
+ * and a single soothing mint accent (#8FE3C0) reserved for active, selected, and working states.
  */
+object FixPopColors {
+    val Surface = Color(0xFF0B0B0E)
+    val OnSurface = Color(0xFFF2F2F3)
+    val OnSurfaceMuted = Color(0xFF9B9BA4)
 
-// Primary accent — cool blue
-val Primary = Color(0xFF4FC3F7)          // Light Blue 300
-val PrimaryVariant = Color(0xFF0288D1)   // Light Blue 700
-val OnPrimary = Color(0xFF000000)
+    val SurfaceCard = Color(0xFF17171C)
+    val OnSurfaceCard = Color(0xFFF2F2F3)
 
-// Secondary accent — teal
-val Secondary = Color(0xFF4DB6AC)        // Teal 300
-val OnSecondary = Color(0xFF000000)
+    val SurfaceElevated = Color(0xFF1F1F26)
+    val OnSurfaceElevated = Color(0xFFF2F2F3)
 
-// Surfaces — true black AMOLED
-val Surface = Color(0xFF000000)          // Pure black
-val SurfaceVariant = Color(0xFF0D0D0D)   // Near-black for cards
-val SurfaceContainer = Color(0xFF141414) // Slightly elevated cards
-val SurfaceContainerHigh = Color(0xFF1A1A1A) // Dialogs, sheets
+    val BorderSubtle = Color(0xFF26262D)
 
-// Background
-val Background = Color(0xFF000000)       // Pure black
-val OnBackground = Color(0xFFE0E0E0)     // Light grey text
-val OnSurface = Color(0xFFE0E0E0)        // Light grey text
-val OnSurfaceVariant = Color(0xFF9E9E9E) // Muted text
+    val Primary = Color(0xFFF2F2F3)
+    val OnPrimary = Color(0xFF0B0B0E)
 
-// Error / Status
-val Error = Color(0xFFEF5350)            // Red 400
-val OnError = Color(0xFF000000)
-val Success = Color(0xFF66BB6A)          // Green 400
-val Warning = Color(0xFFFFA726)          // Orange 400
+    val Mint = Color(0xFF8FE3C0)
+    val OnMint = Color(0xFF002116)
+    val MintContainer = Color(0xFF0F2920)
+    val OnMintContainer = Color(0xFF8FE3C0)
 
-// Outline
-val Outline = Color(0xFF2A2A2A)          // Subtle borders
-val OutlineVariant = Color(0xFF1E1E1E)   // Even subtler borders
+    val Danger = Color(0xFFE88A8A)
+    val OnDanger = Color(0xFF410002)
+    val DangerContainer = Color(0xFF2A1517)
+    val OnDangerContainer = Color(0xFFE88A8A)
+
+    val Warning = Color(0xFFE8B86D)
+    val OnWarning = Color(0xFF2E1500)
+    val WarningContainer = Color(0xFF241E14)
+    val OnWarningContainer = Color(0xFFE8B86D)
+}

@@ -158,11 +158,11 @@ enum class AiCommand(
     ),
     BN(
         trigger = "?bn",
-        instruction = "Translate the provided English text into clear, grammatically correct, and standard Bangla (Shuddho bhasha). Ensure the translation is natural and accurate, maintaining a professional and polite tone. Output ONLY the Bangla translation without any quotes, English text, or explanations."
+        instruction = "Translate the provided text from any source language into clear, natural, grammatically correct Bangla written in Bangla script. Preserve all original meaning, facts, proper names, numbers, tone, and context accurately without omitting or inventing details. Output ONLY the Bangla translation without any quotes, source text, or explanations."
     ),
     BL(
         trigger = "?bl",
-        instruction = "Convert the provided text into Banglish (Bengali language written using the English/Latin alphabet). If the original text is in English, translate it to casual, everyday conversational Bengali first, and then write it in Banglish. If the original text is in Bengali script, simply transliterate it into Banglish. Use natural phonetic spelling. Output ONLY the final text."
+        instruction = "Convert the provided text into accurate, natural Banglish (Bangla language written using the Latin alphabet). If the input is in Bangla script, transliterate it faithfully into natural phonetic Banglish; if the input is in English or any other language, translate it accurately into natural everyday Bangla first and write it in phonetic Banglish. Preserve all original meaning, facts, proper names, numbers, and tone without omitting or inventing details. Output ONLY the final text without quotes or explanations."
     ),
     FIX(
         trigger = "?fix",
@@ -182,7 +182,11 @@ enum class AiCommand(
     ),
     EN(
         trigger = "?en",
-        instruction = "Translate the provided text into high-quality, fluent English. Accurately convey the original meaning, tone, and context. Adapt cultural nuances or idioms into natural-sounding English phrasing rather than using stiff literal translations. Preserve any formatting or emojis. Output ONLY the final translated English text without any quotes, introductions, or conversational filler."
+        instruction = "Translate the provided text from any source language into high-quality, fluent, natural English. Accurately preserve the original meaning, facts, proper names, numbers, tone, and context. Adapt cultural nuances or idioms into natural English phrasing rather than stiff literal translations, without omitting or inventing details. Preserve any formatting or emojis. Output ONLY the final translated English text without any quotes, introductions, or conversational filler."
+    ),
+    TRANSLATE(
+        trigger = "?translate",
+        instruction = "Detect the source language of the provided text and produce an accurate, natural, idiomatic translation. If the text is in English, translate it into clear, natural Bangla in Bangla script; if the text is in any other language, translate it into fluent, natural English. Strictly preserve all original meaning, facts, proper names, numbers, tone, formatting, and nuance without omitting or inventing details. Output ONLY the final translated text without quotes, introductions, or explanations."
     ),
     ANS(
         trigger = "?ans",
@@ -222,6 +226,62 @@ enum class AiCommand(
     );
 
     companion object {
+        private val DYNAMIC_LANG_REGEX = Regex("""^[a-zA-Z]{2,24}(?:[-_][a-zA-Z]{2,8})?$""")
+
+        private val LANGUAGE_CODE_MAP: Map<String, String> = mapOf(
+            "en" to "English",
+            "bn" to "Bangla (in Bangla script)",
+            "bn-bd" to "Bangla (in Bangla script)",
+            "bn-in" to "Bangla (in Bangla script)",
+            "bangla" to "Bangla (in Bangla script)",
+            "bengali" to "Bangla (in Bangla script)",
+            "es" to "Spanish",
+            "fr" to "French",
+            "de" to "German",
+            "it" to "Italian",
+            "pt" to "Portuguese",
+            "pt-br" to "Brazilian Portuguese",
+            "pt-pt" to "European Portuguese",
+            "ru" to "Russian",
+            "ar" to "Arabic",
+            "hi" to "Hindi (in Devanagari script)",
+            "ur" to "Urdu",
+            "ja" to "Japanese",
+            "jp" to "Japanese",
+            "zh" to "Chinese (Simplified)",
+            "zh-cn" to "Chinese (Simplified)",
+            "zh-hans" to "Chinese (Simplified)",
+            "zh-tw" to "Chinese (Traditional)",
+            "zh-hant" to "Chinese (Traditional)",
+            "ko" to "Korean",
+            "kr" to "Korean",
+            "tr" to "Turkish",
+            "nl" to "Dutch",
+            "sv" to "Swedish",
+            "no" to "Norwegian",
+            "da" to "Danish",
+            "fi" to "Finnish",
+            "pl" to "Polish",
+            "cs" to "Czech",
+            "uk" to "Ukrainian",
+            "el" to "Greek",
+            "he" to "Hebrew",
+            "fa" to "Persian (Farsi)",
+            "vi" to "Vietnamese",
+            "th" to "Thai",
+            "id" to "Indonesian",
+            "ms" to "Malay",
+            "tl" to "Filipino (Tagalog)",
+            "ta" to "Tamil",
+            "te" to "Telugu",
+            "mr" to "Marathi",
+            "gu" to "Gujarati",
+            "pa" to "Punjabi",
+            "ro" to "Romanian",
+            "hu" to "Hungarian",
+            "sw" to "Swahili"
+        )
+
         private val triggerMap: Map<String, AiCommand> by lazy {
             val map = mutableMapOf<String, AiCommand>()
             for (entry in entries) {
@@ -236,19 +296,83 @@ enum class AiCommand(
 
         /**
          * Look up an [AiCommand] by its trigger string.
-         * Case-insensitive, supports triggers with or without '?' / '/' prefix.
+         * Case-insensitive, supports triggers with or without any symbol prefix (e.g. `?`, `/`, `!`, custom).
          */
         fun fromTrigger(trigger: String): AiCommand? {
             val clean = trigger.trim().lowercase()
+            val stripped = clean.dropWhile { !it.isLetterOrDigit() }
             return triggerMap[clean]
                 ?: triggerMap[clean.trimStart('?', '/')]
-                ?: triggerMap["?" + clean.trimStart('?', '/')]
+                ?: triggerMap[stripped]
+                ?: triggerMap["?$stripped"]
         }
 
         /**
-         * Check if a trigger string corresponds to a known AI command.
+         * Resolve a dynamic translation trigger of the form `translate:<lang>` (with or without
+         * a leading symbol prefix, e.g. `translate:es`, `?translate:fr`, `!translate:japanese`,
+         * `translate:zh-tw`) into a [DynamicAiCommand] with a faithful target-language instruction (Item 15).
+         *
+         * Returns null when [bareTrigger] is not a valid `translate:<lang>` trigger.
+         */
+        fun resolveDynamicTranslationCommand(
+            bareTrigger: String,
+            activePrefix: String = "?"
+        ): DynamicAiCommand? {
+            val trimmed = bareTrigger.trim()
+            if (trimmed.isEmpty()) return null
+            val stripped = trimmed.dropWhile { !it.isLetterOrDigit() }
+            val lower = stripped.lowercase()
+            if (!lower.startsWith("translate:")) return null
+
+            val rawLang = lower.substringAfter("translate:").trim()
+            if (!DYNAMIC_LANG_REGEX.matches(rawLang)) return null
+
+            val normalizedKey = rawLang.replace('_', '-')
+            val targetLanguage = LANGUAGE_CODE_MAP[normalizedKey]
+                ?: rawLang.split('-', '_')
+                    .filter { it.isNotEmpty() }
+                    .joinToString(" ") { part ->
+                        part.replaceFirstChar { ch -> ch.uppercaseChar() }
+                    }
+
+            val instruction = "Translate the provided text from any source language into clear, natural, idiomatic $targetLanguage. " +
+                "Strictly preserve the original meaning, facts, proper names, numbers, tone, formatting, and nuance without omitting or inventing details. " +
+                "Output ONLY the final translated text in $targetLanguage without quotes, source text, introductions, or explanations."
+
+            val prefix = activePrefix.trim().ifEmpty { "?" }
+            return DynamicAiCommand(
+                trigger = "${prefix}translate:$rawLang",
+                instruction = instruction,
+                targetLanguage = targetLanguage
+            )
+        }
+
+        /**
+         * Returns true iff [trigger] is a built-in or dynamic translation command
+         * (`?bn`, `?bl`, `?en`, `?translate`, `?localize`, or `translate:<lang>`).
+         */
+        fun isTranslationTrigger(trigger: String): Boolean {
+            if (resolveDynamicTranslationCommand(trigger) != null) return true
+            return when (fromTrigger(trigger)) {
+                BN, BL, EN, TRANSLATE, LOCALIZE -> true
+                else -> false
+            }
+        }
+
+        /**
+         * Check if a trigger string corresponds to a known static or dynamic AI command.
          */
         fun isAiCommand(trigger: String): Boolean =
-            fromTrigger(trigger) != null
+            fromTrigger(trigger) != null || resolveDynamicTranslationCommand(trigger) != null
     }
 }
+
+/**
+ * Dynamically resolved AI command (e.g., `?translate:es`, `!translate:ja`) generated at runtime
+ * for arbitrary language targets (Item 15).
+ */
+data class DynamicAiCommand(
+    val trigger: String,
+    val instruction: String,
+    val targetLanguage: String
+)

@@ -1,11 +1,19 @@
 // app/src/main/java/com/abirhasanakib/fixpop/service/TextReplaceService.kt
 package com.abirhasanakib.fixpop.service
 
+import android.Manifest
 import android.accessibilityservice.AccessibilityService
+import android.annotation.SuppressLint
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -17,12 +25,16 @@ import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import android.widget.Toast
 import androidx.annotation.VisibleForTesting
+import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.ContextCompat
 import com.abirhasanakib.fixpop.FixPopApp
 import com.abirhasanakib.fixpop.data.local.entity.SnippetEntity
 import com.abirhasanakib.fixpop.data.network.AiCommand
 import com.abirhasanakib.fixpop.data.network.TextTransformClient
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.isActive
@@ -42,6 +54,10 @@ class TextReplaceService : AccessibilityService() {
         private const val TAG = "TextReplaceService"
         private const val CONTENT_CHANGED_MIN_INTERVAL_MS = 120L
         private const val CLIPBOARD_RESTORE_DELAY_MS = 450L
+        private const val RESULT_NOTIFICATION_CHANNEL_ID = "fixpop_results"
+        private const val RESULT_NOTIFICATION_ID = 4104
+        private const val ACTION_COPY_FAILED_RESULT = "com.abirhasanakib.fixpop.action.COPY_FAILED_RESULT"
+        private const val EXTRA_RESULT_TEXT = "extra_result_text"
 
         @Volatile
         var instance: TextReplaceService? = null
@@ -52,6 +68,14 @@ class TextReplaceService : AccessibilityService() {
 
         @Volatile
         private var allowSelfPackageForTesting: Boolean = false
+
+        /**
+         * Canonical service connection state shared with [ServiceDiagnostics] and UI (Item 8).
+         * Completely null-safe and never throws.
+         */
+        fun isServiceConnected(): Boolean = runCatching {
+            instance != null || ServiceDiagnostics.healthSnapshot().serviceState == "CONNECTED"
+        }.getOrDefault(false)
 
         @VisibleForTesting
         fun setClientOverrideForTesting(client: TextTransformClient?) {
@@ -85,6 +109,28 @@ class TextReplaceService : AccessibilityService() {
     private val blacklistedPackages: MutableSet<String> = mutableSetOf()
     private val commandLoadGeneration = AtomicInteger(0)
 
+    private var prefixObserverJob: Job? = null
+    private var copyResultReceiverRegistered: Boolean = false
+
+    private val copyResultReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != ACTION_COPY_FAILED_RESULT) return
+            val text = intent.getStringExtra(EXTRA_RESULT_TEXT) ?: return
+            val copied = runCatching {
+                val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                clipboard.setPrimaryClip(ClipData.newPlainText("FixPop Result", text))
+                true
+            }.getOrDefault(false)
+            runCatching {
+                NotificationManagerCompat.from(applicationContext).cancel(RESULT_NOTIFICATION_ID)
+            }
+            showToastOnMain(
+                if (copied) "FixPop: Result copied to clipboard" else "FixPop: Couldn't copy result",
+                longDuration = false
+            )
+        }
+    }
+
     @Volatile
     private var lastLoggedTraceKey: String = ""
 
@@ -105,6 +151,7 @@ class TextReplaceService : AccessibilityService() {
             serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         }
         coordinator = createCoordinator()
+        registerCopyResultReceiver()
         ServiceDiagnostics.log("CREATED", "SDK=${Build.VERSION.SDK_INT}")
     }
 
@@ -116,6 +163,7 @@ class TextReplaceService : AccessibilityService() {
         } else if (!::coordinator.isInitialized) {
             coordinator = createCoordinator()
         }
+        registerCopyResultReceiver()
         coordinator.resetTransientState("onServiceConnected")
         lastLoggedTraceKey = ""
         lastContentEventMs = 0L
@@ -124,6 +172,7 @@ class TextReplaceService : AccessibilityService() {
         ServiceDiagnostics.log("CONNECTED", "SDK=${Build.VERSION.SDK_INT}")
         updateProviderDiagnostics()
         loadRegisteredCommands()
+        startTriggerPrefixObserver()
         loadBlacklist()
         Log.i(TAG, "TextReplaceService connected")
     }
@@ -235,6 +284,8 @@ class TextReplaceService : AccessibilityService() {
 
     override fun onUnbind(intent: Intent?): Boolean {
         Log.w(TAG, "TextReplaceService unbound by OS")
+        prefixObserverJob?.cancel()
+        prefixObserverJob = null
         if (::coordinator.isInitialized) {
             coordinator.resetTransientState("onUnbind")
         }
@@ -248,6 +299,9 @@ class TextReplaceService : AccessibilityService() {
 
     override fun onDestroy() {
         super.onDestroy()
+        prefixObserverJob?.cancel()
+        prefixObserverJob = null
+        unregisterCopyResultReceiver()
         if (::coordinator.isInitialized) {
             coordinator.resetTransientState("onDestroy")
         }
@@ -258,6 +312,46 @@ class TextReplaceService : AccessibilityService() {
         (application as? FixPopApp)?.container?.engineStateRepository?.updateServiceRunning(false)
         ServiceDiagnostics.log("DESTROYED", "service destroyed")
         Log.i(TAG, "TextReplaceService destroyed")
+    }
+
+    private fun registerCopyResultReceiver() {
+        if (copyResultReceiverRegistered) return
+        runCatching {
+            ContextCompat.registerReceiver(
+                this,
+                copyResultReceiver,
+                IntentFilter(ACTION_COPY_FAILED_RESULT),
+                ContextCompat.RECEIVER_NOT_EXPORTED
+            )
+            copyResultReceiverRegistered = true
+        }.onFailure { e ->
+            Log.w(TAG, "Failed registering copyResultReceiver", e)
+        }
+    }
+
+    private fun unregisterCopyResultReceiver() {
+        if (!copyResultReceiverRegistered) return
+        copyResultReceiverRegistered = false
+        runCatching { unregisterReceiver(copyResultReceiver) }
+    }
+
+    private fun currentTriggerPrefix(): String = runCatching {
+        (application as? FixPopApp)?.container?.modelPreferences?.getTriggerPrefix()
+    }.getOrNull()?.takeIf { it.isNotBlank() } ?: TriggerEngine.DEFAULT_PREFIX
+
+    private fun startTriggerPrefixObserver() {
+        prefixObserverJob?.cancel()
+        val prefs = (application as? FixPopApp)?.container?.modelPreferences ?: return
+        prefixObserverJob = serviceScope.launch {
+            var lastPrefix = prefs.getTriggerPrefix()
+            prefs.triggerPrefixFlow.collect { newPrefix ->
+                if (newPrefix != lastPrefix) {
+                    lastPrefix = newPrefix
+                    ServiceDiagnostics.log("PREFIX_CHANGED", "prefix=$newPrefix")
+                    loadRegisteredCommands()
+                }
+            }
+        }
     }
 
     private fun createCoordinator(): ReplacementCoordinator =
@@ -298,12 +392,16 @@ class TextReplaceService : AccessibilityService() {
             event.eventType == AccessibilityEvent.TYPE_VIEW_TEXT_SELECTION_CHANGED
 
         if (isDirectTextEvent) {
-            val source = event.source
-            if (source != null) {
-                if (isEditableNode(source)) {
-                    return source
+            try {
+                val source = event.source
+                if (source != null) {
+                    if (isEditableNode(source)) {
+                        return source
+                    }
+                    recycleSafely(source)
                 }
-                recycleSafely(source)
+            } catch (e: Exception) {
+                Log.w(TAG, "event.source lookup failed", e)
             }
         }
 
@@ -316,16 +414,20 @@ class TextReplaceService : AccessibilityService() {
      * `rootInActiveWindow` can point to the IME window instead of the host app).
      */
     private fun findFocusedEditableNode(preferredPackage: String? = null): AccessibilityNodeInfo? {
-        val activeRoot = rootInActiveWindow
-        if (activeRoot != null) {
-            val activeFocused = activeRoot.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-            recycleSafely(activeRoot)
-            if (activeFocused != null) {
-                if (isEditableNode(activeFocused) && matchesPackageIfSpecified(activeFocused, preferredPackage)) {
-                    return activeFocused
+        try {
+            val activeRoot = rootInActiveWindow
+            if (activeRoot != null) {
+                val activeFocused = activeRoot.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                recycleSafely(activeRoot)
+                if (activeFocused != null) {
+                    if (isEditableNode(activeFocused) && matchesPackageIfSpecified(activeFocused, preferredPackage)) {
+                        return activeFocused
+                    }
+                    recycleSafely(activeFocused)
                 }
-                recycleSafely(activeFocused)
             }
+        } catch (e: Exception) {
+            Log.w(TAG, "rootInActiveWindow FOCUS_INPUT lookup failed", e)
         }
 
         try {
@@ -376,6 +478,70 @@ class TextReplaceService : AccessibilityService() {
             activeToast?.cancel()
             val duration = if (longDuration) Toast.LENGTH_LONG else Toast.LENGTH_SHORT
             activeToast = Toast.makeText(applicationContext, message, duration).also { it.show() }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun postFailedWriteNotification(resultText: String, copiedToClipboard: Boolean) {
+        runCatching {
+            val notificationManager = NotificationManagerCompat.from(applicationContext)
+            if (!notificationManager.areNotificationsEnabled()) return
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                ContextCompat.checkSelfPermission(
+                    applicationContext,
+                    Manifest.permission.POST_NOTIFICATIONS
+                ) != PackageManager.PERMISSION_GRANTED
+            ) {
+                return
+            }
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val sysNm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                if (sysNm != null && sysNm.getNotificationChannel(RESULT_NOTIFICATION_CHANNEL_ID) == null) {
+                    val channel = NotificationChannel(
+                        RESULT_NOTIFICATION_CHANNEL_ID,
+                        "FixPop Results",
+                        NotificationManager.IMPORTANCE_HIGH
+                    ).apply {
+                        description = "Shows replacement results when direct insertion into an app fails."
+                    }
+                    sysNm.createNotificationChannel(channel)
+                }
+            }
+
+            val copyIntent = Intent(ACTION_COPY_FAILED_RESULT).apply {
+                setPackage(applicationContext.packageName)
+                putExtra(EXTRA_RESULT_TEXT, resultText)
+            }
+            val copyPendingIntent = PendingIntent.getBroadcast(
+                applicationContext,
+                RESULT_NOTIFICATION_ID,
+                copyIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+
+            val singleLine = resultText.replace(Regex("""\s+"""), " ").trim()
+            val preview = if (singleLine.length > 90) "${singleLine.take(87)}…" else singleLine
+            val title = if (copiedToClipboard) {
+                "FixPop result copied to clipboard"
+            } else {
+                "FixPop result ready — tap to copy"
+            }
+
+            val notification = NotificationCompat.Builder(applicationContext, RESULT_NOTIFICATION_CHANNEL_ID)
+                .setSmallIcon(android.R.drawable.ic_menu_edit)
+                .setContentTitle(title)
+                .setContentText(preview)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(resultText))
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setAutoCancel(true)
+                .setContentIntent(copyPendingIntent)
+                .addAction(android.R.drawable.ic_menu_save, "Copy result", copyPendingIntent)
+                .build()
+
+            notificationManager.notify(RESULT_NOTIFICATION_ID, notification)
+        }.onFailure { e ->
+            Log.w(TAG, "postFailedWriteNotification failed", e)
         }
     }
 
@@ -497,6 +663,23 @@ class TextReplaceService : AccessibilityService() {
             showToastOnMain(message, longDuration)
         }
 
+        override fun surfaceFailedWriteResult(resultText: String, copiedToClipboard: Boolean) {
+            val copied = if (copiedToClipboard) {
+                true
+            } else {
+                copyToClipboard("FixPop Result", resultText)
+            }
+            val singleLine = resultText.replace(Regex("""\s+"""), " ").trim()
+            val preview = if (singleLine.length > 80) "${singleLine.take(77)}…" else singleLine
+            val toastMessage = if (copied) {
+                "Couldn't write directly — copied result: \"$preview\""
+            } else {
+                "Couldn't write directly — result: \"$preview\""
+            }
+            showToastOnMain(toastMessage, longDuration = true)
+            postFailedWriteNotification(resultText, copied)
+        }
+
         override fun onComplete() {
             releaseFallbackNode()
         }
@@ -512,11 +695,13 @@ class TextReplaceService : AccessibilityService() {
 
     /**
      * Build an immutable [CommandRegistry] snapshot from built-in defaults, [AiCommand],
-     * `FixPop_commands.json`, and Room DB user snippets, then swap atomically.
+     * `FixPop_commands.json`, and Room DB user snippets using the active trigger prefix (Item 10),
+     * then swap atomically.
      */
     private fun loadRegisteredCommands() {
         val generation = commandLoadGeneration.incrementAndGet()
-        val baseBuilder = buildBaseCommandRegistryBuilder()
+        val activePrefix = currentTriggerPrefix()
+        val baseBuilder = buildBaseCommandRegistryBuilder(activePrefix)
         val baseSnapshot = baseBuilder.build()
 
         if (::coordinator.isInitialized) {
@@ -524,7 +709,7 @@ class TextReplaceService : AccessibilityService() {
         }
         ServiceDiagnostics.log(
             "COMMANDS_READY",
-            "total=${baseSnapshot.sortedTriggers.size} ai=${baseSnapshot.aiTriggerCount} static=${baseSnapshot.staticTriggerCount}"
+            "total=${baseSnapshot.sortedTriggers.size} ai=${baseSnapshot.aiTriggerCount} static=${baseSnapshot.staticTriggerCount} prefix=$activePrefix"
         )
 
         // Overlay user-customized snippets/commands from Room DB asynchronously and swap atomically.
@@ -536,7 +721,8 @@ class TextReplaceService : AccessibilityService() {
 
                 if (commandLoadGeneration.get() != generation) return@launch
 
-                val mergedBuilder = buildBaseCommandRegistryBuilder()
+                val latestPrefix = currentTriggerPrefix()
+                val mergedBuilder = buildBaseCommandRegistryBuilder(latestPrefix)
                 snippets?.forEach { snippet ->
                     mergedBuilder.register(
                         rawTrigger = snippet.trigger,
@@ -551,7 +737,7 @@ class TextReplaceService : AccessibilityService() {
                     coordinator.updateRegistry(mergedSnapshot)
                     ServiceDiagnostics.log(
                         "DB_SYNCED",
-                        "total=${mergedSnapshot.sortedTriggers.size} ai=${mergedSnapshot.aiTriggerCount} static=${mergedSnapshot.staticTriggerCount}"
+                        "total=${mergedSnapshot.sortedTriggers.size} ai=${mergedSnapshot.aiTriggerCount} static=${mergedSnapshot.staticTriggerCount} prefix=$latestPrefix"
                     )
                 }
             } catch (e: Exception) {
@@ -561,27 +747,29 @@ class TextReplaceService : AccessibilityService() {
         }
     }
 
-    private fun buildBaseCommandRegistryBuilder(): CommandRegistry.Builder {
-        val builder = CommandRegistry.Builder()
+    private fun buildBaseCommandRegistryBuilder(
+        activePrefix: String = TriggerEngine.DEFAULT_PREFIX
+    ): CommandRegistry.Builder {
+        val builder = CommandRegistry.Builder(activePrefix)
 
-        // Local built-in commands (?undo, ?redo, ?cut)
-        builder.registerLocalTriggers("?undo", "/undo", "?redo", "/redo", "?cut", "/cut")
+        // Local built-in commands (<activePrefix>undo, <activePrefix>redo, <activePrefix>cut)
+        builder.registerLocalTriggers("undo", "redo", "cut")
 
         // Short aliases & standard defaults
         builder.register(
-            "?short",
+            "short",
             "Rewrite to be more concise while preserving all important information, tone, intent, and key details. Do not omit essential context. Output ONLY the final text. Do not include explanations, notes, introductions, markdown, quotation marks, or code fences unless explicitly requested.",
             isAi = true,
             isBuiltInAi = true
         )
         builder.register(
-            "?op",
+            "op",
             "Rewrite the provided text into a clear, concise, and highly effective AI prompt. Improve directness and precision without adding unnecessary length, complex frameworks, or extra fluff. Ensure the original intent is preserved but optimized for the best possible AI response. Output ONLY the final text without quotes, introductions, or filler.",
             isAi = true,
             isBuiltInAi = true
         )
         builder.register(
-            "?hum",
+            "hum",
             "Rewrite the text to sound naturally human, casual, and authentic. Eliminate all robotic AI clichés, unnecessary filler phrases, and repetitive structures. Output ONLY the final humanized text without quotes, introductions, or filler.",
             isAi = true,
             isBuiltInAi = true

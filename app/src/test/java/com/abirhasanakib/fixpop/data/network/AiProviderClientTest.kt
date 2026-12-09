@@ -144,24 +144,32 @@ class AiProviderClientTest {
             onDiagnostic = { tag, detail -> diagnostics.add(tag to detail) }
         )
 
+        // 1. Per-minute 429 -> 1 same-model retry -> 200 OK (exact 2 requests, no fallback)
         server.enqueue(
             MockResponse()
                 .setResponseCode(429)
                 .setBody("""{"error":{"message":"Resource exhausted"}}""")
         )
+        server.enqueue(geminiSuccessResponse("succeeded after 429 retry"))
+
+        val res429 = client.transform("hello world", "Fix grammar")
+        assertTrue("Expected Success after same-model 429 retry, got $res429", res429 is AiResult.Success)
+        assertEquals("succeeded after 429 retry", (res429 as AiResult.Success).text)
+
+        // 2. Server 503 -> 1 same-model retry -> 200 OK (exact 2 requests, no fallback)
         server.enqueue(
             MockResponse()
                 .setResponseCode(503)
                 .setBody("""{"error":{"message":"Service temporarily unavailable"}}""")
         )
-        server.enqueue(geminiSuccessResponse("succeeded on third attempt"))
+        server.enqueue(geminiSuccessResponse("succeeded after 503 retry"))
 
-        val result = client.transform("hello world", "Fix grammar")
+        val res503 = client.transform("hello again", "Fix grammar")
+        assertTrue("Expected Success after same-model 503 retry, got $res503", res503 is AiResult.Success)
+        assertEquals("succeeded after 503 retry", (res503 as AiResult.Success).text)
 
-        assertTrue("Expected Success on 3rd attempt, got $result", result is AiResult.Success)
-        assertEquals("succeeded on third attempt", (result as AiResult.Success).text)
-        assertEquals(listOf(1, 2), backoffAttempts)
-        assertEquals(3, server.requestCount)
+        assertEquals(listOf(1, 1), backoffAttempts)
+        assertEquals(4, server.requestCount)
         assertTrue(diagnostics.any { it.first == "NET_RETRY" })
     }
 
@@ -172,9 +180,17 @@ class AiProviderClientTest {
         val keyManager = KeyManager.createForTesting(
             keys = mapOf(Provider.GEMINI to listOf("test-gemini-key"))
         )
+        val singleModelPrefs = com.abirhasanakib.fixpop.engine.ModelPreferences.createForTesting(
+            fetchedModels = mapOf(
+                Provider.GEMINI to listOf(
+                    com.abirhasanakib.fixpop.engine.ModelCatalog.classifyModel("gemini-3.5-flash-lite", Provider.GEMINI)
+                )
+            )
+        )
 
         val client = AiProviderClient(
             keyManager = keyManager,
+            modelPreferences = singleModelPrefs,
             clientFactory = {
                 factoryCalls.incrementAndGet()
                 OkHttpClient.Builder()
@@ -190,8 +206,8 @@ class AiProviderClientTest {
             onDiagnostic = { tag, detail -> diagnostics.add(tag to detail) }
         )
 
-        // All 3 attempts time out
-        repeat(3) {
+        // Both attempts (MAX_RETRIES = 2) time out
+        repeat(2) {
             server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE))
         }
         // Subsequent call after timeout should succeed cleanly on the freshly reset client
@@ -204,13 +220,15 @@ class AiProviderClientTest {
         assertTrue("Expected AiResult.Error on timeout, got $failed", failed is AiResult.Error)
         val err = failed as AiResult.Error
         assertTrue("Expected isTimeout=true, got $err", err.isTimeout)
+        assertEquals(AiErrorKind.TIMEOUT, err.kind)
         assertEquals(0, err.code)
+        assertEquals(com.abirhasanakib.fixpop.engine.UserMessages.REQUEST_TIMED_OUT, err.userMessage)
         assertTrue("Timeout should complete in bounded time (<5000ms), took ${elapsedMs}ms", elapsedMs < 5_000L)
         assertTrue("Expected NET_TIMEOUT diagnostic, got $diagnostics", diagnostics.any { it.first == "NET_TIMEOUT" })
         assertTrue("Expected NET_RESET diagnostic, got $diagnostics", diagnostics.any { it.first == "NET_RESET" })
 
         val resetsBeforeRecovery = factoryCalls.get()
-        assertTrue("Expected multiple client resets during timeout retries", resetsBeforeRecovery >= 4)
+        assertTrue("Expected multiple client resets during timeout retries", resetsBeforeRecovery >= 3)
 
         val recovered = client.transform("second call", "Fix grammar")
         assertTrue("Subsequent call after timeout must succeed, got $recovered", recovered is AiResult.Success)
@@ -381,7 +399,12 @@ class AiProviderClientTest {
         val quotaTracker = com.abirhasanakib.fixpop.engine.QuotaTracker.createForTesting()
         val modelPreferences = com.abirhasanakib.fixpop.engine.ModelPreferences.createForTesting(
             speedMode = com.abirhasanakib.fixpop.engine.SpeedMode.QUALITY,
-            pinnedModels = mapOf(Provider.GEMINI to "gemini-3.5-pro")
+            pinnedModels = mapOf(Provider.GEMINI to "gemini-3.5-pro"),
+            fetchedModels = mapOf(
+                Provider.GEMINI to listOf(
+                    com.abirhasanakib.fixpop.engine.ModelCatalog.classifyModel("gemini-3.5-pro", Provider.GEMINI)
+                )
+            )
         )
         val backoffCalls = CopyOnWriteArrayList<Int>()
         val client = AiProviderClient(
@@ -428,6 +451,116 @@ class AiProviderClientTest {
         assertEquals("Limit-0 429 must fail fast with 0 retries (1 HTTP call)", 1, server.requestCount)
         assertTrue("Limit-0 429 must NOT trigger retry backoff", backoffCalls.isEmpty())
         assertTrue("Limit-0 model must be marked exhausted", quotaTracker.isExhausted("gemini-3.5-pro"))
+        assertEquals(0, quotaTracker.getModelQuota("gemini-3.5-pro").successCount)
+        assertEquals(1, quotaTracker.getModelQuota("gemini-3.5-pro").failedCount)
+        assertEquals(
+            com.abirhasanakib.fixpop.engine.ModelFailureKind.QUOTA_OVER,
+            quotaTracker.getModelQuota("gemini-3.5-pro").lastFailureKind
+        )
+        assertTrue(
+            "Daily quota userMessage must mention reset time: ${err.userMessage}",
+            err.userMessage?.contains("resets ~") == true
+        )
+    }
+
+    @Test
+    fun unsupportedModelType400_zeroRetries_neverMarkedDailyQuota_andAttemptsNoFallbackModel() = runBlocking {
+        val keyManager = KeyManager.createForTesting(
+            keys = mapOf(Provider.GROQ to listOf("test-groq-key-1234")),
+            activeProvider = Provider.GROQ
+        )
+        val quotaTracker = com.abirhasanakib.fixpop.engine.QuotaTracker.createForTesting()
+        val modelPreferences = com.abirhasanakib.fixpop.engine.ModelPreferences.createForTesting(
+            pinnedModels = mapOf(Provider.GROQ to "exotic/nonchat-v1"),
+            fetchedModels = mapOf(
+                Provider.GROQ to listOf(
+                    com.abirhasanakib.fixpop.engine.ModelCatalog.classifyModel("exotic/nonchat-v1", Provider.GROQ),
+                    com.abirhasanakib.fixpop.engine.ModelCatalog.classifyModel("llama-3.1-8b-instant", Provider.GROQ)
+                )
+            )
+        )
+        val backoffCalls = CopyOnWriteArrayList<Int>()
+        val client = AiProviderClient(
+            keyManager = keyManager,
+            quotaTracker = quotaTracker,
+            modelPreferences = modelPreferences,
+            groqChatUrl = server.url("/openai/v1/chat/completions").toString(),
+            retryDelayMs = { attempt ->
+                backoffCalls.add(attempt)
+                0L
+            }
+        )
+
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(400)
+                .setBody("""{"error":{"message":"Model exotic/nonchat-v1 is not a chat model; use v1/audio/speech for text-to-speech."}}""")
+        )
+        val okJson = JSONObject().apply {
+            put("choices", JSONArray().apply {
+                put(JSONObject().put("message", JSONObject().put("content", "Should never be requested")))
+            })
+        }.toString()
+        server.enqueue(MockResponse().setResponseCode(200).setBody(okJson))
+
+        val res = client.transform("hello", "Fix grammar")
+        assertTrue("Expected honest UNSUPPORTED_MODEL_TYPE error without fallback, got $res", res is AiResult.Error)
+        val err = res as AiResult.Error
+        assertEquals(AiErrorKind.UNSUPPORTED_MODEL_TYPE, err.kind)
+        assertEquals("exotic/nonchat-v1", err.modelId)
+        assertTrue("Unsupported model type must NEVER retry", backoffCalls.isEmpty())
+        assertEquals("Must attempt ONLY the selected model (1 request total)", 1, server.requestCount)
+        assertFalse(
+            "Unsupported model type must NEVER be marked daily-quota exhausted",
+            quotaTracker.isExhausted("exotic/nonchat-v1")
+        )
+        val badQuota = quotaTracker.getModelQuota("exotic/nonchat-v1")
+        assertEquals(0, badQuota.successCount)
+        assertEquals(1, badQuota.failedCount)
+        assertEquals(com.abirhasanakib.fixpop.engine.ModelFailureKind.UNSUPPORTED_MODEL_TYPE, badQuota.lastFailureKind)
+
+        val otherQuota = quotaTracker.getModelQuota("llama-3.1-8b-instant")
+        assertEquals(0, otherQuota.todayCount)
+    }
+
+    @Test
+    fun serverUnreachable_zeroRetries_failsHonestlyWithoutCrossProviderFallback() = runBlocking {
+        // Reserve a local port and immediately close it so ConnectException is deterministic and instant
+        val closedPort = java.net.ServerSocket(0).use { it.localPort }
+        val keyManager = KeyManager.createForTesting(
+            keys = mapOf(
+                Provider.OPENAI to listOf("ollama-local-key"),
+                Provider.GEMINI to listOf("test-gemini-backup-key")
+            ),
+            activeProvider = Provider.OPENAI,
+            openAiBaseUrl = "http://127.0.0.1:$closedPort/v1"
+        )
+        val quotaTracker = com.abirhasanakib.fixpop.engine.QuotaTracker.createForTesting()
+        val backoffCalls = CopyOnWriteArrayList<Int>()
+        val client = AiProviderClient(
+            keyManager = keyManager,
+            quotaTracker = quotaTracker,
+            geminiModelUrlBuilder = { modelId, _ ->
+                server.url("/v1beta/models/$modelId:generateContent").toString()
+            },
+            retryDelayMs = { attempt ->
+                backoffCalls.add(attempt)
+                0L
+            }
+        )
+
+        server.enqueue(geminiSuccessResponse("Backup Gemini must never be called"))
+
+        val res = client.transform("hello", "Fix grammar")
+        assertTrue("Expected honest SERVER_UNREACHABLE error without cross-provider fallback, got $res", res is AiResult.Error)
+        val err = res as AiResult.Error
+        assertEquals(AiErrorKind.SERVER_UNREACHABLE, err.kind)
+        assertEquals(0, server.requestCount)
+        assertTrue("Unreachable server must fail fast with 0 retries", backoffCalls.isEmpty())
+        assertEquals(
+            com.abirhasanakib.fixpop.engine.ModelFailureKind.SERVER_UNREACHABLE,
+            quotaTracker.getModelQuota(com.abirhasanakib.fixpop.engine.ModelCatalog.DEFAULT_OPENAI_MODEL).lastFailureKind
+        )
     }
 
     @Test

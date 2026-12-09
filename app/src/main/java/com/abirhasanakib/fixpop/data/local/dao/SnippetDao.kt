@@ -6,6 +6,7 @@ import androidx.room.Delete
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
+import androidx.room.Transaction
 import androidx.room.Update
 import com.abirhasanakib.fixpop.data.local.entity.SnippetEntity
 import kotlinx.coroutines.flow.Flow
@@ -98,4 +99,37 @@ interface SnippetDao {
      */
     @Query("SELECT * FROM snippets WHERE trigger LIKE '%' || :query || '%' OR label LIKE '%' || :query || '%' ORDER BY created_at DESC")
     fun search(query: String): Flow<List<SnippetEntity>>
+
+    /**
+     * Atomically migrate all stored triggers starting with [oldPrefix] to start with [newPrefix] (Item 10).
+     * Skips any row whose migrated trigger would collide with an already-existing trigger (case-insensitive).
+     *
+     * @return number of rows migrated.
+     */
+    @Transaction
+    suspend fun migrateTriggerPrefix(oldPrefix: String, newPrefix: String): Int {
+        val cleanOld = oldPrefix.trim()
+        val cleanNew = newPrefix.trim()
+        if (cleanOld.isEmpty() || cleanNew.isEmpty() || cleanOld == cleanNew) return 0
+
+        val all = getAll()
+        if (all.isEmpty()) return 0
+
+        val occupied = all.map { it.trigger.trim().lowercase() }.toMutableSet()
+        var migrated = 0
+        for (entity in all) {
+            val current = entity.trigger.trim()
+            if (!current.startsWith(cleanOld) || current.length <= cleanOld.length) continue
+            val suffix = current.substring(cleanOld.length)
+            val candidate = "$cleanNew$suffix"
+            val candidateKey = candidate.lowercase()
+            if (candidateKey in occupied) continue
+
+            update(entity.copy(trigger = candidate))
+            occupied.remove(current.lowercase())
+            occupied.add(candidateKey)
+            migrated++
+        }
+        return migrated
+    }
 }

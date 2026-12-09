@@ -15,6 +15,31 @@
     public static ** valueOf(java.lang.String);
     public static final <fields>;
 }
+-keepclassmembers enum com.abirhasanakib.fixpop.engine.SpeedMode {
+    public static **[] values();
+    public static ** valueOf(java.lang.String);
+    public static final <fields>;
+}
+-keepclassmembers enum com.abirhasanakib.fixpop.engine.ModelClass {
+    public static **[] values();
+    public static ** valueOf(java.lang.String);
+    public static final <fields>;
+}
+-keepclassmembers enum com.abirhasanakib.fixpop.engine.ModelFamily {
+    public static **[] values();
+    public static ** valueOf(java.lang.String);
+    public static final <fields>;
+}
+-keepclassmembers enum com.abirhasanakib.fixpop.engine.KeyStatus {
+    public static **[] values();
+    public static ** valueOf(java.lang.String);
+    public static final <fields>;
+}
+-keepclassmembers enum com.abirhasanakib.fixpop.engine.ModelFailureKind {
+    public static **[] values();
+    public static ** valueOf(java.lang.String);
+    public static final <fields>;
+}
 
 # Keep OkHttp / Okio internals
 -dontwarn okhttp3.internal.platform.**
