@@ -8,6 +8,7 @@ import com.abirhasanakib.fixpop.data.secure.KeyManager
  */
 enum class AiErrorKind {
     NO_CREDITS,
+    REQUEST_TOO_LARGE,
     DAILY_QUOTA_EXHAUSTED,
     RATE_LIMITED,
     MODEL_UNAVAILABLE,

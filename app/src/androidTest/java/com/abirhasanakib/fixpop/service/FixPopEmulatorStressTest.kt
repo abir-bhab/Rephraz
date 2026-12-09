@@ -205,6 +205,16 @@ class FixPopEmulatorStressTest {
             assertEquals("hello wrld ?human", getEditorText(scenario))
             assertEquals("Must not call API before Space is pressed", 0, mockWebServer.requestCount)
 
+            // ── 1b. Verify Item 2: ?fixation + Space NEVER fires, while no-space `I am happy?fix ` replaces cleanly ──
+            setEditorText(scenario, "I am happy?fixation ")
+            Thread.sleep(300L)
+            assertEquals("I am happy?fixation ", getEditorText(scenario))
+            assertEquals("?fixation must never call API", 0, mockWebServer.requestCount)
+
+            responseQueue.add(geminiSuccessResponse("I am happy."))
+            setEditorText(scenario, "I am happy?fix ")
+            awaitReplacement(scenario, "I am happy.", "Item 2 no-space ?fix")
+
             // ── 2. Cycles 1..5: ?human, ?fix, ?slang, ?imp, ?shorten ──
             val firstBatch = listOf(
                 Triple("hello wrld ?human", " ", "Hey there world!"),
@@ -216,12 +226,7 @@ class FixPopEmulatorStressTest {
             for ((index, spec) in firstBatch.withIndex()) {
                 val (prefix, delimiter, aiOutput) = spec
                 responseQueue.add(geminiSuccessResponse(aiOutput))
-                if (index == 0) {
-                    // Append Space to the already-typed "hello wrld ?human"
-                    appendEditorText(scenario, delimiter)
-                } else {
-                    setEditorText(scenario, prefix + delimiter)
-                }
+                setEditorText(scenario, prefix + delimiter)
                 awaitReplacement(scenario, aiOutput, "Batch1 cycle #${index + 1}")
             }
 
