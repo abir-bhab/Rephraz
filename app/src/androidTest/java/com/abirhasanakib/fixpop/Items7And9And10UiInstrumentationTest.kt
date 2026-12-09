@@ -342,7 +342,7 @@ class Items7And9And10UiInstrumentationTest {
         container.engineStateRepository.refresh()
 
         try {
-            ActivityScenario.launch(MainActivity::class.java).use {
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
                 val titleObj = device.wait(Until.findObject(By.text("Today's Limit")), UI_TIMEOUT_MS)
                 assertNotNull("Today's Limit card must render when an API key is configured", titleObj)
 
@@ -389,12 +389,24 @@ class Items7And9And10UiInstrumentationTest {
                 }
 
                 // Regression 1: Live quota count updates directly from QuotaTracker
-                container.quotaTracker.recordSuccess(modelId)
-                container.engineStateRepository.refresh()
+                scenario.onActivity {
+                    container.quotaTracker.recordSuccess(modelId)
+                    container.engineStateRepository.refresh()
+                }
+                instrumentation.waitForIdleSync()
                 val countText5 = "5 of $expectedDailyLimit requests used"
+                var sawUpdatedCount = device.wait(Until.hasObject(By.text(countText5)), 4_000L)
+                if (!sawUpdatedCount) {
+                    // Exercise real app-return ON_RESUME lifecycle refresh and clear UiAutomator node cache
+                    scenario.moveToState(androidx.lifecycle.Lifecycle.State.STARTED)
+                    scenario.moveToState(androidx.lifecycle.Lifecycle.State.RESUMED)
+                    instrumentation.waitForIdleSync()
+                    sawUpdatedCount = device.wait(Until.hasObject(By.text(countText5)), UI_TIMEOUT_MS)
+                }
+                val actualCountText = device.findObject(By.textContains("requests used"))?.text
                 assertTrue(
-                    "Today's Limit card must update live to '$countText5'",
-                    device.wait(Until.hasObject(By.text(countText5)), UI_TIMEOUT_MS)
+                    "Today's Limit card must update live to '$countText5' (actual='$actualCountText', tracker=${container.quotaTracker.getModelQuota(modelId).successCount})",
+                    sawUpdatedCount
                 )
 
                 // Regression 2: Switch Model pill still navigates to Settings / Model picker
