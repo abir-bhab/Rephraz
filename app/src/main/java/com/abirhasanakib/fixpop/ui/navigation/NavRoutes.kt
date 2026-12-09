@@ -30,11 +30,13 @@ sealed class NavRoutes(val route: String) {
     }
 
     companion object {
-        val bottomBarRoutes: Set<String> = setOf(
-            Home.route,
-            Commands.route,
-            Keys.route,
-            Settings.route
-        )
+        val bottomBarRoutes: Set<String> by lazy {
+            setOf(
+                Home.route,
+                Commands.route,
+                Keys.route,
+                Settings.route
+            )
+        }
     }
 }
