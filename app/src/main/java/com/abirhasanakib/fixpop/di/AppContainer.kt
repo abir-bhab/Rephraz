@@ -61,10 +61,13 @@ class AppContainer(val appContext: Context) {
     }
 
     /**
-     * Persisted speed mode, pinned model selector, fetched model list cache, and Rule A overrides (P2).
+     * Persisted speed mode, manual model selector, fetched model list cache, and per-command pins.
      */
     val modelPreferences: ModelPreferences by lazy {
-        ModelPreferences(appContext)
+        ModelPreferences(
+            context = appContext,
+            openAiBaseUrlProvider = { keyManager.getOpenAiBaseUrl() }
+        )
     }
 
     /**

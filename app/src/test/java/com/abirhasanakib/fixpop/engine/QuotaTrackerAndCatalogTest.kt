@@ -150,28 +150,18 @@ class QuotaTrackerAndCatalogTest {
     }
 
     @Test
-    fun fallbackOrder_fastModeStartsWithGemini35FlashLiteThenOtherLiteThenFlashThenGemma() {
-        val order = ModelCatalog.fallbackOrderFor(Provider.GEMINI, SpeedMode.FAST)
-        assertEquals(ModelCatalog.DEFAULT_GEMINI_MODEL, order.first().id)
-
-        val classes = order.map { it.modelClass }
-        val lastLite = classes.indexOfLast { it == ModelClass.LITE }
-        val firstFlash = classes.indexOfFirst { it == ModelClass.FLASH }
-        val lastFlash = classes.indexOfLast { it == ModelClass.FLASH }
-        val firstGemma = classes.indexOfFirst { it == ModelClass.GEMMA }
-
-        assertTrue("Lite models must precede Flash models: $classes", lastLite in 0 until firstFlash)
-        assertTrue("Flash models must precede Gemma models: $classes", lastFlash in 0 until firstGemma)
-        assertFalse("Fast fallback chain should not include Pro when Lite/Flash/Gemma exist", ModelClass.PRO in classes)
-
-        val balancedFirst = ModelCatalog.defaultModelFor(Provider.GEMINI, SpeedMode.BALANCED)
-        assertEquals(ModelClass.FLASH, balancedFirst.modelClass)
-
-        val qualityFirst = ModelCatalog.defaultModelFor(Provider.GEMINI, SpeedMode.QUALITY)
-        assertEquals(ModelClass.PRO, qualityFirst.modelClass)
-        assertNotNull(qualityFirst.dailyFreeLimit)
-        assertEquals("gemini-3.5-pro", qualityFirst.id)
-        assertEquals(0, qualityFirst.dailyFreeLimit)
+    fun starterDefaults_matchPerProviderContractAndOllamaHasNoShippedCloudDefault() {
+        assertEquals("gemini-3.5-flash-lite", ModelCatalog.DEFAULT_GEMINI_MODEL)
+        assertEquals("allam-2-7b", ModelCatalog.DEFAULT_GROQ_MODEL)
+        assertEquals("gpt-4.1-mini", ModelCatalog.DEFAULT_OPENAI_CLOUD_MODEL)
+        assertEquals("gemini-3.5-flash-lite", ModelCatalog.starterDefaultFor(Provider.GEMINI))
+        assertEquals("allam-2-7b", ModelCatalog.starterDefaultFor(Provider.GROQ))
+        assertEquals("gpt-4.1-mini", ModelCatalog.starterDefaultFor(Provider.OPENAI, "https://api.openai.com/v1"))
+        assertNull(
+            "Local Ollama must have no shipped cloud starter default",
+            ModelCatalog.starterDefaultFor(Provider.OPENAI, "http://localhost:11434/v1")
+        )
+        assertNull(ModelCatalog.starterDefaultFor(Provider.OPENAI, null))
     }
 
     @Test
@@ -199,7 +189,7 @@ class QuotaTrackerAndCatalogTest {
     }
 
     @Test
-    fun builtInOfflineGeminiCatalog_is3xFirst_excludesDead25Models_andFastFallbackOrderIsExact() {
+    fun builtInOfflineGeminiCatalog_is3xFirst_andExcludesDead25Models() {
         val builtIn = ModelCatalog.builtInModels(Provider.GEMINI)
         val ids = builtIn.map { it.id }
 
@@ -223,18 +213,6 @@ class QuotaTrackerAndCatalogTest {
         assertEquals(0, ModelCatalog.knownDailyLimit("gemini-3.1-pro"))
         assertEquals(0, ModelCatalog.knownDailyLimit("gemini-2.5-pro"))
         assertNull(ModelCatalog.knownDailyLimit("gemini-99-unknown"))
-
-        val fastChain = ModelCatalog.fallbackOrderFor(Provider.GEMINI, SpeedMode.FAST).map { it.id }
-        assertEquals(
-            listOf(
-                "gemini-3.5-flash-lite",
-                "gemini-3.5-flash",
-                "gemini-3.8-flash",
-                "gemma-3-27b-it",
-                "gemma-3-12b-it"
-            ),
-            fastChain
-        )
     }
 
     @Test
@@ -272,7 +250,7 @@ class QuotaTrackerAndCatalogTest {
     }
 
     @Test
-    fun modelPreferences_resolvePlan_excludesUnavailableInAuto_respectsPin_andSetsThinkingOffOnlyForGemini25() {
+    fun modelPreferences_resolvePlan_singleModelOnly_respectsPerCommandPinAndSetsThinkingOffOnlyForGemini25() {
         val prefs = ModelPreferences.createForTesting(
             speedMode = SpeedMode.FAST,
             fetchedModels = mapOf(
@@ -285,31 +263,34 @@ class QuotaTrackerAndCatalogTest {
             )
         )
 
-        // Auto mode excludes unavailable models and sets thinkingOff=true ONLY on GEMINI_2_5
-        val autoPlan = prefs.resolvePlan(
-            provider = Provider.GEMINI,
-            unavailableModels = setOf("gemini-3.5-flash-lite")
-        )
-        assertFalse(autoPlan.isPinned)
-        assertEquals(
-            listOf("gemini-2.5-flash-lite", "gemini-3.5-flash", "gemma-3-27b-it"),
-            autoPlan.candidates.map { it.modelId }
-        )
-        assertTrue(autoPlan.candidates.first { it.modelId == "gemini-2.5-flash-lite" }.thinkingOff)
-        assertFalse(autoPlan.candidates.first { it.modelId == "gemini-3.5-flash" }.thinkingOff)
-        assertFalse(autoPlan.candidates.first { it.modelId == "gemma-3-27b-it" }.thinkingOff)
+        // Starter default: EXACTLY 1 candidate, pinned=false, Gemini 3 does not set thinkingOff
+        val defaultPlan = prefs.resolvePlan(provider = Provider.GEMINI)
+        assertFalse(defaultPlan.isPinned)
+        assertEquals(listOf("gemini-3.5-flash-lite"), defaultPlan.candidates.map { it.modelId })
+        assertFalse(defaultPlan.candidates.first().pinned)
+        assertFalse(defaultPlan.candidates.first().thinkingOff)
 
-        // Pinned mode keeps pinned model even when unavailable so client surfaces plain-language error
-        prefs.setPinnedModel(Provider.GEMINI, "gemini-3.5-flash-lite")
-        val pinnedPlan = prefs.resolvePlan(
-            provider = Provider.GEMINI,
-            unavailableModels = setOf("gemini-3.5-flash-lite")
-        )
-        assertTrue(pinnedPlan.isPinned)
-        assertEquals(listOf("gemini-3.5-flash-lite"), pinnedPlan.candidates.map { it.modelId })
-        assertFalse(pinnedPlan.candidates.first().thinkingOff)
+        // Selected Gemini 2.5 -> EXACTLY 1 candidate, thinkingOff=true on FAST
+        prefs.setSelectedModel(Provider.GEMINI, "gemini-2.5-flash-lite")
+        val g25Plan = prefs.resolvePlan(provider = Provider.GEMINI)
+        assertFalse(g25Plan.isPinned)
+        assertEquals(listOf("gemini-2.5-flash-lite"), g25Plan.candidates.map { it.modelId })
+        assertTrue(g25Plan.candidates.first().thinkingOff)
 
-        // updateFetchedModels drops models marked unavailable
+        // Selected Gemma -> EXACTLY 1 candidate, thinkingOff=false
+        prefs.setSelectedModel(Provider.GEMINI, "gemma-3-27b-it")
+        val gemmaPlan = prefs.resolvePlan(provider = Provider.GEMINI)
+        assertEquals(listOf("gemma-3-27b-it"), gemmaPlan.candidates.map { it.modelId })
+        assertFalse(gemmaPlan.candidates.first().thinkingOff)
+
+        // Per-command pin -> EXACTLY 1 candidate, pinned=true
+        prefs.setCommandOverride("?debug", CommandModelOverride(explicitModelId = "gemini-3.5-pro", thinkingOff = false))
+        val pinPlan = prefs.resolvePlan(provider = Provider.GEMINI, trigger = "?debug")
+        assertTrue(pinPlan.isPinned)
+        assertEquals(listOf("gemini-3.5-pro"), pinPlan.candidates.map { it.modelId })
+        assertTrue(pinPlan.candidates.first().pinned)
+
+        // updateFetchedModels drops models marked unavailable for the active key
         prefs.setPinnedModel(Provider.GEMINI, null)
         prefs.updateFetchedModels(
             provider = Provider.GEMINI,
@@ -324,6 +305,241 @@ class QuotaTrackerAndCatalogTest {
             listOf("gemini-3.5-flash", "gemini-3.8-flash"),
             prefs.getAvailableModels(Provider.GEMINI).map { it.id }
         )
+    }
+
+    @Test
+    fun items1And2_gemini3ThinkingLevelAndSpeedModeCarriedWithoutClassSwitching() {
+        // Pro vs Flash/Flash-Lite thinkingLevel mappings across all 3 speed modes
+        assertEquals("low", ModelCatalog.gemini3ThinkingLevel(SpeedMode.FAST, "gemini-3.5-pro"))
+        assertEquals("medium", ModelCatalog.gemini3ThinkingLevel(SpeedMode.BALANCED, "gemini-3.5-pro"))
+        assertEquals("high", ModelCatalog.gemini3ThinkingLevel(SpeedMode.QUALITY, "gemini-3.5-pro"))
+        assertEquals("minimal", ModelCatalog.gemini3ThinkingLevel(SpeedMode.FAST, "gemini-3.5-flash-lite"))
+        assertEquals("low", ModelCatalog.gemini3ThinkingLevel(SpeedMode.BALANCED, "gemini-3.5-flash-lite"))
+        assertEquals("high", ModelCatalog.gemini3ThinkingLevel(SpeedMode.QUALITY, "gemini-3.5-flash-lite"))
+        assertEquals("minimal", ModelCatalog.gemini3ThinkingLevel(SpeedMode.FAST, "gemini-3.5-flash"))
+        assertEquals("low", ModelCatalog.gemini3ThinkingLevel(SpeedMode.BALANCED, "gemini-3.5-flash"))
+        assertEquals("high", ModelCatalog.gemini3ThinkingLevel(SpeedMode.QUALITY, "gemini-3.5-flash"))
+
+        // Speed modes adjust thinking level on the starter/selected model WITHOUT switching models
+        val prefs = ModelPreferences.createForTesting(speedMode = SpeedMode.FAST)
+        val fastPlan = prefs.resolvePlan(Provider.GEMINI)
+        prefs.setSpeedMode(SpeedMode.BALANCED)
+        val balancedPlan = prefs.resolvePlan(Provider.GEMINI)
+        prefs.setSpeedMode(SpeedMode.QUALITY)
+        val qualityPlan = prefs.resolvePlan(Provider.GEMINI)
+
+        assertEquals(fastPlan.primaryModelId, balancedPlan.primaryModelId)
+        assertEquals(fastPlan.primaryModelId, qualityPlan.primaryModelId)
+        assertEquals(1, fastPlan.candidates.size)
+        assertTrue(fastPlan.candidates.all { it.speedMode == SpeedMode.FAST })
+        assertTrue(balancedPlan.candidates.all { it.speedMode == SpeedMode.BALANCED })
+        assertTrue(qualityPlan.candidates.all { it.speedMode == SpeedMode.QUALITY })
+
+        // Selected Gemini 2.5 ALSO carries active speedMode (modes are NOT disabled when selected)
+        prefs.setSelectedModel(Provider.GEMINI, "gemini-2.5-flash")
+        prefs.setSpeedMode(SpeedMode.FAST)
+        val selectedFast = prefs.resolvePlan(Provider.GEMINI)
+        assertEquals(SpeedMode.FAST, selectedFast.candidates.first().speedMode)
+        assertTrue(selectedFast.candidates.first().thinkingOff)
+
+        prefs.setSpeedMode(SpeedMode.QUALITY)
+        val selectedQuality = prefs.resolvePlan(Provider.GEMINI)
+        assertEquals(SpeedMode.QUALITY, selectedQuality.candidates.first().speedMode)
+        assertFalse("Gemini 2.5 QUALITY must omit thinkingBudget (thinkingOff=false)", selectedQuality.candidates.first().thinkingOff)
+    }
+
+    @Test
+    fun quotaAndHealthHistory_areDisplayOnly_neverChangeSelectedModel() {
+        val pool = listOf(
+            ModelCatalog.classifyModel("alpha-text-model", Provider.OPENAI),
+            ModelCatalog.classifyModel("beta-text-model", Provider.OPENAI),
+            ModelCatalog.classifyModel("gamma-text-model", Provider.OPENAI)
+        )
+        val tracker = QuotaTracker.createForTesting()
+        val prefs = ModelPreferences.createForTesting(
+            pinnedModels = mapOf(Provider.OPENAI to "gamma-text-model"),
+            fetchedModels = mapOf(Provider.OPENAI to pool)
+        )
+
+        // Heavy failures, latency differences, and exhaustion recorded in QuotaTracker
+        repeat(5) { tracker.recordSuccess("beta-text-model", latencyMs = 200L) }
+        repeat(5) { tracker.recordFailure("gamma-text-model", ModelFailureKind.SERVER_BUSY) }
+        tracker.markExhausted("gamma-text-model")
+
+        // Model selection NEVER changes automatically based on quota/health history
+        assertEquals("gamma-text-model", prefs.getSelectedModel(Provider.OPENAI))
+        assertEquals("gamma-text-model", prefs.getEffectiveModel(Provider.OPENAI))
+        assertEquals(listOf("gamma-text-model"), prefs.resolvePlan(Provider.OPENAI).candidates.map { it.modelId })
+    }
+
+    @Test
+    fun healthStatsAndUnavailableModels_areIsolatedPerKeyFingerprint() {
+        val fpA = com.abirhasanakib.fixpop.data.secure.KeyManager.keyFingerprint("test-gemini-key-A-1111")
+        val fpB = com.abirhasanakib.fixpop.data.secure.KeyManager.keyFingerprint("test-gemini-key-B-2222")
+        val tracker = QuotaTracker.createForTesting()
+
+        // Under key A: 3.5-flash-lite fails (404), gemma-3-27b-it succeeds twice
+        tracker.markUnavailableForKey(fpA, "gemini-3.5-flash-lite")
+        tracker.recordFailure("gemini-3.5-flash-lite", ModelFailureKind.MODEL_GONE, keyFingerprint = fpA)
+        tracker.recordSuccess("gemma-3-27b-it", latencyMs = 450L, keyFingerprint = fpA)
+        tracker.recordSuccess("gemma-3-27b-it", latencyMs = 420L, keyFingerprint = fpA)
+
+        assertEquals(setOf("gemini-3.5-flash-lite"), tracker.getUnavailableModelsForKey(fpA))
+        assertEquals(1, tracker.getModelHealth("gemini-3.5-flash-lite", fpA).consecutiveFailures)
+        assertEquals(2, tracker.getModelHealth("gemma-3-27b-it", fpA).totalSuccesses)
+
+        // Key B starts completely fresh
+        assertTrue(tracker.getUnavailableModelsForKey(fpB).isEmpty())
+        assertEquals(0, tracker.getModelHealth("gemini-3.5-flash-lite", fpB).totalFailures)
+        assertEquals(0, tracker.getModelHealth("gemma-3-27b-it", fpB).totalSuccesses)
+
+        // Global bucket (keyFingerprint = null) also remains isolated from key A
+        assertEquals(0, tracker.getModelHealth("gemini-3.5-flash-lite").totalFailures)
+        assertEquals(0, tracker.getModelHealth("gemma-3-27b-it").totalSuccesses)
+    }
+
+    @Test
+    fun item10_triggerPrefixSanitizationAndPersistence() {
+        val prefs = ModelPreferences.createForTesting()
+        assertEquals("?", prefs.getTriggerPrefix())
+        assertEquals("?", prefs.triggerPrefixFlow.value)
+
+        assertEquals("!", prefs.setTriggerPrefix("!"))
+        assertEquals("!", prefs.getTriggerPrefix())
+        assertEquals("!", prefs.triggerPrefixFlow.value)
+
+        assertEquals("::", prefs.setTriggerPrefix(" :: "))
+        assertEquals("::", prefs.getTriggerPrefix())
+
+        // Invalid inputs rejected -> default "?"
+        assertEquals("?", prefs.setTriggerPrefix(""))
+        assertEquals("?", prefs.setTriggerPrefix("   "))
+        assertEquals("?", prefs.setTriggerPrefix("a"))
+        assertEquals("?", prefs.setTriggerPrefix("1"))
+        assertEquals("?", prefs.setTriggerPrefix("?a"))
+        assertEquals("?", prefs.setTriggerPrefix("???"))
+        assertEquals("?", prefs.setTriggerPrefix("null"))
+    }
+
+    @Test
+    fun item12_honestCountsTextModelFilterAndFailureReasonCaptions() {
+        var nowMs = ZonedDateTime.of(2026, 12, 8, 23, 59, 30, 0, pacific).toInstant().toEpochMilli()
+        val tracker = QuotaTracker.createForTesting(clockMs = { nowMs })
+
+        // Attempt fails -> todayCount=1, successCount=0, failedCount=1, lastFailureKind=UNSUPPORTED_MODEL_TYPE
+        tracker.recordRequest("canopylabs/orpheus-v1-english")
+        tracker.recordFailure("canopylabs/orpheus-v1-english", ModelFailureKind.UNSUPPORTED_MODEL_TYPE)
+        val failedInfo = tracker.getModelQuota("canopylabs/orpheus-v1-english")
+        assertEquals(1, failedInfo.todayCount)
+        assertEquals(0, failedInfo.successCount)
+        assertEquals(1, failedInfo.failedCount)
+        assertEquals(ModelFailureKind.UNSUPPORTED_MODEL_TYPE, failedInfo.lastFailureKind)
+
+        // Working model: 2 attempts, 1 failure then 1 success -> successCount=1, failedCount=1, lastFailureKind cleared
+        tracker.recordRequest("gemini-3.5-flash-lite")
+        tracker.recordFailure("gemini-3.5-flash-lite", ModelFailureKind.SERVER_BUSY)
+        tracker.recordRequest("gemini-3.5-flash-lite")
+        tracker.recordSuccess("gemini-3.5-flash-lite", latencyMs = 600L)
+        val workedInfo = tracker.getModelQuota("gemini-3.5-flash-lite")
+        assertEquals(2, workedInfo.todayCount)
+        assertEquals(1, workedInfo.successCount)
+        assertEquals(1, workedInfo.failedCount)
+        assertNull("Success must clear lastFailureKind", workedInfo.lastFailureKind)
+
+        // Pacific midnight resets daily counts & failure kinds
+        nowMs += 40_000L
+        val afterMidnight = tracker.getModelQuota("gemini-3.5-flash-lite")
+        assertEquals(0, afterMidnight.todayCount)
+        assertEquals(0, afterMidnight.successCount)
+        assertEquals(0, afterMidnight.failedCount)
+        assertNull(afterMidnight.lastFailureKind)
+
+        // Non-text models excluded across providers (including gemini-2.5-flash-image / Nano Banana)
+        val nonTextModels = listOf(
+            "gemini-2.5-flash-image",
+            "gemini-2.5-flash-image-preview",
+            "gemini-3-pro-image-preview",
+            "nano-banana-pro-preview",
+            "gpt-image-1",
+            "sora-2",
+            "canopylabs/orpheus-v1-english",
+            "whisper-large-v3-turbo",
+            "playai-tts",
+            "kokoro-82m",
+            "suno/bark-small",
+            "gemini-2.5-flash-preview-tts",
+            "stt-en-v1",
+            "audio-transcribe-001",
+            "speech-to-text-v2",
+            "imagen-3.0-generate-002",
+            "veo-2.0-generate-001",
+            "dall-e-3",
+            "text-embedding-3-small",
+            "omni-moderation-latest",
+            "cohere-rerank-v3",
+            "lyria-realtime-exp",
+            "music-gen-1",
+            "gpt-4o-realtime-preview",
+            "gemini-live-2.5-flash",
+            "gemini-2.5-flash-native-audio",
+            "aqa",
+            "",
+            "null"
+        )
+        for (modelId in nonTextModels) {
+            assertFalse("Must exclude non-text model: $modelId", ModelCatalog.isTextGenerationModel(modelId, Provider.GROQ))
+            assertFalse("Must exclude non-text model: $modelId", ModelCatalog.isTextGenerationModel(modelId, Provider.GEMINI))
+        }
+
+        // Valid text models accepted
+        val validTextModels = listOf(
+            "gemini-3.5-flash-lite",
+            "gemini-3.5-pro",
+            "gemma-3-27b-it",
+            "allam-2-7b",
+            "llama-3.1-8b-instant",
+            "llama-3.3-70b-versatile",
+            "gpt-4.1-mini",
+            "gpt-4o-mini",
+            "qwen2.5:7b"
+        )
+        for (modelId in validTextModels) {
+            assertTrue("Must accept text model: $modelId", ModelCatalog.isTextGenerationModel(modelId, Provider.OPENAI))
+        }
+
+        // OpenAI parser filters out orpheus, playai, whisper, kokoro, gpt-image-1, and null IDs
+        val openAiJson = """
+            {
+              "data": [
+                {"id": "canopylabs/orpheus-v1-english"},
+                {"id": "playai-tts"},
+                {"id": "whisper-large-v3"},
+                {"id": "gpt-image-1"},
+                {"id": null},
+                {"id": "llama-3.1-8b-instant"}
+              ]
+            }
+        """.trimIndent()
+        assertEquals(
+            listOf("llama-3.1-8b-instant"),
+            ModelCatalog.parseOpenAiModelsResponse(openAiJson, Provider.GROQ).map { it.id }
+        )
+
+        // Plain-language failure reason captions for every ModelFailureKind (including NO_CREDITS)
+        assertEquals("OpenAI key has no credits", UserMessages.failureReasonCaption(ModelFailureKind.NO_CREDITS, "", Provider.OPENAI))
+        assertEquals("Gemini key has no credits", UserMessages.failureReasonCaption(ModelFailureKind.NO_CREDITS, "", Provider.GEMINI))
+        assertEquals("Groq key has no credits", UserMessages.failureReasonCaption(ModelFailureKind.NO_CREDITS, "", Provider.GROQ))
+        assertEquals("API key has no credits", UserMessages.failureReasonCaption(ModelFailureKind.NO_CREDITS, ""))
+        assertEquals("Can't process text (wrong model type)", UserMessages.failureReasonCaption(ModelFailureKind.UNSUPPORTED_MODEL_TYPE, ""))
+        assertEquals("Model gone (404)", UserMessages.failureReasonCaption(ModelFailureKind.MODEL_GONE, ""))
+        assertEquals("Quota over · resets ~2:00 PM", UserMessages.failureReasonCaption(ModelFailureKind.QUOTA_OVER, "2:00 PM"))
+        assertEquals("Server busy (503 / timeout)", UserMessages.failureReasonCaption(ModelFailureKind.SERVER_BUSY, ""))
+        assertEquals("Can't reach the server", UserMessages.failureReasonCaption(ModelFailureKind.SERVER_UNREACHABLE, ""))
+        assertEquals("Too many requests — wait a moment", UserMessages.failureReasonCaption(ModelFailureKind.RATE_LIMITED, ""))
+        assertTrue(UserMessages.failureReasonCaption(ModelFailureKind.AUTH_ERROR, "").isNotBlank())
+        assertTrue(UserMessages.failureReasonCaption(ModelFailureKind.OTHER, "").isNotBlank())
+        assertEquals("Already looks good — nothing to change", UserMessages.ALREADY_LOOKS_GOOD)
+        assertEquals("Type some text before ?fix first.", UserMessages.emptyTriggerPayload("?fix"))
     }
 
     @Test
@@ -376,14 +592,14 @@ class QuotaTrackerAndCatalogTest {
         assertTrue(viewModel.isModelUnavailable(Provider.GEMINI, "gemini-3.35-flash-model"))
         assertFalse(viewModel.isModelUnavailable(Provider.GEMINI, "gemma-3-27b-it"))
 
-        // Source-level contract guard: KeyManagerScreen.kt must NOT have .take(8) or outer verticalScroll
+        // Source-level contract guard: KeysScreen.kt must NOT have .take(8) or outer verticalScroll
         val screenFile = listOf(
-            java.io.File("src/main/java/com/abirhasanakib/fixpop/ui/screen/KeyManagerScreen.kt"),
-            java.io.File("app/src/main/java/com/abirhasanakib/fixpop/ui/screen/KeyManagerScreen.kt")
+            java.io.File("src/main/java/com/abirhasanakib/fixpop/ui/screen/KeysScreen.kt"),
+            java.io.File("app/src/main/java/com/abirhasanakib/fixpop/ui/screen/KeysScreen.kt")
         ).first { it.exists() }
         val screenSource = screenFile.readText()
-        assertFalse("KeyManagerScreen.kt must NOT contain .take(8)", screenSource.contains(".take(8)"))
-        assertFalse("KeyManagerScreen.kt must NOT use outer verticalScroll", screenSource.contains("verticalScroll("))
-        assertTrue("KeyManagerScreen.kt must use LazyColumn", screenSource.contains("LazyColumn("))
+        assertFalse("KeysScreen.kt must NOT contain .take(8)", screenSource.contains(".take(8)"))
+        assertFalse("KeysScreen.kt must NOT use outer verticalScroll", screenSource.contains("verticalScroll("))
+        assertTrue("KeysScreen.kt must use LazyColumn", screenSource.contains("LazyColumn("))
     }
 }
