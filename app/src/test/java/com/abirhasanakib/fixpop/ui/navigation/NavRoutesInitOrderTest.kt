@@ -27,7 +27,7 @@ class NavRoutesInitOrderTest {
     ) : ClassLoader(parent) {
 
         override fun loadClass(name: String, resolve: Boolean): Class<*> {
-            synchronized(getClassLoadingLock(name)) {
+            synchronized(this) {
                 findLoadedClass(name)?.let { return it }
                 if (shouldIsolate(name)) {
                     val resourcePath = name.replace('.', '/') + ".class"
