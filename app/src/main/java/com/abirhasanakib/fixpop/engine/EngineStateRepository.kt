@@ -137,7 +137,6 @@ class EngineStateRepository private constructor(
         private const val KEY_KEY_STATUS_PREFIX = "key_status_"
         private const val KEY_KEY_FINGERPRINT_PREFIX = "key_fp_"
         internal const val MAX_HISTORY_ENTRIES = 10
-        private const val MAX_PREVIEW_CHARS = 180
         private const val WEEKLY_WINDOW_DAYS = 7L
         // Upper bound year 2100-01-01T00:00:00Z for safe Instant.ofEpochMilli parsing
         private const val MAX_SANE_EPOCH_MS = 4_102_444_800_000L
@@ -405,8 +404,8 @@ class EngineStateRepository private constructor(
                         timestampMs = now,
                         trigger = normTrigger,
                         packageName = packageName,
-                        originalPreview = originalText.take(MAX_PREVIEW_CHARS),
-                        resultPreview = resultText.take(MAX_PREVIEW_CHARS),
+                        originalPreview = originalText,
+                        resultPreview = resultText,
                         modelUsed = modelUsed,
                         providerUsed = providerUsed?.name,
                         speedMode = speedMode

@@ -184,6 +184,8 @@ jobs:
           ./gradlew assembleDebug connectedDebugAndroidTest --no-daemon 2>&1 | tee /tmp/android-test-gradle.log
           status=$?
           if [ $status -eq 0 ]; then
+            mkdir -p app/build/reports/androidTests/connected/screenshots
+            adb pull /sdcard/Android/data/com.abirhasanakib.fixpop.debug/files/Pictures/. app/build/reports/androidTests/connected/screenshots/ >/dev/null 2>&1 || true
             (
               set -e
               echo "=== Same-ID Upgrade Proof: Fresh install -> Seed -> Reinstall (-r) -> Verify ==="

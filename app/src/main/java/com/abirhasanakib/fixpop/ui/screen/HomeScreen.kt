@@ -37,8 +37,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -412,6 +415,37 @@ private fun NoKeyBanner(
     }
 }
 
+internal object TodayLimitCardStyles {
+    /** Modest card title ("Today's Limit") — smaller than the count line. */
+    val Title: TextStyle
+        get() = FixPopTextStyles.LabelMd
+
+    /** Current model name (e.g. "gemini-3.5-flash-lite") — largest text in the card, bold. */
+    val ModelName: TextStyle
+        get() = FixPopTextStyles.TitleMd.copy(
+            fontSize = 22.sp,
+            lineHeight = 28.sp,
+            fontWeight = FontWeight.Bold,
+            letterSpacing = (-0.3).sp
+        )
+
+    /** Count line ("N of LIMIT requests used") — one step smaller than model name, larger than title & button label. */
+    val CountLine: TextStyle
+        get() = FixPopTextStyles.TitleSm.copy(
+            fontSize = 17.sp,
+            lineHeight = 22.sp,
+            fontWeight = FontWeight.Medium,
+            fontFeatureSettings = "tnum"
+        )
+
+    /** "Limit resets ..." line — small, grey/muted, smallest text in the card. */
+    val ResetLine: TextStyle
+        get() = FixPopTextStyles.BodySm.copy(
+            fontSize = 12.sp,
+            lineHeight = 16.sp
+        )
+}
+
 @Composable
 private fun TodayLimitCard(
     quota: ModelQuotaInfo,
@@ -494,26 +528,14 @@ private fun TodayLimitCard(
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.Top,
+            verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(FixPopSpacing.GutterXs)
-            ) {
-                Text(
-                    text = "Today's Limit",
-                    style = FixPopTextStyles.TitleMd,
-                    color = FixPopColors.OnSurface
-                )
-                Text(
-                    text = quota.modelId,
-                    style = FixPopTextStyles.MonoSm,
-                    color = FixPopColors.OnSurfaceMuted,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
+            Text(
+                text = "Today's Limit",
+                style = TodayLimitCardStyles.Title,
+                color = FixPopColors.OnSurfaceMuted
+            )
 
             if (isLimitReached) {
                 Spacer(modifier = Modifier.width(FixPopSpacing.GutterSm))
@@ -526,8 +548,15 @@ private fun TodayLimitCard(
 
         Column(verticalArrangement = Arrangement.spacedBy(FixPopSpacing.GutterXs)) {
             Text(
+                text = quota.modelId,
+                style = TodayLimitCardStyles.ModelName,
+                color = FixPopColors.OnSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
                 text = counterText,
-                style = FixPopTextStyles.TitleMd.copy(fontFeatureSettings = "tnum"),
+                style = TodayLimitCardStyles.CountLine,
                 color = when {
                     isNearingLimit -> FixPopColors.Warning
                     else -> FixPopColors.OnSurface
@@ -630,7 +659,7 @@ private fun TodayLimitCard(
         ) {
             Text(
                 text = resetHint,
-                style = FixPopTextStyles.BodySm,
+                style = TodayLimitCardStyles.ResetLine,
                 color = FixPopColors.OnSurfaceMuted,
                 modifier = Modifier.weight(1f)
             )

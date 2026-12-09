@@ -455,7 +455,7 @@ class TimingBatteryAndBanglaContractTest {
         assertTrue("?bl must preserve names and numbers", AiCommand.BL.instruction.lowercase().contains("names") && AiCommand.BL.instruction.lowercase().contains("numbers"))
         assertTrue("?translate must auto-detect source language", AiCommand.TRANSLATE.instruction.lowercase().contains("detect the source language"))
 
-        // 3. Assets & root FixPop_commands.json are synced, valid, contain ?translate, ?bn, ?bl, ?fix, and >= 54 entries
+        // 3. Assets & root FixPop_commands.json are synced, valid, contain ?translate, ?bangla, ?banglish, ?english, ?fix, and exactly 37 entries
         val assetsFile = listOf(
             File("src/main/assets/FixPop_commands.json"),
             File("app/src/main/assets/FixPop_commands.json")
@@ -466,13 +466,14 @@ class TimingBatteryAndBanglaContractTest {
         ).first { it.exists() }
         assertEquals("assets and root FixPop_commands.json must stay in sync", assetsFile.readText(), rootFile.readText())
         val jsonArr = JSONArray(assetsFile.readText())
-        assertTrue("Expected >= 54 seeded commands in FixPop_commands.json, got ${jsonArr.length()}", jsonArr.length() >= 54)
+        assertEquals("Expected exactly 37 seeded commands in FixPop_commands.json", 37, jsonArr.length())
         val byTrigger = (0 until jsonArr.length()).associate { i ->
             val obj = jsonArr.getJSONObject(i)
             obj.getString("trigger") to obj.getString("prompt")
         }
-        assertEquals(AiCommand.BN.instruction, byTrigger["?bn"])
-        assertEquals(AiCommand.BL.instruction, byTrigger["?bl"])
+        assertEquals(AiCommand.BN.instruction, byTrigger["?bangla"])
+        assertEquals(AiCommand.BL.instruction, byTrigger["?banglish"])
+        assertEquals(AiCommand.EN.instruction, byTrigger["?english"])
         assertEquals(AiCommand.TRANSLATE.instruction, byTrigger["?translate"])
         assertNotNull("?fix must remain intact", byTrigger["?fix"])
 
