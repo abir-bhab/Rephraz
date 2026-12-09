@@ -125,18 +125,20 @@ object FixPopTextStyles {
 /**
  * Material 3 Typography mapped directly to Calm Dark tokens.
  */
-val AppTypography = Typography(
-    displayLarge = FixPopTextStyles.HeadlineLg,
-    headlineLarge = FixPopTextStyles.HeadlineLg,
-    headlineMedium = FixPopTextStyles.TitleMd,
-    headlineSmall = FixPopTextStyles.TitleSm,
-    titleLarge = FixPopTextStyles.TitleMd,
-    titleMedium = FixPopTextStyles.TitleMd,
-    titleSmall = FixPopTextStyles.TitleSm,
-    bodyLarge = FixPopTextStyles.BodyLg,
-    bodyMedium = FixPopTextStyles.BodyMd,
-    bodySmall = FixPopTextStyles.BodySm,
-    labelLarge = FixPopTextStyles.LabelLg,
-    labelMedium = FixPopTextStyles.LabelMd,
-    labelSmall = FixPopTextStyles.LabelSm
-)
+val AppTypography: Typography by lazy {
+    Typography(
+        displayLarge = FixPopTextStyles.HeadlineLg,
+        headlineLarge = FixPopTextStyles.HeadlineLg,
+        headlineMedium = FixPopTextStyles.TitleMd,
+        headlineSmall = FixPopTextStyles.TitleSm,
+        titleLarge = FixPopTextStyles.TitleMd,
+        titleMedium = FixPopTextStyles.TitleMd,
+        titleSmall = FixPopTextStyles.TitleSm,
+        bodyLarge = FixPopTextStyles.BodyLg,
+        bodyMedium = FixPopTextStyles.BodyMd,
+        bodySmall = FixPopTextStyles.BodySm,
+        labelLarge = FixPopTextStyles.LabelLg,
+        labelMedium = FixPopTextStyles.LabelMd,
+        labelSmall = FixPopTextStyles.LabelSm
+    )
+}
