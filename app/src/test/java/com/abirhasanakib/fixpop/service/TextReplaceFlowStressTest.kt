@@ -459,7 +459,7 @@ class TextReplaceFlowStressTest {
         }
 
         val arr = JSONArray(jsonFile.readText())
-        assertTrue("Expected at least 53 commands in JSON (including ?slang)", arr.length() >= 53)
+        assertEquals("Expected exactly 37 commands in FixPop_commands.json", 37, arr.length())
 
         val client = ScriptedTransformClient { _, text, instruction ->
             assertFalse("Prompt must not start with stray quote: $instruction", instruction.startsWith("\""))
@@ -489,11 +489,16 @@ class TextReplaceFlowStressTest {
             assertFalse("isReplacing stuck after $trigger", coordinator.isReplacing)
         }
 
-        assertTrue("?imp must be in JSON", "?imp" in testedTriggers)
+        assertTrue("?improve must be in JSON", "?improve" in testedTriggers)
         assertTrue("?slang must be in JSON", "?slang" in testedTriggers)
-        assertTrue("?slgn must be in JSON", "?slgn" in testedTriggers)
         assertTrue("?human must be in JSON", "?human" in testedTriggers)
         assertTrue("?fix must be in JSON", "?fix" in testedTriggers)
+        assertTrue("?bangla must be in JSON", "?bangla" in testedTriggers)
+        assertTrue("?banglish must be in JSON", "?banglish" in testedTriggers)
+        assertTrue("?english must be in JSON", "?english" in testedTriggers)
+        assertTrue("?translate must be in JSON", "?translate" in testedTriggers)
+        assertFalse("Legacy abbreviated ?imp must not be in new bundled JSON", "?imp" in testedTriggers)
+        assertFalse("Legacy abbreviated ?slgn must not be in new bundled JSON", "?slgn" in testedTriggers)
         assertEquals(arr.length(), client.callCount.get())
     }
 

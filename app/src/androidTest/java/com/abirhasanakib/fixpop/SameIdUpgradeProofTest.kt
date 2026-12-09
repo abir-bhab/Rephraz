@@ -219,8 +219,8 @@ class SameIdUpgradeProofTest {
                 assertTrue("Built-in ?fix command must remain AI", builtInFix!!.isAi)
                 val totalRows = container.snippetRepository.count()
                 assertTrue(
-                    "Expected built-in + custom rows (>= 55) after upgrade, got $totalRows",
-                    totalRows >= 55
+                    "Expected built-in (37) + custom (2) rows (>= 39) after upgrade, got $totalRows",
+                    totalRows >= 39
                 )
 
                 Log.i(

@@ -2,6 +2,7 @@
 package com.abirhasanakib.fixpop.data.local
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.util.Log
 import com.abirhasanakib.fixpop.data.local.dao.SnippetDao
 import com.abirhasanakib.fixpop.data.local.entity.SnippetEntity
@@ -25,9 +26,9 @@ object DatabaseSeeder {
 
     private const val TAG = "DatabaseSeeder"
     private const val SEED_FILE = "FixPop_commands.json"
-    private const val PREFS_NAME = "fixpop_seeder_prefs"
-    private const val KEY_SEED_VERSION = "seed_version"
-    private const val CURRENT_SEED_VERSION = 2
+    internal const val PREFS_NAME = "fixpop_seeder_prefs"
+    internal const val KEY_SEED_VERSION = "seed_version"
+    internal const val CURRENT_SEED_VERSION = 2
 
     private val seedMutex = Mutex()
 
@@ -65,73 +66,90 @@ object DatabaseSeeder {
             try {
                 val appContext = context.applicationContext
                 val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                val appliedVersion = runCatching { prefs.getInt(KEY_SEED_VERSION, 0) }.getOrDefault(0)
-                val existingCount = snippetDao.count()
-
-                if (appliedVersion >= CURRENT_SEED_VERSION && existingCount > 0) {
-                    Log.d(TAG, "Commands already seeded at v$appliedVersion ($existingCount rows); skipping.")
-                    return
-                }
-
                 val effectivePrefix = resolveActivePrefix(appContext, activePrefix)
                 val jsonString = appContext.assets.open(SEED_FILE).bufferedReader().use { it.readText() }
-                val builtInCommands = parseSeedCommandsJson(jsonString, effectivePrefix)
-
-                if (existingCount == 0) {
-                    snippetDao.insertAll(builtInCommands)
-                    Log.i(TAG, "Freshly seeded ${builtInCommands.size} commands from $SEED_FILE")
-                    ServiceDiagnostics.log("DB_SEEDED", "fresh=${builtInCommands.size}")
-                } else {
-                    // Upgrade from legacy DB: repair any built-in AI triggers that were flipped to
-                    // is_ai = 0 or still hold stray JSON quotes, and insert newly added defaults
-                    // such as ?slang without reviving triggers the user intentionally removed.
-                    val existingByTrigger = snippetDao.getAll().associateBy { it.trigger.trim().lowercase() }
-                    val slangTriggerKey = "${effectivePrefix}slang".lowercase()
-                    var repairedCount = 0
-                    val toInsert = mutableListOf<SnippetEntity>()
-
-                    for (builtIn in builtInCommands) {
-                        val key = builtIn.trigger.trim().lowercase()
-                        val existing = existingByTrigger[key]
-                        if (existing != null) {
-                            val hasMalformedQuotes = existing.body.startsWith("\"") ||
-                                existing.body.endsWith("\"") ||
-                                existing.body.endsWith("..")
-                            val needsAiRepair = builtIn.isAi && !existing.isAi
-                            if (needsAiRepair || hasMalformedQuotes) {
-                                val fixedBody = if (hasMalformedQuotes) {
-                                    TriggerEngine.sanitizePrompt(existing.body)
-                                } else {
-                                    existing.body
-                                }
-                                snippetDao.update(
-                                    existing.copy(
-                                        isAi = true,
-                                        body = fixedBody
-                                    )
-                                )
-                                repairedCount++
-                            }
-                        } else if (appliedVersion < CURRENT_SEED_VERSION && (key == "?slang" || key == slangTriggerKey)) {
-                            toInsert.add(builtIn)
-                        }
-                    }
-
-                    if (toInsert.isNotEmpty()) {
-                        snippetDao.insertAll(toInsert)
-                    }
-                    Log.i(TAG, "Upgraded DB to v$CURRENT_SEED_VERSION (repaired=$repairedCount, added=${toInsert.size})")
-                    if (repairedCount > 0 || toInsert.isNotEmpty()) {
-                        ServiceDiagnostics.log("DB_REPAIRED", "repaired=$repairedCount added=${toInsert.size}")
-                    }
-                }
-
-                prefs.edit().putInt(KEY_SEED_VERSION, CURRENT_SEED_VERSION).apply()
+                seedCommandsIfNeededFromJson(
+                    prefs = prefs,
+                    jsonString = jsonString,
+                    snippetDao = snippetDao,
+                    activePrefix = effectivePrefix
+                )
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to seed/repair commands from $SEED_FILE", e)
                 ServiceDiagnostics.log("DB_SEED_ERR", "${e.javaClass.simpleName}: ${e.message}")
             }
         }
+    }
+
+    internal suspend fun seedCommandsIfNeededFromJson(
+        prefs: SharedPreferences,
+        jsonString: String,
+        snippetDao: SnippetDao,
+        activePrefix: String = ModelPreferences.DEFAULT_TRIGGER_PREFIX,
+        baseCreatedAtMs: Long = System.currentTimeMillis()
+    ) {
+        val appliedVersion = runCatching { prefs.getInt(KEY_SEED_VERSION, 0) }.getOrDefault(0)
+        val existingCount = snippetDao.count()
+
+        if (appliedVersion >= CURRENT_SEED_VERSION && existingCount > 0) {
+            Log.d(TAG, "Commands already seeded at v$appliedVersion ($existingCount rows); skipping.")
+            return
+        }
+
+        val effectivePrefix = ModelPreferences.sanitizeTriggerPrefix(activePrefix)
+            ?: ModelPreferences.DEFAULT_TRIGGER_PREFIX
+        val builtInCommands = parseSeedCommandsJson(jsonString, effectivePrefix, baseCreatedAtMs)
+
+        if (existingCount == 0) {
+            snippetDao.insertAll(builtInCommands)
+            Log.i(TAG, "Freshly seeded ${builtInCommands.size} commands from $SEED_FILE")
+            ServiceDiagnostics.log("DB_SEEDED", "fresh=${builtInCommands.size}")
+        } else {
+            // Upgrade from legacy DB: repair any built-in AI triggers that were flipped to
+            // is_ai = 0 or still hold stray JSON quotes, and insert newly added defaults
+            // such as ?slang without reviving triggers the user intentionally removed.
+            val existingByTrigger = snippetDao.getAll().associateBy { it.trigger.trim().lowercase() }
+            val slangTriggerKey = "${effectivePrefix}slang".lowercase()
+            var repairedCount = 0
+            val toInsert = mutableListOf<SnippetEntity>()
+
+            for (builtIn in builtInCommands) {
+                val key = builtIn.trigger.trim().lowercase()
+                val existing = existingByTrigger[key]
+                if (existing != null) {
+                    val hasMalformedQuotes = existing.body.startsWith("\"") ||
+                        existing.body.endsWith("\"") ||
+                        existing.body.endsWith("..")
+                    val needsAiRepair = builtIn.isAi && !existing.isAi
+                    if (needsAiRepair || hasMalformedQuotes) {
+                        val fixedBody = if (hasMalformedQuotes) {
+                            TriggerEngine.sanitizePrompt(existing.body)
+                        } else {
+                            existing.body
+                        }
+                        snippetDao.update(
+                            existing.copy(
+                                isAi = true,
+                                body = fixedBody
+                            )
+                        )
+                        repairedCount++
+                    }
+                } else if (appliedVersion < CURRENT_SEED_VERSION && (key == "?slang" || key == slangTriggerKey)) {
+                    toInsert.add(builtIn)
+                }
+            }
+
+            if (toInsert.isNotEmpty()) {
+                snippetDao.insertAll(toInsert)
+            }
+            Log.i(TAG, "Upgraded DB to v$CURRENT_SEED_VERSION (repaired=$repairedCount, added=${toInsert.size})")
+            if (repairedCount > 0 || toInsert.isNotEmpty()) {
+                ServiceDiagnostics.log("DB_REPAIRED", "repaired=$repairedCount added=${toInsert.size}")
+            }
+        }
+
+        prefs.edit().putInt(KEY_SEED_VERSION, CURRENT_SEED_VERSION).apply()
     }
 
     /**
@@ -160,7 +178,8 @@ object DatabaseSeeder {
 
     internal fun parseSeedCommandsJson(
         jsonString: String,
-        activePrefix: String = ModelPreferences.DEFAULT_TRIGGER_PREFIX
+        activePrefix: String = ModelPreferences.DEFAULT_TRIGGER_PREFIX,
+        baseCreatedAtMs: Long = System.currentTimeMillis()
     ): List<SnippetEntity> {
         val prefix = ModelPreferences.sanitizeTriggerPrefix(activePrefix)
             ?: ModelPreferences.DEFAULT_TRIGGER_PREFIX
@@ -184,12 +203,15 @@ object DatabaseSeeder {
                 if (it.isLowerCase()) it.titlecase() else it.toString()
             }
 
+            // Assign strictly descending timestamps so ORDER BY created_at DESC displays commands
+            // in the exact file order defined in FixPop_commands.json.
             builtInCommands.add(
                 SnippetEntity(
                     trigger = trigger,
                     body = prompt,
                     label = cleanName,
-                    isAi = isAi
+                    isAi = isAi,
+                    createdAt = baseCreatedAtMs - i
                 )
             )
         }
@@ -199,9 +221,10 @@ object DatabaseSeeder {
     internal suspend fun restoreDefaultCommandsFromJson(
         jsonString: String,
         snippetDao: SnippetDao,
-        activePrefix: String = ModelPreferences.DEFAULT_TRIGGER_PREFIX
+        activePrefix: String = ModelPreferences.DEFAULT_TRIGGER_PREFIX,
+        baseCreatedAtMs: Long = System.currentTimeMillis()
     ): Int {
-        val builtInCommands = parseSeedCommandsJson(jsonString, activePrefix)
+        val builtInCommands = parseSeedCommandsJson(jsonString, activePrefix, baseCreatedAtMs)
         val existingByTrigger = snippetDao.getAll().associateBy { it.trigger.trim().lowercase() }
         val missing = builtInCommands.filter { builtIn ->
             builtIn.trigger.trim().lowercase() !in existingByTrigger
