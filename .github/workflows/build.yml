@@ -183,6 +183,9 @@ jobs:
           set -o pipefail
           ./gradlew assembleDebug connectedDebugAndroidTest --no-daemon 2>&1 | tee /tmp/android-test-gradle.log
           status=$?
+          mkdir -p app/build/reports/androidTests/connected/screenshots
+          adb pull /data/local/tmp/fixpop-screenshots/today_limit_card.png app/build/reports/androidTests/connected/screenshots/ || true
+          adb pull /data/local/tmp/fixpop-screenshots/today_limit_home.png app/build/reports/androidTests/connected/screenshots/ || true
           if [ $status -eq 0 ]; then
             (
               set -e

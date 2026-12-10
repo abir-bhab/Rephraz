@@ -36,10 +36,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
@@ -65,7 +67,8 @@ import kotlinx.coroutines.delay
  *
  * - Header: Back button + "History" title only (no Undo/Redo buttons).
  * - Entry badges (D1): `?cmd · Speed` when `entry.speedMode != null`, or `?cmd` only when null.
- * - Entry actions (D2): Copy button ONLY (no Restore, no Re-run).
+ * - Entry body: Both "Original" (before transformation, or "Original not saved" for legacy entries
+ *   without a stored original) and "Result" (after transformation), each with its own exact Copy button.
  * - Empty state: Centered card with schedule icon and calm copy (no extra buttons).
  */
 @Composable
@@ -81,7 +84,7 @@ fun HistoryScreen(
     val lifecycleOwner = LocalLifecycleOwner.current
     val entries by viewModel.entries.collectAsStateWithLifecycle()
 
-    var copiedEntryKey by remember { mutableStateOf<String?>(null) }
+    var copiedTargetKey by remember { mutableStateOf<String?>(null) }
 
     DisposableEffect(lifecycleOwner, viewModel) {
         val observer = LifecycleEventObserver { _, event ->
@@ -95,10 +98,10 @@ fun HistoryScreen(
         }
     }
 
-    LaunchedEffect(copiedEntryKey) {
-        if (copiedEntryKey != null) {
+    LaunchedEffect(copiedTargetKey) {
+        if (copiedTargetKey != null) {
             delay(1_500L)
-            copiedEntryKey = null
+            copiedTargetKey = null
         }
     }
 
@@ -152,6 +155,8 @@ fun HistoryScreen(
                 key = { index, entry -> "${entry.timestampMs}_${entry.trigger}_$index" }
             ) { index, entry ->
                 val entryKey = "${entry.timestampMs}_${entry.trigger}_$index"
+                val originalCopyKey = "${entryKey}:original"
+                val resultCopyKey = "${entryKey}:result"
                 val appDisplayName = remember(entry.packageName) {
                     viewModel.resolveAppDisplayName(entry.packageName)
                 }
@@ -161,13 +166,21 @@ fun HistoryScreen(
                     entry = entry,
                     appDisplayName = appDisplayName,
                     relativeTime = relativeTime,
-                    isCopied = copiedEntryKey == entryKey,
-                    onCopy = {
+                    isOriginalCopied = copiedTargetKey == originalCopyKey,
+                    isResultCopied = copiedTargetKey == resultCopyKey,
+                    onCopyOriginal = {
+                        val clipboard = context.getSystemService(ClipboardManager::class.java)
+                        clipboard?.setPrimaryClip(
+                            ClipData.newPlainText("FixPop Original", entry.originalPreview)
+                        )
+                        copiedTargetKey = originalCopyKey
+                    },
+                    onCopyResult = {
                         val clipboard = context.getSystemService(ClipboardManager::class.java)
                         clipboard?.setPrimaryClip(
                             ClipData.newPlainText("FixPop Result", entry.resultPreview)
                         )
-                        copiedEntryKey = entryKey
+                        copiedTargetKey = resultCopyKey
                     }
                 )
             }
@@ -180,8 +193,10 @@ private fun HistoryEntryCard(
     entry: ReplacementHistoryEntry,
     appDisplayName: String,
     relativeTime: String,
-    isCopied: Boolean,
-    onCopy: () -> Unit
+    isOriginalCopied: Boolean,
+    isResultCopied: Boolean,
+    onCopyOriginal: () -> Unit,
+    onCopyResult: () -> Unit
 ) {
     FixPopCard(verticalSpacing = FixPopSpacing.GutterMd) {
         // Card header: App icon + name/time on left, D1 trigger/speed pill badge on right
@@ -235,36 +250,83 @@ private fun HistoryEntryCard(
             HistoryCommandBadge(entry = entry)
         }
 
-        // Before -> After diff previews
-        Column(verticalArrangement = Arrangement.spacedBy(FixPopSpacing.GutterXs)) {
-            if (entry.originalPreview.isNotBlank()) {
-                Text(
-                    text = entry.originalPreview,
-                    style = FixPopTextStyles.BodySm.copy(
-                        textDecoration = TextDecoration.LineThrough
-                    ),
-                    color = FixPopColors.OnSurfaceMuted
-                )
-            }
-            Text(
-                text = entry.resultPreview,
-                style = FixPopTextStyles.BodyLg,
-                color = FixPopColors.OnSurface
-            )
-        }
-
-        // D2 footer: Copy button ONLY (no Restore, no Re-run)
         FixPopDivider()
+
+        // Original (text before transformation)
+        HistoryTextSection(
+            label = "Original",
+            text = entry.originalPreview,
+            emptyPlaceholder = "Original not saved",
+            copyContentDescription = "Copy original",
+            isCopied = isOriginalCopied,
+            isPrimaryText = false,
+            onCopy = onCopyOriginal
+        )
+
+        FixPopDivider()
+
+        // Result (text after transformation)
+        HistoryTextSection(
+            label = "Result",
+            text = entry.resultPreview,
+            emptyPlaceholder = "Cleared",
+            copyContentDescription = "Copy result",
+            isCopied = isResultCopied,
+            isPrimaryText = true,
+            onCopy = onCopyResult
+        )
+    }
+}
+
+@Composable
+private fun HistoryTextSection(
+    label: String,
+    text: String,
+    emptyPlaceholder: String,
+    copyContentDescription: String,
+    isCopied: Boolean,
+    isPrimaryText: Boolean,
+    onCopy: () -> Unit
+) {
+    val hasText = text.isNotEmpty()
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(FixPopSpacing.GutterXs)
+    ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.End
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            FixPopSecondaryButton(
-                text = if (isCopied) "Copied" else "Copy",
-                onClick = onCopy,
-                leadingIcon = if (isCopied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
-                mintStyle = isCopied,
-                contentPadding = PaddingValues(horizontal = FixPopSpacing.GutterMd, vertical = 6.dp)
+            Text(
+                text = label,
+                style = FixPopTextStyles.LabelSm,
+                color = FixPopColors.OnSurfaceMuted
+            )
+            if (hasText) {
+                FixPopSecondaryButton(
+                    text = if (isCopied) "Copied" else "Copy",
+                    onClick = onCopy,
+                    leadingIcon = if (isCopied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
+                    mintStyle = isCopied,
+                    contentPadding = PaddingValues(horizontal = FixPopSpacing.GutterMd, vertical = 6.dp),
+                    modifier = Modifier.semantics {
+                        contentDescription = copyContentDescription
+                    }
+                )
+            }
+        }
+        if (hasText) {
+            Text(
+                text = text,
+                style = if (isPrimaryText) FixPopTextStyles.BodyLg else FixPopTextStyles.BodyMd,
+                color = FixPopColors.OnSurface
+            )
+        } else {
+            Text(
+                text = emptyPlaceholder,
+                style = FixPopTextStyles.BodySm.copy(fontStyle = FontStyle.Italic),
+                color = FixPopColors.OnSurfaceMuted
             )
         }
     }
