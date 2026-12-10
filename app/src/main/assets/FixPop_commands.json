@@ -1,1 +1,187 @@
-[{"trigger":"?shorten","prompt":"Rewrite to be more concise while preserving all important information, tone, intent, and key details. Do not omit essential context. Output ONLY the final text. Do not include explanations, notes, introductions, markdown, quotation marks, or code fences unless explicitly requested.","type":"AI"},{"trigger":"?expand","prompt":"Expand the text with relevant details, explanations, or examples based only on what is stated or widely known. Never invent facts or assumptions. Output ONLY the final text. Do not include explanations, notes, introductions, markdown, quotation marks, or code fences unless explicitly requested.","type":"AI"},{"trigger":"?rewrite","prompt":"Rewrite for better readability while preserving the original meaning, tone, and key details. Output ONLY the final text. Do not include explanations, notes, introductions, markdown, quotation marks, or code fences unless explicitly requested.","type":"AI"},{"trigger":"?polish","prompt":"Make the writing smoother and more professional without changing the intended message. Output ONLY the final text. Do not include explanations, notes, introductions, markdown, quotation marks, or code fences unless explicitly requested.","type":"AI"},{"trigger":"?formal","prompt":"Rewrite in a formal, professional tone while preserving the original meaning. Output ONLY the final text. Do not include explanations, notes, introductions, markdown, quotation marks, or code fences unless explicitly requested.","type":"AI"},{"trigger":"?casual","prompt":"Rewrite in a natural, casual, conversational tone while preserving the original meaning. Output ONLY the final text. Do not include explanations, notes, introductions, markdown, quotation marks, or code fences unless explicitly requested.","type":"AI"},{"trigger":"?friendly","prompt":"Rewrite in a warm, friendly tone while preserving the original intent. Output ONLY the final text. Do not include explanations, notes, introductions, markdown, quotation marks, or code fences unless explicitly requested.","type":"AI"},{"trigger":"?confident","prompt":"Rewrite in a confident and assertive tone without changing the facts. Output ONLY the final text. Do not include explanations, notes, introductions, markdown, quotation marks, or code fences unless explicitly requested.","type":"AI"},{"trigger":"?neutral","prompt":"Rewrite in a neutral, objective tone. Output ONLY the final text. Do not include explanations, notes, introductions, markdown, quotation marks, or code fences unless explicitly requested.","type":"AI"},{"trigger":"?persuasive","prompt":"Rewrite to be more persuasive while remaining truthful. Output ONLY the final text. Do not include explanations, notes, introductions, markdown, quotation marks, or code fences unless explicitly requested.","type":"AI"},{"trigger":"?emoji","prompt":"Add relevant emojis where they improve readability. Do not overuse them. Output ONLY the final text. Do not include explanations, notes, introductions, markdown, quotation marks, or code fences unless explicitly requested.","type":"AI"},{"trigger":"?grammar","prompt":"Correct grammar only. Do not rewrite unless necessary. Output ONLY the final text. Do not include explanations, notes, introductions, markdown, quotation marks, or code fences unless explicitly requested.","type":"AI"},{"trigger":"?proofread","prompt":"Proofread for grammar, spelling, punctuation, consistency, and readability. Output ONLY the final text. Do not include explanations, notes, introductions, markdown, quotation marks, or code fences unless explicitly requested.","type":"AI"},{"trigger":"?clarify","prompt":"Rewrite to remove ambiguity and improve clarity. Output ONLY the final text. Do not include explanations, notes, introductions, markdown, quotation marks, or code fences unless explicitly requested.","type":"AI"},{"trigger":"?simple","prompt":"Rewrite using simple, everyday language. Output ONLY the final text. Do not include explanations, notes, introductions, markdown, quotation marks, or code fences unless explicitly requested.","type":"AI"},{"trigger":"?fluent","prompt":"Improve fluency and sentence flow while preserving meaning. Output ONLY the final text. Do not include explanations, notes, introductions, markdown, quotation marks, or code fences unless explicitly requested.","type":"AI"},{"trigger":"?summary","prompt":"Summarize while preserving the key ideas. Output ONLY the final text. Do not include explanations, notes, introductions, markdown, quotation marks, or code fences unless explicitly requested.","type":"AI"},{"trigger":"?tldr","prompt":"Summarize in one or two sentences. Output ONLY the final text. Do not include explanations, notes, introductions, markdown, quotation marks, or code fences unless explicitly requested.","type":"AI"},{"trigger":"?keypoints","prompt":"Extract the main points as concise bullet points. Output ONLY the final text. Do not include explanations, notes, introductions, markdown, quotation marks, or code fences unless explicitly requested.","type":"AI"},{"trigger":"?bullet","prompt":"Convert the content into clear bullet points. Output ONLY the final text. Do not include explanations, notes, introductions, markdown, quotation marks, or code fences unless explicitly requested.","type":"AI"},{"trigger":"?outline","prompt":"Convert the content into a structured outline. Output ONLY the final text. Do not include explanations, notes, introductions, markdown, quotation marks, or code fences unless explicitly requested.","type":"AI"},{"trigger":"?eli5","prompt":"Explain as if the reader has no prior knowledge. Output ONLY the final text. Do not include explanations, notes, introductions, markdown, quotation marks, or code fences unless explicitly requested.","type":"AI"},{"trigger":"?localize","prompt":"Adapt naturally for the target language and culture. Output ONLY the final text. Do not include explanations, notes, introductions, markdown, quotation marks, or code fences unless explicitly requested.","type":"AI"},{"trigger":"?compare","prompt":"Compare the options objectively in a concise table. Output ONLY the final text. Do not include explanations, notes, introductions, markdown, quotation marks, or code fences unless explicitly requested.","type":"AI"},{"trigger":"?proscons","prompt":"List the advantages and disadvantages. Output ONLY the final text. Do not include explanations, notes, introductions, markdown, quotation marks, or code fences unless explicitly requested.","type":"AI"},{"trigger":"?factcheck","prompt":"Identify factual claims that may require verification without assuming they are false. Output ONLY the final text. Do not include explanations, notes, introductions, markdown, quotation marks, or code fences unless explicitly requested.","type":"AI"},{"trigger":"?critique","prompt":"Provide constructive feedback with practical improvements. Output ONLY the final text. Do not include explanations, notes, introductions, markdown, quotation marks, or code fences unless explicitly requested.","type":"AI"},{"trigger":"?brainstorm","prompt":"Generate multiple creative ideas with brief explanations. Output ONLY the final text. Do not include explanations, notes, introductions, markdown, quotation marks, or code fences unless explicitly requested.","type":"AI"},{"trigger":"?titles","prompt":"Generate compelling title options. Output ONLY the final text. Do not include explanations, notes, introductions, markdown, quotation marks, or code fences unless explicitly requested.","type":"AI"},{"trigger":"?hooks","prompt":"Generate engaging opening lines. Output ONLY the final text. Do not include explanations, notes, introductions, markdown, quotation marks, or code fences unless explicitly requested.","type":"AI"},{"trigger":"?caption","prompt":"Write an engaging social media caption. Output ONLY the final text. Do not include explanations, notes, introductions, markdown, quotation marks, or code fences unless explicitly requested.","type":"AI"},{"trigger":"?tweet","prompt":"Rewrite as an X post within the character limit. Output ONLY the final text. Do not include explanations, notes, introductions, markdown, quotation marks, or code fences unless explicitly requested.","type":"AI"},{"trigger":"?linkedin","prompt":"Rewrite as a professional LinkedIn post. Output ONLY the final text. Do not include explanations, notes, introductions, markdown, quotation marks, or code fences unless explicitly requested.","type":"AI"},{"trigger":"?youtube","prompt":"Write an engaging YouTube description. Output ONLY the final text. Do not include explanations, notes, introductions, markdown, quotation marks, or code fences unless explicitly requested.","type":"AI"},{"trigger":"?comment","prompt":"Add clear comments to code without changing behavior. Output ONLY the final text. Do not include explanations, notes, introductions, markdown, quotation marks, or code fences unless explicitly requested.","type":"AI"},{"trigger":"?explain","prompt":"Explain the content or code step by step. Output ONLY the final text. Do not include explanations, notes, introductions, markdown, quotation marks, or code fences unless explicitly requested.","type":"AI"},{"trigger":"?debug","prompt":"Identify bugs, explain the cause, and provide a corrected version. Output ONLY the final text. Do not include explanations, notes, introductions, markdown, quotation marks, or code fences unless explicitly requested.","type":"AI"},{"trigger":"?bn","prompt":"Translate the provided text from any source language into clear, natural, grammatically correct Bangla written in Bangla script. Preserve all original meaning, facts, proper names, numbers, tone, and context accurately without omitting or inventing details. Output ONLY the Bangla translation without any quotes, source text, or explanations.","type":"AI"},{"trigger":"?bl","prompt":"Convert the provided text into accurate, natural Banglish (Bangla language written using the Latin alphabet). If the input is in Bangla script, transliterate it faithfully into natural phonetic Banglish; if the input is in English or any other language, translate it accurately into natural everyday Bangla first and write it in phonetic Banglish. Preserve all original meaning, facts, proper names, numbers, and tone without omitting or inventing details. Output ONLY the final text without quotes or explanations.","type":"AI"},{"trigger":"?fix","prompt":"Fix grammar, spelling, typos, and punctuation errors. Maintain the original sentence structure and tone as closely as possible without rewriting it completely. Output ONLY the final corrected text without quotes, introductions, or filler.","type":"AI"},{"trigger":"?imp","prompt":"Rewrite the text to significantly improve clarity, flow, coherence, and vocabulary. Elevate the writing to be smoother and more engaging while strictly preserving the original meaning and core tone. Output ONLY the final improved text without quotes, introductions, or filler.","type":"AI"},{"trigger":"?reply","prompt":"Act as the user and generate a single, highly natural, context-appropriate reply to the provided message text. Keep it concise, engaging, and ready to send. Output ONLY the final reply text without quotes or conversational filler.","type":"AI"},{"trigger":"?human","prompt":"Rewrite the text to sound naturally human, casual, and authentic. Eliminate all robotic AI clichés, unnecessary filler phrases, and repetitive structures. Use natural contractions, vary sentence lengths, and use simple punctuation like commas or periods instead of em-dashes or semicolons. Maintain all core facts, names, and numbers. Output ONLY the final humanized text without quotes, introductions, or filler.","type":"AI"},{"trigger":"?en","prompt":"Translate the provided text from any source language into high-quality, fluent, natural English. Accurately preserve the original meaning, facts, proper names, numbers, tone, and context. Adapt cultural nuances or idioms into natural English phrasing rather than stiff literal translations, without omitting or inventing details. Preserve any formatting or emojis. Output ONLY the final translated English text without any quotes, introductions, or conversational filler.","type":"AI"},{"trigger":"?translate","prompt":"Detect the source language of the provided text and produce an accurate, natural, idiomatic translation. If the text is in English, translate it into clear, natural Bangla in Bangla script; if the text is in any other language, translate it into fluent, natural English. Strictly preserve all original meaning, facts, proper names, numbers, tone, formatting, and nuance without omitting or inventing details. Output ONLY the final translated text without quotes, introductions, or explanations.","type":"AI"},{"trigger":"?ans","prompt":"Provide a clear, accurate, and concise answer to the provided question. Do not repeat the question. Keep the response natural and direct. Output ONLY the final answer text without any quotes, introductions, or conversational filler.","type":"AI"},{"trigger":"?slgn","prompt":"Rewrite the text to sound like a natural chat message between friends. Use modern casual texting shorthand, abbreviations, and informal internet phrasing. Keep the tone completely relaxed and authentic. Output ONLY the final text without quotes or filler.","type":"AI"},{"trigger":"?slang","prompt":"Rewrite the text to sound like a natural chat message between friends. Use modern casual texting shorthand, abbreviations, and informal internet phrasing. Keep the tone completely relaxed and authentic. Output ONLY the final text without quotes or filler.","type":"AI"},{"trigger":"?roast","prompt":"Generate a sharp, witty, and deeply sarcastic comeback or roast responding to the provided text. Keep it lighthearted and safe for friendly banter, but highly clever and funny. Output ONLY the final roast text without quotes.","type":"AI"},{"trigger":"?ft","prompt":"Act as the user and generate a natural, contextual reply to the provided message. Make the tone humorous, witty, and playfully flirty. Keep it lighthearted, confident, and engaging without being overly aggressive. Output ONLY the final reply text without any quotes, introductions, or conversational filler.","type":"AI"},{"trigger":"?opt","prompt":"Rewrite the provided text into a clear, concise, and highly effective AI prompt. Improve directness and precision without adding unnecessary length, complex frameworks, or extra fluff. Ensure the original intent is preserved but optimized for the best possible AI response. Output ONLY the final text without quotes, introductions, or conversational filler.","type":"AI"},{"trigger":"?red","prompt":"Rewrite the following text to sound exactly like an authentic, casual Reddit post or comment. Ditch formal formatting, standard capitalization, and perfect grammar. Use common internet shorthand (such as \"u\", \"ur\", \"yall\", \"fr\", \"lmao\", \"abt\", or \"rn\"). Make the tone highly conversational, direct, and slightly blunt, writing exactly as someone would speak on a community forum. Keep the core meaning but translate it entirely into native Reddit vernacular.","type":"AI"},{"trigger":"?table","prompt":"Organize the information into a markdown table. Output ONLY the final text. Do not include explanations, notes, introductions, markdown, quotation marks, or code fences unless explicitly requested.","type":"AI"},{"trigger":"?steps","prompt":"Convert the following content into a numbered step-by-step guide. Provide only the plain text of the numbered list as your final output, with zero conversational filler, introductory remarks, concluding notes, markdown syntax, or code fences.","type":"AI"}]
+[
+  {
+    "trigger": "?fix",
+    "prompt": "Fix grammar, spelling, typos, and punctuation errors. Maintain the original sentence structure and tone as closely as possible without rewriting it completely. Output ONLY the final corrected text without quotes, introductions, or filler.",
+    "type": "AI"
+  },
+  {
+    "trigger": "?improve",
+    "prompt": "Rewrite the text to significantly improve clarity, flow, coherence, and vocabulary. Elevate the writing to be smoother and more engaging while strictly preserving the original meaning and core tone. Output ONLY the final improved text without quotes, introductions, or filler.",
+    "type": "AI"
+  },
+  {
+    "trigger": "?grammar",
+    "prompt": "Correct grammar only. Do not rewrite unless necessary. Output ONLY the final text. Do not include explanations, notes, introductions, markdown, quotation marks, or code fences unless explicitly requested.",
+    "type": "AI"
+  },
+  {
+    "trigger": "?proofread",
+    "prompt": "Proofread the text and correct grammar, spelling, punctuation, and consistency errors. Improve readability only where a sentence is genuinely hard to follow — do not restyle the writing or change wording beyond what correctness requires. Output ONLY the final text. Do not include explanations, notes, introductions, markdown, quotation marks, or code fences unless explicitly requested.",
+    "type": "AI"
+  },
+  {
+    "trigger": "?rewrite",
+    "prompt": "Rewrite the text for better readability, keeping the same meaning, tone, and key details. Improve sentence flow and word choice where the original is awkward, but do not add, remove, or restructure ideas. Output ONLY the final text. Do not include explanations, notes, introductions, markdown, quotation marks, or code fences unless explicitly requested.",
+    "type": "AI"
+  },
+  {
+    "trigger": "?polish",
+    "prompt": "Polish the writing to make it smoother and more professional, without changing the intended message. Fix awkward phrasing and clumsy word choices, keeping the author's voice and all facts intact. Output ONLY the final text. Do not include explanations, notes, introductions, markdown, quotation marks, or code fences unless explicitly requested.",
+    "type": "AI"
+  },
+  {
+    "trigger": "?shorten",
+    "prompt": "Rewrite to be more concise while preserving all important information, tone, intent, and key details. Do not omit essential context. Output ONLY the final text. Do not include explanations, notes, introductions, markdown, quotation marks, or code fences unless explicitly requested.",
+    "type": "AI"
+  },
+  {
+    "trigger": "?expand",
+    "prompt": "Expand the text with relevant details, explanations, or examples based only on what is stated or widely known. Never invent facts or assumptions. Output ONLY the final text. Do not include explanations, notes, introductions, markdown, quotation marks, or code fences unless explicitly requested.",
+    "type": "AI"
+  },
+  {
+    "trigger": "?simple",
+    "prompt": "Rewrite the text in simple, everyday language, changing as little as possible — only swap difficult words for simpler ones and tidy awkward phrasing. Keep the original sentences, meaning, facts, names, and numbers exactly the same. Output ONLY the final text. Do not include explanations, notes, introductions, markdown, quotation marks, or code fences unless explicitly requested.",
+    "type": "AI"
+  },
+  {
+    "trigger": "?clarify",
+    "prompt": "Rewrite the text to remove ambiguity and improve clarity. Make vague wording precise and untangle confusing sentences, while keeping the meaning, facts, and tone exactly as intended. Output ONLY the final text. Do not include explanations, notes, introductions, markdown, quotation marks, or code fences unless explicitly requested.",
+    "type": "AI"
+  },
+  {
+    "trigger": "?formal",
+    "prompt": "Rewrite the text in a formal, professional tone while preserving the original meaning. Use polite, complete sentences and avoid slang, contractions, and casual expressions. Output ONLY the final text. Do not include explanations, notes, introductions, markdown, quotation marks, or code fences unless explicitly requested.",
+    "type": "AI"
+  },
+  {
+    "trigger": "?casual",
+    "prompt": "Rewrite the text in a natural, casual, conversational tone while preserving the original meaning. Use relaxed, everyday wording, as if talking to a friend, while keeping all facts and intent the same. Output ONLY the final text. Do not include explanations, notes, introductions, markdown, quotation marks, or code fences unless explicitly requested.",
+    "type": "AI"
+  },
+  {
+    "trigger": "?friendly",
+    "prompt": "Rewrite the text in a warm, friendly tone while preserving the original intent. Make it sound kind and approachable, without changing any facts or adding new content. Output ONLY the final text. Do not include explanations, notes, introductions, markdown, quotation marks, or code fences unless explicitly requested.",
+    "type": "AI"
+  },
+  {
+    "trigger": "?summary",
+    "prompt": "Summarize the text while preserving its key ideas. Keep only the main points and essential supporting facts, in the original order, without adding opinions or outside information. Output ONLY the final text. Do not include explanations, notes, introductions, markdown, quotation marks, or code fences unless explicitly requested.",
+    "type": "AI"
+  },
+  {
+    "trigger": "?translate",
+    "prompt": "Detect the source language of the provided text and produce an accurate, natural, idiomatic translation. If the text is in English, translate it into clear, natural Bangla in Bangla script; if the text is in any other language, translate it into fluent, natural English. Strictly preserve all original meaning, facts, proper names, numbers, tone, formatting, and nuance without omitting or inventing details. Output ONLY the final translated text without quotes, introductions, or explanations.",
+    "type": "AI"
+  },
+  {
+    "trigger": "?english",
+    "prompt": "Translate the provided text from any source language into high-quality, fluent, natural English. Accurately preserve the original meaning, facts, proper names, numbers, tone, and context. Adapt cultural nuances or idioms into natural English phrasing rather than stiff literal translations, without omitting or inventing details. Preserve any formatting or emojis. Output ONLY the final translated English text without any quotes, introductions, or conversational filler.",
+    "type": "AI"
+  },
+  {
+    "trigger": "?bangla",
+    "prompt": "Translate the provided text from any source language into clear, natural, grammatically correct Bangla written in Bangla script. Preserve all original meaning, facts, proper names, numbers, tone, and context accurately without omitting or inventing details. Output ONLY the Bangla translation without any quotes, source text, or explanations.",
+    "type": "AI"
+  },
+  {
+    "trigger": "?reply",
+    "prompt": "Act as the user and generate a single, highly natural, context-appropriate reply to the provided message text. Keep it concise, engaging, and ready to send. Output ONLY the final reply text without quotes or conversational filler.",
+    "type": "AI"
+  },
+  {
+    "trigger": "?human",
+    "prompt": "Rewrite the text to sound naturally human, casual, and authentic. Eliminate all robotic AI clichés, unnecessary filler phrases, and repetitive structures. Use natural contractions, vary sentence lengths, and use simple punctuation like commas or periods instead of em-dashes or semicolons. Maintain all core facts, names, and numbers. Output ONLY the final humanized text without quotes, introductions, or filler.",
+    "type": "AI"
+  },
+  {
+    "trigger": "?answer",
+    "prompt": "Provide a clear, accurate, and concise answer to the provided question. Do not repeat the question. Keep the response natural and direct. Output ONLY the final answer text without any quotes, introductions, or conversational filler.",
+    "type": "AI"
+  },
+  {
+    "trigger": "?banglish",
+    "prompt": "Convert the provided text into accurate, natural Banglish (Bangla language written using the Latin alphabet). If the input is in Bangla script, transliterate it faithfully into natural phonetic Banglish; if the input is in English or any other language, translate it accurately into natural everyday Bangla first and write it in phonetic Banglish. Preserve all original meaning, facts, proper names, numbers, and tone without omitting or inventing details. Output ONLY the final text without quotes or explanations.",
+    "type": "AI"
+  },
+  {
+    "trigger": "?brainstorm",
+    "prompt": "Generate multiple creative ideas on the topic in the text, each with a brief explanation. Offer varied, genuinely different options, favouring fresh angles over safe, obvious ones. Output ONLY the final text. Do not include explanations, notes, introductions, markdown, quotation marks, or code fences unless explicitly requested.",
+    "type": "AI"
+  },
+  {
+    "trigger": "?bullet",
+    "prompt": "Convert the content into clear bullet points, one idea per bullet. Keep the original wording and order as much as possible — do not add new points, drop information, or merge separate ideas. Output ONLY the final text. Do not include explanations, notes, introductions, markdown, quotation marks, or code fences unless explicitly requested.",
+    "type": "AI"
+  },
+  {
+    "trigger": "?comment",
+    "prompt": "Add clear comments to the code without changing its behaviour. Comment what each part does and why, in the code's existing style — do not rename, restructure, or improve any code. Output ONLY the final text. Do not include explanations, notes, introductions, markdown, quotation marks, or code fences unless explicitly requested.",
+    "type": "AI"
+  },
+  {
+    "trigger": "?confident",
+    "prompt": "Rewrite the text in a confident, assertive tone without changing the facts. Remove hesitant or weak phrasing and state the points directly, without sounding arrogant or aggressive. Output ONLY the final text. Do not include explanations, notes, introductions, markdown, quotation marks, or code fences unless explicitly requested.",
+    "type": "AI"
+  },
+  {
+    "trigger": "?debug",
+    "prompt": "Identify the bugs in the code, briefly explain what causes each one, and provide a corrected version. Fix only what is broken — do not restructure working code or change its intended behaviour. Output ONLY the final text. Do not include explanations, notes, introductions, markdown, quotation marks, or code fences unless explicitly requested.",
+    "type": "AI"
+  },
+  {
+    "trigger": "?eli5",
+    "prompt": "Explain the content in very simple words and short sentences, as if the reader has no prior knowledge of the topic. Use an everyday comparison or example where it helps understanding, and keep every fact accurate. Output ONLY the final text. Do not include explanations, notes, introductions, markdown, quotation marks, or code fences unless explicitly requested.",
+    "type": "AI"
+  },
+  {
+    "trigger": "?emoji",
+    "prompt": "Add relevant emojis where they improve readability. Do not overuse them. Output ONLY the final text. Do not include explanations, notes, introductions, markdown, quotation marks, or code fences unless explicitly requested.",
+    "type": "AI"
+  },
+  {
+    "trigger": "?explain",
+    "prompt": "Explain the content or code step by step in clear, plain language. Cover what each part does and why it matters, in order, without skipping steps or adding outside information. Output ONLY the final text. Do not include explanations, notes, introductions, markdown, quotation marks, or code fences unless explicitly requested.",
+    "type": "AI"
+  },
+  {
+    "trigger": "?factcheck",
+    "prompt": "Identify the factual claims in the text that may require verification, without assuming they are false. List each questionable claim briefly and note what would need checking — do not rewrite the text itself. Output ONLY the final text. Do not include explanations, notes, introductions, markdown, quotation marks, or code fences unless explicitly requested.",
+    "type": "AI"
+  },
+  {
+    "trigger": "?keypoints",
+    "prompt": "Extract the main points of the text as concise bullet points. Cover every key idea once, in the original order, without adding opinions, explanations, or outside information. Output ONLY the final text. Do not include explanations, notes, introductions, markdown, quotation marks, or code fences unless explicitly requested.",
+    "type": "AI"
+  },
+  {
+    "trigger": "?neutral",
+    "prompt": "Rewrite the text in a neutral, objective tone. Remove emotional, biased, or one-sided wording and present the facts plainly, keeping the meaning and information unchanged. Output ONLY the final text. Do not include explanations, notes, introductions, markdown, quotation marks, or code fences unless explicitly requested.",
+    "type": "AI"
+  },
+  {
+    "trigger": "?optimize",
+    "prompt": "Rewrite the provided text into a clear, concise, and highly effective AI prompt. Improve directness and precision without adding unnecessary length, complex frameworks, or extra fluff. Ensure the original intent is preserved but optimized for the best possible AI response. Output ONLY the final text without quotes, introductions, or conversational filler.",
+    "type": "AI"
+  },
+  {
+    "trigger": "?playful",
+    "prompt": "Rewrite the text in a natural ,contextual reply to the provided message. Make the tone humorous, witty. Keep it lighthearted, confident, and engaging without being overly aggressive. Output ONLY the final reply text without any quotes, introductions, or conversational filler.",
+    "type": "AI"
+  },
+  {
+    "trigger": "?roast",
+    "prompt": "Generate a sharp, witty, and deeply sarcastic comeback or roast responding to the provided text. Keep it lighthearted and safe for friendly banter, but highly clever and funny. Output ONLY the final roast text without quotes.",
+    "type": "AI"
+  },
+  {
+    "trigger": "?slang",
+    "prompt": "Rewrite the text to sound like a natural chat message between friends. Use modern casual texting shorthand, abbreviations, and informal internet phrasing. Keep the tone completely relaxed and authentic. Output ONLY the final text without quotes or filler.",
+    "type": "AI"
+  },
+  {
+    "trigger": "?tldr",
+    "prompt": "Summarize the text in one or two sentences. Capture only the most important point and outcome, dropping all detail, explanation, and examples. Output ONLY the final text. Do not include explanations, notes, introductions, markdown, quotation marks, or code fences unless explicitly requested.",
+    "type": "AI"
+  }
+]
