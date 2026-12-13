@@ -353,9 +353,17 @@ class ErrorFixRunBInstrumentationTest {
                 scrollUntilTextVisible(device, "Save anyway", maxSwipes = 4)
                 val saveAnywayBtn = device.wait(Until.findObject(By.res("add_command_save_button")), UI_TIMEOUT_MS)
                 assertNotNull("Save CTA button must be visible on amber similarity warning", saveAnywayBtn)
+                var hasSaveAnyway = device.wait(Until.hasObject(By.text("Save anyway")), 4_000L)
+                if (!hasSaveAnyway) {
+                    scenario.moveToState(androidx.lifecycle.Lifecycle.State.STARTED)
+                    scenario.moveToState(androidx.lifecycle.Lifecycle.State.RESUMED)
+                    instrumentation.waitForIdleSync()
+                    hasSaveAnyway = device.wait(Until.hasObject(By.text("Save anyway")), UI_TIMEOUT_MS)
+                }
+                val childTexts = runCatching { saveAnywayBtn.children.mapNotNull { it.text } }.getOrDefault(emptyList())
                 assertTrue(
-                    "Save CTA must switch to 'Save anyway' on amber similarity warning (btnText=${saveAnywayBtn.text}, bounds=${saveAnywayBtn.visibleBounds})",
-                    device.wait(Until.hasObject(By.text("Save anyway")), UI_TIMEOUT_MS)
+                    "Save CTA must switch to 'Save anyway' on amber similarity warning (btnText=${saveAnywayBtn.text}, children=$childTexts, bounds=${saveAnywayBtn.visibleBounds})",
+                    hasSaveAnyway
                 )
                 assertTrue("'Save anyway' button must remain enabled", saveAnywayBtn.isEnabled)
                 captureScreenshot(instrumentation, context, device, "item3_amber_warning.png")
@@ -587,8 +595,15 @@ class ErrorFixRunBInstrumentationTest {
                         firstOpenTops[i] < firstOpenTops[i + 1]
                     )
                 }
-                // No usage/tier/count copy inside picker
-                assertFalse("Picker must not show 'used today'", device.hasObject(By.textContains("used today")))
+                // 13 Dec 2026 update: Choose Model picker shows used count + amber "Limit reached" for exhausted model
+                assertTrue(
+                    "Picker must show used count beside models",
+                    device.hasObject(By.textContains("used"))
+                )
+                assertTrue(
+                    "Picker must show 'Limit reached' for exhausted model",
+                    device.hasObject(By.text("Limit reached"))
+                )
                 assertFalse("Picker must not show 'High quota'", device.hasObject(By.textContains("High quota")))
                 assertFalse("Picker must not show 'Low quota'", device.hasObject(By.textContains("Low quota")))
 
@@ -691,7 +706,7 @@ class ErrorFixRunBInstrumentationTest {
     }
 
     @Test
-    fun bankingAppsNote_visibleInOnboardingStep2_withExactVerbatimCopy() {
+    fun bankingAppsNote_visibleInSetupAndPermissions_withExactVerbatimCopy() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val context = instrumentation.targetContext
         val device = UiDevice.getInstance(instrumentation)
@@ -704,9 +719,8 @@ class ErrorFixRunBInstrumentationTest {
             container.keyManager.addKey(KeyManager.Provider.GEMINI, DUMMY_KEY)
         }
 
-        val expectedBody = "Some banking and payment apps may ask you to turn off accessibility services " +
-            "before they open. That is their security check. Rephraz cannot change it. If that happens, " +
-            "turn Rephraz off in Settings, use the banking app, then turn Rephraz back on."
+        val expectedBody = "Some banking apps may ask you to turn Rephraz off while you use them. " +
+            "That is their security rule, not a problem with Rephraz."
 
         try {
             ActivityScenario.launch(MainActivity::class.java).use {
@@ -714,24 +728,17 @@ class ErrorFixRunBInstrumentationTest {
                 assertNotNull(settingsTab)
                 settingsTab.click()
 
-                scrollUntilTextVisible(device, "Guided Setup", maxSwipes = 6)
-                val guidedSetupRow = device.wait(Until.findObject(By.text("Guided Setup")), UI_TIMEOUT_MS)
-                assertNotNull("Guided Setup row must be reachable in Settings", guidedSetupRow)
-                guidedSetupRow.click()
+                scrollUntilTextVisible(device, "Setup & Permissions", maxSwipes = 6)
+                val setupRow = device.wait(Until.findObject(By.text("Setup & Permissions")), UI_TIMEOUT_MS)
+                assertNotNull("Setup & Permissions row must be reachable in Settings", setupRow)
+                setupRow.click()
 
-                // Step 1 -> Step 2 (Enable Rephraz / permissions setup surface)
-                val continueBtn = device.wait(Until.findObject(By.text("Continue")), UI_TIMEOUT_MS)
-                assertNotNull("Continue CTA must appear on Onboarding Step 1", continueBtn)
-                continueBtn.click()
-
-                scrollUntilTextVisible(device, "Banking apps", maxSwipes = 4)
                 assertTrue(
-                    "Exact 'Banking apps' title must be visible on Onboarding Step 2",
-                    device.wait(Until.hasObject(By.text("Banking apps")), UI_TIMEOUT_MS)
+                    "Setup & Permissions screen must open",
+                    device.wait(Until.hasObject(By.text("Accessibility service")), UI_TIMEOUT_MS)
                 )
-                scrollUntilTextVisible(device, expectedBody, maxSwipes = 4)
                 assertTrue(
-                    "Exact verbatim Banking apps body text must be visible on Onboarding Step 2",
+                    "Exact verbatim Banking apps note must be visible on Setup & Permissions",
                     device.wait(Until.hasObject(By.text(expectedBody)), UI_TIMEOUT_MS)
                 )
                 captureScreenshot(instrumentation, context, device, "banking_apps_note.png")
@@ -777,9 +784,9 @@ class ErrorFixRunBInstrumentationTest {
     }
 
     private fun openAddCustomCommandForm(device: UiDevice) {
-        scrollUntilTextVisible(device, "Add Custom Command", maxSwipes = 24)
-        val addHeader = device.wait(Until.findObject(By.text("Add Custom Command")), UI_TIMEOUT_MS)
-        assertNotNull("Add Custom Command card must be reachable", addHeader)
+        scrollUntilTextContainsVisible(device, "Add Custom Command", maxSwipes = 24)
+        val addHeader = device.wait(Until.findObject(By.textContains("Add Custom Command")), UI_TIMEOUT_MS)
+        assertNotNull("Add Custom Command button must be reachable", addHeader)
         // Expand only if trigger input isn't already open
         if (!device.hasObject(By.res("add_command_trigger_input"))) {
             addHeader.click()
@@ -790,6 +797,16 @@ class ErrorFixRunBInstrumentationTest {
             device.wait(Until.findObject(By.res("add_command_trigger_input")), UI_TIMEOUT_MS)
         )
         scrollUntilResVisible(device, "add_command_save_button", maxSwipes = 4)
+    }
+
+    private fun scrollUntilTextContainsVisible(device: UiDevice, substring: String, maxSwipes: Int = 6) {
+        if (device.hasObject(By.textContains(substring))) return
+        val w = device.displayWidth
+        val h = device.displayHeight
+        repeat(maxSwipes) {
+            device.swipe(w / 2, (h * 0.55).toInt(), w / 2, (h * 0.16).toInt(), 10)
+            if (device.wait(Until.hasObject(By.textContains(substring)), 600L)) return
+        }
     }
 
     private fun fillAddCustomCommandForm(

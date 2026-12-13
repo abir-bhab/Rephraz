@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -32,14 +33,14 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
-import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -49,10 +50,18 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.text
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
@@ -61,46 +70,44 @@ import com.abirhasanakib.rephraz.data.secure.KeyManager
 import com.abirhasanakib.rephraz.data.secure.KeyManager.Provider
 import com.abirhasanakib.rephraz.engine.ModelCatalog
 import com.abirhasanakib.rephraz.engine.ModelDescriptor
+import com.abirhasanakib.rephraz.engine.ModelQuotaInfo
 import com.abirhasanakib.rephraz.engine.SpeedMode
-import com.abirhasanakib.rephraz.ui.components.BadgeTone
 import com.abirhasanakib.rephraz.ui.components.RephrazCard
 import com.abirhasanakib.rephraz.ui.components.RephrazDestructiveButton
 import com.abirhasanakib.rephraz.ui.components.RephrazDividedCard
 import com.abirhasanakib.rephraz.ui.components.RephrazDivider
 import com.abirhasanakib.rephraz.ui.components.RephrazIconButton
-import com.abirhasanakib.rephraz.ui.components.RephrazPillChip
 import com.abirhasanakib.rephraz.ui.components.RephrazPrimaryButton
 import com.abirhasanakib.rephraz.ui.components.RephrazScreenHeader
 import com.abirhasanakib.rephraz.ui.components.RephrazSearchField
 import com.abirhasanakib.rephraz.ui.components.RephrazSecondaryButton
-import com.abirhasanakib.rephraz.ui.components.RephrazSectionHeader
-import com.abirhasanakib.rephraz.ui.components.RephrazStatusBadge
 import com.abirhasanakib.rephraz.ui.components.RephrazTextField
-import com.abirhasanakib.rephraz.ui.components.RephrazToggleRow
 import com.abirhasanakib.rephraz.ui.theme.RephrazColors
 import com.abirhasanakib.rephraz.ui.theme.RephrazRadius
 import com.abirhasanakib.rephraz.ui.theme.RephrazSpacing
 import com.abirhasanakib.rephraz.ui.theme.RephrazTextStyles
+import com.abirhasanakib.rephraz.ui.theme.SourceCodeProFontFamily
 import com.abirhasanakib.rephraz.ui.viewmodel.SettingsViewModel
 import kotlinx.coroutines.delay
 
-private val PRESET_TRIGGER_SYMBOLS = listOf("?", "!", "/")
+private val PRESET_TRIGGER_SYMBOLS = listOf("?", "!", "#")
 
 /**
- * Calm Dark Settings screen (engine-backed controls only).
+ * Calm Dark Settings screen matching final HTML Screen 19 + 13 Dec 2026 Model Picker update.
  *
- * Sections:
- * - Model: Provider selector, optional OpenAI/Ollama Base URL, name-only Model selector and
- *   best-first scrollable text-generation Model Picker, Refresh models action.
- * - Writing: Speed pills (Fast / Balanced / Quality), Trigger Symbol (?, !, /, Custom),
- *   and Show fixing indicator toggle (default ON).
- * - Privacy: Save History toggle (default ON) and Clear History with confirmation dialog (no Excluded Apps).
- * - About: Rephraz, Version 1.0, credit, Guided Setup, Check for updates, Copy & Reset Diagnostics.
+ * Panels:
+ * 1. Model: Provider dropdown, optional OpenAI/Ollama Server URL, name-only Model row with
+ *    Selected + chevron, and Refresh models action. Choose Model picker shows used count +
+ *    amber "Limit reached" for exhausted models in deterministic best-first order.
+ * 2. Writing: 3-part Speed pill bar (mint selected), Trigger Symbol (? ! # Custom, 40dp height),
+ *    and live Example line.
+ * 3. Privacy: Save History switch + Clear History & Usage with exact confirmation popup.
+ * 4. About: Setup & Permissions, Check for updates, Diagnostics (Copy / Reset), Rephraz 1.0 credit.
  */
 @Composable
 fun SettingsScreen(
     viewModel: SettingsViewModel,
-    onNavigateToOnboarding: () -> Unit
+    onNavigateToSetupPermissions: () -> Unit
 ) {
     val context = LocalContext.current
 
@@ -109,7 +116,6 @@ fun SettingsScreen(
     val keysState by viewModel.keysState.collectAsStateWithLifecycle()
     val speedMode by viewModel.speedMode.collectAsStateWithLifecycle()
     val triggerPrefix by viewModel.triggerPrefix.collectAsStateWithLifecycle()
-    val showFixingIndicator by viewModel.showFixingIndicator.collectAsStateWithLifecycle()
     val saveHistoryEnabled by viewModel.saveHistoryEnabled.collectAsStateWithLifecycle()
     val pinnedModels by viewModel.pinnedModels.collectAsStateWithLifecycle()
     val availableModels by viewModel.availableModels.collectAsStateWithLifecycle()
@@ -184,384 +190,460 @@ fun SettingsScreen(
             contentPadding = PaddingValues(
                 start = RephrazSpacing.PageMargin,
                 end = RephrazSpacing.PageMargin,
-                top = RephrazSpacing.GutterXl,
-                bottom = 84.dp
+                top = RephrazSpacing.GutterLg,
+                bottom = 28.dp
             ),
-            verticalArrangement = Arrangement.spacedBy(RephrazSpacing.SectionGap)
+            verticalArrangement = Arrangement.spacedBy(RephrazSpacing.CardGap)
         ) {
             item(key = "header") {
                 RephrazScreenHeader(title = "Settings")
             }
 
-            // ── Model Section ──
-            item(key = "model_section") {
-                Column(verticalArrangement = Arrangement.spacedBy(RephrazSpacing.CardGap)) {
-                    RephrazSectionHeader(title = "Model")
+            // ── PANEL 1: Model ──
+            item(key = "model_panel") {
+                RephrazCard(verticalSpacing = RephrazSpacing.GutterMd) {
+                    Text(
+                        text = "Model",
+                        style = RephrazTextStyles.TitleMd,
+                        color = RephrazColors.OnSurface
+                    )
 
-                    RephrazCard(verticalSpacing = RephrazSpacing.GutterMd) {
-                        // Provider selector
-                        Column(verticalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterXs)) {
-                            Text(
-                                text = "Provider",
-                                style = RephrazTextStyles.LabelMd,
-                                color = RephrazColors.OnSurfaceMuted
-                            )
-                            SelectorField(
-                                primaryText = activeProvider.displayName,
-                                secondaryText = null,
-                                monospacePrimary = false,
-                                onClick = { showProviderDialog = true }
-                            )
-                        }
-
-                        // Optional Server URL for OpenAI / Ollama
-                        if (activeProvider == Provider.OPENAI) {
-                            Column(verticalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterSm)) {
-                                RephrazTextField(
-                                    value = openAiBaseUrl,
-                                    onValueChange = viewModel::updateOpenAiBaseUrl,
-                                    label = "Server URL",
-                                    placeholder = KeyManager.DEFAULT_OLLAMA_URL,
-                                    monospace = true,
-                                    singleLine = true,
-                                    keyboardOptions = KeyboardOptions(
-                                        keyboardType = KeyboardType.Uri,
-                                        imeAction = ImeAction.Done
-                                    ),
-                                    keyboardActions = KeyboardActions(
-                                        onDone = { viewModel.saveOpenAiBaseUrl() }
-                                    )
-                                )
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.End
-                                ) {
-                                    RephrazSecondaryButton(
-                                        text = "Save URL",
-                                        onClick = viewModel::saveOpenAiBaseUrl,
-                                        enabled = openAiBaseUrl.isNotBlank()
-                                    )
-                                }
-                            }
-                        }
-
-                        // Model selector + Refresh models action
-                        Column(verticalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterXs)) {
+                    // Provider selector
+                    Column(verticalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterXs)) {
+                        Text(
+                            text = "Provider",
+                            style = RephrazTextStyles.LabelMd,
+                            color = RephrazColors.OnSurfaceMuted
+                        )
+                        Surface(
+                            onClick = { showProviderDialog = true },
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(RephrazRadius.Md),
+                            color = RephrazColors.SurfaceElevated,
+                            contentColor = RephrazColors.OnSurface,
+                            border = BorderStroke(1.dp, RephrazColors.BorderSubtle),
+                            shadowElevation = 0.dp,
+                            tonalElevation = 0.dp
+                        ) {
                             Row(
-                                modifier = Modifier.fillMaxWidth(),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 10.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.SpaceBetween
                             ) {
                                 Text(
-                                    text = "Model",
-                                    style = RephrazTextStyles.LabelMd,
-                                    color = RephrazColors.OnSurfaceMuted
+                                    text = activeProvider.displayName,
+                                    style = RephrazTextStyles.BodyMd,
+                                    color = RephrazColors.OnSurface
                                 )
-                                RephrazSecondaryButton(
-                                    text = if (isRefreshingModels) "Refreshing…" else "Refresh models",
-                                    onClick = viewModel::refreshModels,
-                                    enabled = !isRefreshingModels,
-                                    leadingIcon = Icons.Rounded.Refresh,
-                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                                Icon(
+                                    imageVector = Icons.Rounded.KeyboardArrowDown,
+                                    contentDescription = "Choose provider",
+                                    tint = RephrazColors.OnSurfaceMuted,
+                                    modifier = Modifier.size(20.dp)
                                 )
                             }
+                        }
+                    }
 
-                            SelectorField(
-                                primaryText = effectiveModel,
-                                secondaryText = null,
-                                monospacePrimary = true,
-                                statusBadge = "Selected" to BadgeTone.MINT,
-                                onClick = {
-                                    viewModel.clearModelSearchQuery()
-                                    showModelPickerDialog = true
+                    // Optional Server URL for OpenAI / Ollama
+                    if (activeProvider == Provider.OPENAI) {
+                        Column(verticalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterSm)) {
+                            RephrazTextField(
+                                value = openAiBaseUrl,
+                                onValueChange = viewModel::updateOpenAiBaseUrl,
+                                label = "Server URL",
+                                placeholder = KeyManager.DEFAULT_OLLAMA_URL,
+                                monospace = true,
+                                singleLine = true,
+                                keyboardOptions = KeyboardOptions(
+                                    keyboardType = KeyboardType.Uri,
+                                    imeAction = ImeAction.Done
+                                ),
+                                keyboardActions = KeyboardActions(
+                                    onDone = { viewModel.saveOpenAiBaseUrl() }
+                                )
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.End
+                            ) {
+                                RephrazSecondaryButton(
+                                    text = "Save URL",
+                                    onClick = viewModel::saveOpenAiBaseUrl,
+                                    enabled = openAiBaseUrl.isNotBlank()
+                                )
+                            }
+                        }
+                    }
+
+                    // Model row (name-only, never breaks mid-word, Selected never squeezes name)
+                    Column(verticalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterXs)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = "Model",
+                                style = RephrazTextStyles.LabelMd,
+                                color = RephrazColors.OnSurfaceMuted
+                            )
+                            Text(
+                                text = if (isRefreshingModels) "Refreshing..." else "Refresh models",
+                                style = RephrazTextStyles.LabelMd,
+                                color = RephrazColors.Mint,
+                                modifier = Modifier
+                                    .clickable(enabled = !isRefreshingModels) {
+                                        viewModel.refreshModels()
+                                    }
+                                    .padding(vertical = 2.dp)
+                            )
+                        }
+
+                        SettingsModelSelectorRow(
+                            modelName = effectiveModel,
+                            onClick = {
+                                viewModel.clearModelSearchQuery()
+                                showModelPickerDialog = true
+                            }
+                        )
+                    }
+                }
+            }
+
+            // ── PANEL 2: Writing ──
+            item(key = "writing_panel") {
+                val isCustomPrefix = triggerPrefix !in PRESET_TRIGGER_SYMBOLS
+                val speedSubtitle = when (speedMode) {
+                    SpeedMode.FAST -> "Fast answers in under a second"
+                    SpeedMode.BALANCED -> "Balanced speed and quality"
+                    SpeedMode.QUALITY -> "Best quality, takes a bit longer"
+                }
+
+                RephrazCard(verticalSpacing = RephrazSpacing.GutterMd) {
+                    Text(
+                        text = "Writing",
+                        style = RephrazTextStyles.TitleMd,
+                        color = RephrazColors.OnSurface
+                    )
+
+                    // Speed segmented pill bar (active = solid mint with dark text)
+                    Column(verticalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterXs)) {
+                        Text(
+                            text = "Speed",
+                            style = RephrazTextStyles.LabelMd,
+                            color = RephrazColors.OnSurfaceMuted
+                        )
+
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = CircleShape,
+                            color = RephrazColors.SurfaceElevated,
+                            border = BorderStroke(1.dp, RephrazColors.BorderSubtle),
+                            shadowElevation = 0.dp,
+                            tonalElevation = 0.dp
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                SpeedMode.entries.forEach { mode ->
+                                    val selected = speedMode == mode
+                                    Surface(
+                                        onClick = { viewModel.setSpeedMode(mode) },
+                                        modifier = Modifier.weight(1f),
+                                        shape = CircleShape,
+                                        color = if (selected) RephrazColors.Mint else Color.Transparent,
+                                        contentColor = if (selected) {
+                                            RephrazColors.OnMint
+                                        } else {
+                                            RephrazColors.OnSurfaceMuted
+                                        },
+                                        shadowElevation = 0.dp,
+                                        tonalElevation = 0.dp
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(vertical = 7.dp),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Text(
+                                                text = mode.displayName,
+                                                style = RephrazTextStyles.LabelMd,
+                                                color = if (selected) {
+                                                    RephrazColors.OnMint
+                                                } else {
+                                                    RephrazColors.OnSurfaceMuted
+                                                },
+                                                maxLines = 1
+                                            )
+                                        }
+                                    }
                                 }
+                            }
+                        }
+
+                        Text(
+                            text = speedSubtitle,
+                            style = RephrazTextStyles.BodySm,
+                            color = RephrazColors.OnSurfaceMuted,
+                            modifier = Modifier.padding(top = 2.dp)
+                        )
+                    }
+
+                    RephrazDivider()
+
+                    // Trigger Symbol (? ! # Custom — 4 equal-height 40dp chips)
+                    Column(verticalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterXs)) {
+                        Text(
+                            text = "Trigger Symbol",
+                            style = RephrazTextStyles.LabelMd,
+                            color = RephrazColors.OnSurfaceMuted
+                        )
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterSm)
+                        ) {
+                            PRESET_TRIGGER_SYMBOLS.forEach { symbol ->
+                                TriggerSymbolChip(
+                                    label = symbol,
+                                    selected = triggerPrefix == symbol,
+                                    onClick = { viewModel.setTriggerPrefix(symbol) },
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                            TriggerSymbolChip(
+                                label = if (isCustomPrefix) triggerPrefix else "Custom",
+                                selected = isCustomPrefix,
+                                mutedWhenUnselected = !isCustomPrefix,
+                                onClick = { showCustomTriggerDialog = true },
+                                modifier = Modifier.weight(1f)
                             )
                         }
 
                         Text(
-                            text = "Rephraz always uses your selected model. Switch models here anytime if one hits its limit.",
+                            text = buildAnnotatedString {
+                                append("Example: ")
+                                withStyle(
+                                    SpanStyle(
+                                        fontFamily = SourceCodeProFontFamily,
+                                        color = RephrazColors.Mint
+                                    )
+                                ) {
+                                    append("${triggerPrefix}fix")
+                                }
+                            },
+                            style = RephrazTextStyles.BodySm,
+                            color = RephrazColors.OnSurfaceMuted,
+                            modifier = Modifier.padding(top = 2.dp)
+                        )
+                    }
+                }
+            }
+
+            // ── PANEL 3: Privacy ──
+            item(key = "privacy_panel") {
+                RephrazCard(verticalSpacing = RephrazSpacing.GutterMd) {
+                    Text(
+                        text = "Privacy",
+                        style = RephrazTextStyles.TitleMd,
+                        color = RephrazColors.OnSurface
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.Top,
+                        horizontalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterMd)
+                    ) {
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterXs)
+                        ) {
+                            Text(
+                                text = "Save History",
+                                style = RephrazTextStyles.TitleSm,
+                                color = RephrazColors.OnSurface
+                            )
+                            Text(
+                                text = "On this device only. Turning it off just pauses. Your entries stay.",
+                                style = RephrazTextStyles.BodySm,
+                                color = RephrazColors.OnSurfaceMuted
+                            )
+                        }
+                        Switch(
+                            checked = saveHistoryEnabled,
+                            onCheckedChange = viewModel::setSaveHistoryEnabled,
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = RephrazColors.OnMint,
+                                checkedTrackColor = RephrazColors.Mint,
+                                checkedBorderColor = Color.Transparent,
+                                uncheckedThumbColor = RephrazColors.OnSurfaceMuted,
+                                uncheckedTrackColor = RephrazColors.SurfaceElevated,
+                                uncheckedBorderColor = RephrazColors.BorderSubtle
+                            )
+                        )
+                    }
+
+                    RephrazDivider()
+
+                    Text(
+                        text = "Clear History & Usage",
+                        style = RephrazTextStyles.LabelLg,
+                        color = RephrazColors.Danger,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { showClearHistoryDialog = true }
+                            .padding(vertical = 2.dp)
+                            .testTag("settings_clear_history_usage")
+                    )
+                }
+            }
+
+            // ── PANEL 4: About ──
+            item(key = "about_panel") {
+                RephrazDividedCard {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(RephrazSpacing.CardPad)
+                    ) {
+                        Text(
+                            text = "About",
+                            style = RephrazTextStyles.TitleMd,
+                            color = RephrazColors.OnSurface
+                        )
+                    }
+
+                    RephrazDivider()
+
+                    // Setup & Permissions
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(onClick = onNavigateToSetupPermissions)
+                            .padding(horizontal = RephrazSpacing.CardPad, vertical = 14.dp)
+                            .testTag("settings_setup_permissions_row"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = "Setup & Permissions",
+                            style = RephrazTextStyles.BodyMd,
+                            color = RephrazColors.OnSurface
+                        )
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                            contentDescription = "Open Setup and Permissions",
+                            tint = RephrazColors.OnSurfaceMuted,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+
+                    RephrazDivider()
+
+                    // Check for updates
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                runCatching {
+                                    val intent = Intent(
+                                        Intent.ACTION_VIEW,
+                                        Uri.parse(SettingsViewModel.GITHUB_RELEASES_URL)
+                                    ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                    context.startActivity(intent)
+                                }.onFailure {
+                                    localFeedback = "Couldn't open browser"
+                                }
+                            }
+                            .padding(horizontal = RephrazSpacing.CardPad, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = "Check for updates",
+                            style = RephrazTextStyles.BodyMd,
+                            color = RephrazColors.OnSurface
+                        )
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                            contentDescription = "Check for updates",
+                            tint = RephrazColors.OnSurfaceMuted,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+
+                    RephrazDivider()
+
+                    // Diagnostics (Copy / Reset)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = RephrazSpacing.CardPad, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = "Diagnostics",
+                            style = RephrazTextStyles.BodyMd,
+                            color = RephrazColors.OnSurface
+                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterMd)
+                        ) {
+                            Text(
+                                text = if (diagnosticsCopied) "Copied" else "Copy",
+                                style = RephrazTextStyles.LabelMd,
+                                color = RephrazColors.Mint,
+                                modifier = Modifier
+                                    .clickable {
+                                        val report = viewModel.exportDiagnosticsReport()
+                                        val clipboard = context.getSystemService(ClipboardManager::class.java)
+                                        clipboard?.setPrimaryClip(
+                                            ClipData.newPlainText("Rephraz Diagnostics", report)
+                                        )
+                                        diagnosticsCopied = true
+                                        localFeedback = "Diagnostics copied"
+                                    }
+                                    .padding(vertical = 2.dp)
+                            )
+                            Text(
+                                text = "Reset",
+                                style = RephrazTextStyles.LabelMd,
+                                color = RephrazColors.OnSurfaceMuted,
+                                modifier = Modifier
+                                    .clickable { viewModel.resetDiagnostics() }
+                                    .padding(vertical = 2.dp)
+                            )
+                        }
+                    }
+
+                    RephrazDivider()
+
+                    // Version & Credit footer
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(RephrazSpacing.CardPad),
+                        verticalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterXs)
+                    ) {
+                        Text(
+                            text = SettingsViewModel.VERSION_LABEL,
+                            style = RephrazTextStyles.BodySm,
+                            color = RephrazColors.OnSurface
+                        )
+                        Text(
+                            text = SettingsViewModel.LEGAL_ATTRIBUTION,
                             style = RephrazTextStyles.BodySm,
                             color = RephrazColors.OnSurfaceMuted
                         )
-                    }
-                }
-            }
-
-            // ── Writing Section (Speed, Trigger Symbol, Show fixing indicator; no Behaviour header) ──
-            item(key = "writing_section") {
-                val isCustomPrefix = triggerPrefix !in PRESET_TRIGGER_SYMBOLS
-                Column(verticalArrangement = Arrangement.spacedBy(RephrazSpacing.CardGap)) {
-                    RephrazSectionHeader(title = "Writing")
-
-                    RephrazDividedCard {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(RephrazSpacing.CardPad),
-                            verticalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterSm)
-                        ) {
-                            Text(
-                                text = "Speed",
-                                style = RephrazTextStyles.BodyLg,
-                                color = RephrazColors.OnSurface
-                            )
-
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterSm)
-                            ) {
-                                SpeedMode.entries.forEach { mode ->
-                                    RephrazPillChip(
-                                        text = mode.displayName,
-                                        selected = speedMode == mode,
-                                        onClick = { viewModel.setSpeedMode(mode) },
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                }
-                            }
-
-                            Text(
-                                text = speedMode.subtitle,
-                                style = RephrazTextStyles.BodySm,
-                                color = RephrazColors.OnSurfaceMuted
-                            )
-                        }
-
-                        RephrazDivider()
-
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(RephrazSpacing.CardPad),
-                            verticalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterSm)
-                        ) {
-                            Text(
-                                text = "Trigger Symbol",
-                                style = RephrazTextStyles.BodyLg,
-                                color = RephrazColors.OnSurface
-                            )
-
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterSm)
-                            ) {
-                                PRESET_TRIGGER_SYMBOLS.forEach { symbol ->
-                                    RephrazPillChip(
-                                        text = symbol,
-                                        selected = triggerPrefix == symbol,
-                                        onClick = { viewModel.setTriggerPrefix(symbol) },
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                }
-                                RephrazPillChip(
-                                    text = "Custom",
-                                    selected = isCustomPrefix,
-                                    onClick = { showCustomTriggerDialog = true },
-                                    modifier = Modifier.weight(1.3f)
-                                )
-                            }
-
-                            Text(
-                                text = "Commands start with this symbol, e.g. ${triggerPrefix}fix",
-                                style = RephrazTextStyles.BodySm,
-                                color = RephrazColors.OnSurfaceMuted
-                            )
-                        }
-
-                        RephrazDivider()
-
-                        RephrazToggleRow(
-                            title = "Show fixing indicator",
-                            description = "Show a small spinner beside your text while a replacement is running. Tap it to cancel.",
-                            checked = showFixingIndicator,
-                            onCheckedChange = viewModel::setShowFixingIndicator,
-                            modifier = Modifier.padding(RephrazSpacing.CardPad)
-                        )
-                    }
-                }
-            }
-
-            // ── Privacy Section (Item 18: Save History + Clear History; NO Excluded Apps) ──
-            item(key = "privacy_section") {
-                Column(verticalArrangement = Arrangement.spacedBy(RephrazSpacing.CardGap)) {
-                    RephrazSectionHeader(title = "Privacy")
-
-                    RephrazDividedCard {
-                        RephrazToggleRow(
-                            title = "Save History",
-                            description = "Record new replacements on this device. Turning this off pauses recording without erasing existing entries.",
-                            checked = saveHistoryEnabled,
-                            onCheckedChange = viewModel::setSaveHistoryEnabled,
-                            modifier = Modifier.padding(RephrazSpacing.CardPad)
-                        )
-
-                        RephrazDivider()
-
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { showClearHistoryDialog = true }
-                                .padding(RephrazSpacing.CardPad),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Text(
-                                text = "Clear History",
-                                style = RephrazTextStyles.BodyLg,
-                                color = RephrazColors.Danger
-                            )
-                            Icon(
-                                imageVector = Icons.Outlined.DeleteOutline,
-                                contentDescription = "Clear History",
-                                tint = RephrazColors.Danger,
-                                modifier = Modifier.size(20.dp)
-                            )
-                        }
-                    }
-                }
-            }
-
-            // ── About Section (Quiet Last Section) ──
-            item(key = "about_section") {
-                Column(verticalArrangement = Arrangement.spacedBy(RephrazSpacing.CardGap)) {
-                    RephrazSectionHeader(
-                        title = "About",
-                        titleColor = RephrazColors.OnSurfaceMuted
-                    )
-
-                    RephrazDividedCard {
-                        // App Name, Version 1.0, and credit line (Item 11)
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(RephrazSpacing.CardPad),
-                            verticalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterXs)
-                        ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Text(
-                                    text = SettingsViewModel.APP_NAME,
-                                    style = RephrazTextStyles.BodyMd,
-                                    color = RephrazColors.OnSurface
-                                )
-                                Text(
-                                    text = SettingsViewModel.VERSION_LABEL,
-                                    style = RephrazTextStyles.BodySm,
-                                    color = RephrazColors.OnSurfaceMuted
-                                )
-                            }
-                            Text(
-                                text = SettingsViewModel.LEGAL_ATTRIBUTION,
-                                style = RephrazTextStyles.BodySm,
-                                color = RephrazColors.OnSurfaceMuted
-                            )
-                        }
-
-                        RephrazDivider()
-
-                        // Guided Setup
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable(onClick = onNavigateToOnboarding)
-                                .padding(RephrazSpacing.CardPad),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Text(
-                                text = "Guided Setup",
-                                style = RephrazTextStyles.BodyMd,
-                                color = RephrazColors.OnSurface
-                            )
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
-                                contentDescription = "Open Guided Setup",
-                                tint = RephrazColors.OnSurfaceMuted,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        }
-
-                        RephrazDivider()
-
-                        // Check for updates (Item 16)
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable {
-                                    runCatching {
-                                        val intent = Intent(
-                                            Intent.ACTION_VIEW,
-                                            Uri.parse(SettingsViewModel.GITHUB_RELEASES_URL)
-                                        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                        context.startActivity(intent)
-                                    }.onFailure {
-                                        localFeedback = "Couldn't open browser"
-                                    }
-                                }
-                                .padding(RephrazSpacing.CardPad),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Text(
-                                text = "Check for updates",
-                                style = RephrazTextStyles.BodyMd,
-                                color = RephrazColors.OnSurface
-                            )
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
-                                contentDescription = "Check for updates",
-                                tint = RephrazColors.OnSurfaceMuted,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        }
-
-                        RephrazDivider()
-
-                        // Copy Diagnostics & Reset diagnostics (Item 5)
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(RephrazSpacing.CardPad),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterSm)
-                        ) {
-                            RephrazSecondaryButton(
-                                text = if (diagnosticsCopied) "Copied" else "Copy Diagnostics",
-                                leadingIcon = if (diagnosticsCopied) {
-                                    Icons.Rounded.Check
-                                } else {
-                                    Icons.Rounded.ContentCopy
-                                },
-                                mintStyle = diagnosticsCopied,
-                                onClick = {
-                                    val report = viewModel.exportDiagnosticsReport()
-                                    val clipboard = context.getSystemService(ClipboardManager::class.java)
-                                    clipboard?.setPrimaryClip(
-                                        ClipData.newPlainText("Rephraz Diagnostics", report)
-                                    )
-                                    diagnosticsCopied = true
-                                    localFeedback = "Diagnostics copied"
-                                },
-                                modifier = Modifier.weight(1f),
-                                contentPadding = PaddingValues(
-                                    horizontal = RephrazSpacing.GutterMd,
-                                    vertical = RephrazSpacing.GutterSm
-                                )
-                            )
-                            RephrazSecondaryButton(
-                                text = "Reset diagnostics",
-                                leadingIcon = Icons.Rounded.Refresh,
-                                onClick = viewModel::resetDiagnostics,
-                                modifier = Modifier.weight(1f),
-                                contentPadding = PaddingValues(
-                                    horizontal = RephrazSpacing.GutterMd,
-                                    vertical = RephrazSpacing.GutterSm
-                                )
-                            )
-                        }
                     }
                 }
             }
@@ -624,12 +706,14 @@ fun SettingsScreen(
         )
     }
 
-    // ── Scrollable Model Picker Dialog (ALL text models selectable, name-only rows, ordered best-first) ──
+    // ── Choose Model Picker Dialog (13 Dec 2026: shows used count & amber Limit reached) ──
     if (showModelPickerDialog) {
         ModelPickerDialog(
             provider = activeProvider,
             selectedModel = effectiveModel,
             filteredModels = filteredModels,
+            quotaState = quotaState,
+            modelUsageFor = viewModel::modelUsageFor,
             searchQuery = modelSearchQuery,
             isRefreshing = isRefreshingModels,
             onSearchQueryChange = viewModel::updateModelSearchQuery,
@@ -646,7 +730,7 @@ fun SettingsScreen(
         )
     }
 
-    // ── Custom Trigger Symbol Dialog (Item 10) ──
+    // ── Custom Trigger Symbol Dialog ──
     if (showCustomTriggerDialog) {
         CustomTriggerSymbolDialog(
             currentPrefix = triggerPrefix,
@@ -656,15 +740,19 @@ fun SettingsScreen(
                     showCustomTriggerDialog = false
                 }
             },
+            onClearToDefault = {
+                viewModel.setTriggerPrefix("?")
+                showCustomTriggerDialog = false
+            },
             onDismiss = { showCustomTriggerDialog = false }
         )
     }
 
-    // ── Clear History Confirmation Dialog ──
+    // ── Clear History & Usage Confirmation Popup (exact copy from README) ──
     if (showClearHistoryDialog) {
-        ClearHistoryConfirmDialog(
+        ClearHistoryAndUsageDialog(
             onConfirm = {
-                viewModel.clearHistory()
+                viewModel.clearHistoryAndUsage()
                 showClearHistoryDialog = false
             },
             onDismiss = { showClearHistoryDialog = false }
@@ -673,16 +761,15 @@ fun SettingsScreen(
 }
 
 @Composable
-private fun SelectorField(
-    primaryText: String,
-    secondaryText: String?,
-    monospacePrimary: Boolean,
-    onClick: () -> Unit,
-    statusBadge: Pair<String, BadgeTone>? = null
+private fun SettingsModelSelectorRow(
+    modelName: String,
+    onClick: () -> Unit
 ) {
     Surface(
         onClick = onClick,
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("settings_model_selector"),
         shape = RoundedCornerShape(RephrazRadius.Md),
         color = RephrazColors.SurfaceElevated,
         contentColor = RephrazColors.OnSurfaceElevated,
@@ -693,43 +780,78 @@ private fun SelectorField(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = RephrazSpacing.GutterLg, vertical = RephrazSpacing.GutterMd),
+                .padding(horizontal = 14.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterSm)
         ) {
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(2.dp)
+            Text(
+                text = modelName.replace("-", "-\u200B"),
+                style = RephrazTextStyles.BodyMd,
+                color = RephrazColors.OnSurface,
+                softWrap = true,
+                modifier = Modifier
+                    .weight(1f)
+                    .clearAndSetSemantics { text = AnnotatedString(modelName) }
+            )
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterXs)
             ) {
                 Text(
-                    text = primaryText,
-                    style = if (monospacePrimary) RephrazTextStyles.MonoMd else RephrazTextStyles.BodyMd,
-                    color = RephrazColors.OnSurface,
-                    softWrap = true
+                    text = "Selected",
+                    style = RephrazTextStyles.LabelSm,
+                    color = RephrazColors.Mint,
+                    maxLines = 1,
+                    softWrap = false
                 )
-                if (!secondaryText.isNullOrBlank()) {
-                    Text(
-                        text = secondaryText,
-                        style = RephrazTextStyles.BodySm,
-                        color = RephrazColors.OnSurfaceMuted,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-            }
-
-            if (statusBadge != null) {
-                RephrazStatusBadge(
-                    text = statusBadge.first,
-                    tone = statusBadge.second
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                    contentDescription = "Choose model",
+                    tint = RephrazColors.OnSurfaceMuted,
+                    modifier = Modifier.size(18.dp)
                 )
             }
+        }
+    }
+}
 
-            Icon(
-                imageVector = Icons.Rounded.KeyboardArrowDown,
-                contentDescription = "Select",
-                tint = RephrazColors.OnSurfaceMuted,
-                modifier = Modifier.size(20.dp)
+@Composable
+private fun TriggerSymbolChip(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    mutedWhenUnselected: Boolean = false
+) {
+    val bg = if (selected) RephrazColors.MintContainer else RephrazColors.SurfaceElevated
+    val border = if (selected) RephrazColors.Mint else RephrazColors.BorderSubtle
+    val textColor = when {
+        selected -> RephrazColors.OnMintContainer
+        mutedWhenUnselected -> RephrazColors.OnSurfaceMuted
+        else -> RephrazColors.OnSurface
+    }
+
+    Surface(
+        onClick = onClick,
+        modifier = modifier.height(40.dp),
+        shape = CircleShape,
+        color = bg,
+        contentColor = textColor,
+        border = BorderStroke(1.dp, border),
+        shadowElevation = 0.dp,
+        tonalElevation = 0.dp
+    ) {
+        Box(
+            modifier = Modifier.fillMaxSize(),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = label,
+                style = RephrazTextStyles.LabelMd,
+                color = textColor,
+                maxLines = 1,
+                softWrap = false
             )
         }
     }
@@ -834,6 +956,8 @@ private fun ModelPickerDialog(
     provider: Provider,
     selectedModel: String,
     filteredModels: List<ModelDescriptor>,
+    quotaState: Map<String, ModelQuotaInfo>,
+    modelUsageFor: (String, Map<String, ModelQuotaInfo>) -> Pair<Int, Boolean>,
     searchQuery: String,
     isRefreshing: Boolean,
     onSearchQueryChange: (String) -> Unit,
@@ -842,7 +966,6 @@ private fun ModelPickerDialog(
     onDismiss: () -> Unit
 ) {
     val normalizedSelected = ModelCatalog.normalizeModelId(selectedModel)
-    // Deduplicate model IDs before LazyColumn.items(key = { it.id })
     val safeModels = remember(filteredModels) {
         filteredModels.distinctBy { it.id }
     }
@@ -869,7 +992,6 @@ private fun ModelPickerDialog(
                     .padding(RephrazSpacing.CardPad),
                 verticalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterMd)
             ) {
-                // Dialog header
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -895,7 +1017,7 @@ private fun ModelPickerDialog(
                         horizontalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterSm)
                     ) {
                         RephrazSecondaryButton(
-                            text = if (isRefreshing) "Refreshing…" else "Refresh",
+                            text = if (isRefreshing) "Refreshing..." else "Refresh",
                             onClick = onRefresh,
                             enabled = !isRefreshing,
                             leadingIcon = Icons.Rounded.Refresh,
@@ -910,14 +1032,12 @@ private fun ModelPickerDialog(
                     }
                 }
 
-                // Live filter input for long model catalogs
                 RephrazSearchField(
                     value = searchQuery,
                     onValueChange = onSearchQueryChange,
-                    placeholder = "Filter models…"
+                    placeholder = "Filter models..."
                 )
 
-                // Scrollable list of ALL text-generation models (zero cap, name-only rows, ordered best-first)
                 LazyColumn(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -950,9 +1070,12 @@ private fun ModelPickerDialog(
                             key = { it.id }
                         ) { model ->
                             val isSelected = ModelCatalog.normalizeModelId(model.id) == normalizedSelected
+                            val (usedCount, isLimitReached) = modelUsageFor(model.id, quotaState)
 
                             ModelOptionRow(
                                 title = model.id,
+                                usedCount = usedCount,
+                                isLimitReached = isLimitReached,
                                 isSelected = isSelected,
                                 onClick = { onSelectModel(model.id) }
                             )
@@ -967,6 +1090,8 @@ private fun ModelPickerDialog(
 @Composable
 private fun ModelOptionRow(
     title: String,
+    usedCount: Int,
+    isLimitReached: Boolean,
     isSelected: Boolean,
     onClick: () -> Unit
 ) {
@@ -991,13 +1116,35 @@ private fun ModelOptionRow(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterSm)
         ) {
-            Text(
-                text = title,
-                style = RephrazTextStyles.MonoMd,
-                color = titleColor,
-                softWrap = true,
-                modifier = Modifier.weight(1f)
-            )
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                Text(
+                    text = title.replace("-", "-\u200B"),
+                    style = RephrazTextStyles.MonoMd,
+                    color = titleColor,
+                    softWrap = true,
+                    modifier = Modifier.clearAndSetSemantics { text = AnnotatedString(title) }
+                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterSm)
+                ) {
+                    Text(
+                        text = "$usedCount used",
+                        style = RephrazTextStyles.LabelSm,
+                        color = RephrazColors.OnSurfaceMuted
+                    )
+                    if (isLimitReached) {
+                        Text(
+                            text = "Limit reached",
+                            style = RephrazTextStyles.LabelSm,
+                            color = RephrazColors.Warning
+                        )
+                    }
+                }
+            }
 
             if (isSelected) {
                 Icon(
@@ -1016,14 +1163,20 @@ private fun CustomTriggerSymbolDialog(
     currentPrefix: String,
     validate: (String) -> String?,
     onConfirm: (String) -> Unit,
+    onClearToDefault: () -> Unit,
     onDismiss: () -> Unit
 ) {
+    val isCurrentlyCustom = currentPrefix !in PRESET_TRIGGER_SYMBOLS
     var draft by remember {
-        mutableStateOf(if (currentPrefix in PRESET_TRIGGER_SYMBOLS) "" else currentPrefix)
+        mutableStateOf(if (isCurrentlyCustom) currentPrefix else "")
     }
     var errorText by remember { mutableStateOf<String?>(null) }
 
     fun submit() {
+        if (draft.trim().isEmpty()) {
+            onClearToDefault()
+            return
+        }
         val err = validate(draft)
         if (err != null) {
             errorText = err
@@ -1077,7 +1230,7 @@ private fun CustomTriggerSymbolDialog(
                     },
                     label = "Symbol",
                     placeholder = "@",
-                    helperText = "Use 1–2 symbols like @, ~, #, or :: (no letters, numbers, or spaces).",
+                    helperText = "Use 1 or 2 symbols like @, ~, /, or :: (no letters, numbers, or spaces). Leave empty to reset.",
                     errorText = errorText,
                     monospace = true,
                     singleLine = true,
@@ -1094,10 +1247,17 @@ private fun CustomTriggerSymbolDialog(
                         Alignment.End
                     )
                 ) {
-                    RephrazSecondaryButton(
-                        text = "Cancel",
-                        onClick = onDismiss
-                    )
+                    if (isCurrentlyCustom) {
+                        RephrazSecondaryButton(
+                            text = "Clear",
+                            onClick = onClearToDefault
+                        )
+                    } else {
+                        RephrazSecondaryButton(
+                            text = "Cancel",
+                            onClick = onDismiss
+                        )
+                    }
                     RephrazPrimaryButton(
                         text = "Save",
                         onClick = { submit() },
@@ -1113,7 +1273,7 @@ private fun CustomTriggerSymbolDialog(
 }
 
 @Composable
-private fun ClearHistoryConfirmDialog(
+private fun ClearHistoryAndUsageDialog(
     onConfirm: () -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -1137,12 +1297,12 @@ private fun ClearHistoryConfirmDialog(
                 verticalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterMd)
             ) {
                 Text(
-                    text = "Clear history?",
+                    text = "Clear history and usage?",
                     style = RephrazTextStyles.TitleMd,
                     color = RephrazColors.OnSurface
                 )
                 Text(
-                    text = "This removes all saved text replacements from this device. Your API keys and commands will not be affected.",
+                    text = "This deletes all history entries and resets every usage count to zero. This cannot be undone.",
                     style = RephrazTextStyles.BodyMd,
                     color = RephrazColors.OnSurfaceMuted
                 )
@@ -1158,7 +1318,7 @@ private fun ClearHistoryConfirmDialog(
                         onClick = onDismiss
                     )
                     RephrazDestructiveButton(
-                        text = "Clear History",
+                        text = "Clear everything",
                         onClick = onConfirm
                     )
                 }

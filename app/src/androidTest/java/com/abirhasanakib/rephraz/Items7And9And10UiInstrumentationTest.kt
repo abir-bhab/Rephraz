@@ -375,7 +375,7 @@ class Items7And9And10UiInstrumentationTest {
                 val modelObj = device.wait(Until.findObject(By.text(modelId)), UI_TIMEOUT_MS)
                 assertNotNull("Model name '$modelId' must be visible in Today's Limit card", modelObj)
 
-                val countText4 = "4 of $expectedDailyLimit requests used"
+                val countText4 = "4 of $expectedDailyLimit used today"
                 val countObj = device.wait(Until.findObject(By.text(countText4)), UI_TIMEOUT_MS)
                 assertNotNull("Live count '$countText4' must be visible in Today's Limit card", countObj)
 
@@ -427,7 +427,7 @@ class Items7And9And10UiInstrumentationTest {
                     container.engineStateRepository.refresh()
                 }
                 instrumentation.waitForIdleSync()
-                val countText5 = "5 of $expectedDailyLimit requests used"
+                val countText5 = "5 of $expectedDailyLimit used today"
                 var sawUpdatedCount = device.wait(Until.hasObject(By.text(countText5)), 4_000L)
                 if (!sawUpdatedCount) {
                     // Exercise real app-return ON_RESUME lifecycle refresh and clear UiAutomator node cache
@@ -436,7 +436,7 @@ class Items7And9And10UiInstrumentationTest {
                     instrumentation.waitForIdleSync()
                     sawUpdatedCount = device.wait(Until.hasObject(By.text(countText5)), UI_TIMEOUT_MS)
                 }
-                val actualCountText = device.findObject(By.textContains("requests used"))?.text
+                val actualCountText = device.findObject(By.textContains("used today"))?.text
                 assertTrue(
                     "Today's Limit card must update live to '$countText5' (actual='$actualCountText', tracker=${container.quotaTracker.getModelQuota(modelId).successCount})",
                     sawUpdatedCount

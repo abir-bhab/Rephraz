@@ -382,6 +382,103 @@ class AiProviderClient(
         }
     }
 
+    /**
+     * Honest result of validating a candidate API key before saving it.
+     */
+    sealed class KeyValidationOutcome {
+        data class Valid(val models: List<ModelDescriptor>) : KeyValidationOutcome()
+        data object InvalidKey : KeyValidationOutcome()
+        data object NoCredits : KeyValidationOutcome()
+        data object NoConnection : KeyValidationOutcome()
+        data class OtherError(val message: String) : KeyValidationOutcome()
+    }
+
+    /**
+     * Live-validate a candidate [apiKey] for [provider] BEFORE persisting it so bad keys are never
+     * saved as working. Distinguishes invalid key (401/403), valid key with no credits (402 / billing 429),
+     * and no connection / timeout cleanly.
+     */
+    suspend fun validateCandidateKey(
+        provider: Provider,
+        apiKey: String,
+        openAiBaseUrl: String = keyManager.getOpenAiBaseUrl()
+    ): KeyValidationOutcome = withContext(Dispatchers.IO) {
+        val cleanKey = apiKey.trim()
+        if (cleanKey.isEmpty()) return@withContext KeyValidationOutcome.InvalidKey
+
+        try {
+            val request = when (provider) {
+                Provider.GEMINI -> Request.Builder()
+                    .url(geminiModelsListUrl)
+                    .get()
+                    .header("x-goog-api-key", cleanKey)
+                    .build()
+                Provider.GROQ -> Request.Builder()
+                    .url(groqModelsListUrl)
+                    .get()
+                    .header("Authorization", "Bearer $cleanKey")
+                    .build()
+                Provider.OPENAI -> {
+                    val baseUrl = openAiBaseUrl.trimEnd('/')
+                    Request.Builder()
+                        .url("$baseUrl/models")
+                        .get()
+                        .header("Authorization", "Bearer $cleanKey")
+                        .build()
+                }
+            }
+
+            val response = httpClient.executeAsync(request)
+            response.use { resp ->
+                val body = resp.body?.string().orEmpty()
+                when {
+                    resp.code == 401 || resp.code == 403 -> {
+                        onDiagnostic?.invoke("KEY_CHECK_INVALID", "${provider.name} HTTP ${resp.code}")
+                        KeyValidationOutcome.InvalidKey
+                    }
+                    resp.code == 402 -> {
+                        onDiagnostic?.invoke("KEY_CHECK_NO_CREDITS", "${provider.name} HTTP 402")
+                        KeyValidationOutcome.NoCredits
+                    }
+                    resp.code == 429 -> {
+                        val lower = body.lowercase(Locale.US)
+                        val isCredits = "insufficient_quota" in lower ||
+                            "billing" in lower ||
+                            "credit" in lower ||
+                            "exceeded your current quota" in lower
+                        if (isCredits) {
+                            onDiagnostic?.invoke("KEY_CHECK_NO_CREDITS", "${provider.name} HTTP 429 credits")
+                            KeyValidationOutcome.NoCredits
+                        } else {
+                            // Rate-limited 429 on /models still proves auth passed
+                            KeyValidationOutcome.Valid(modelPreferences.getAvailableModels(provider, openAiBaseUrl))
+                        }
+                    }
+                    resp.isSuccessful -> {
+                        val parsed = when (provider) {
+                            Provider.GEMINI -> ModelCatalog.parseGoogleModelsResponse(body)
+                            Provider.GROQ, Provider.OPENAI -> ModelCatalog.parseOpenAiModelsResponse(body, provider)
+                        }
+                        onDiagnostic?.invoke("KEY_CHECK_OK", "${provider.name} count=${parsed.size}")
+                        KeyValidationOutcome.Valid(parsed)
+                    }
+                    else -> {
+                        onDiagnostic?.invoke("KEY_CHECK_ERR", "${provider.name} HTTP ${resp.code}")
+                        KeyValidationOutcome.OtherError("Could not verify key right now. Try again.")
+                    }
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: IOException) {
+            onDiagnostic?.invoke("KEY_CHECK_OFFLINE", "${provider.name} ${e.javaClass.simpleName}")
+            KeyValidationOutcome.NoConnection
+        } catch (e: Exception) {
+            onDiagnostic?.invoke("KEY_CHECK_ERR", "${provider.name} ${e.javaClass.simpleName}")
+            KeyValidationOutcome.NoConnection
+        }
+    }
+
     // ──────────────────────────────────────────────
     // Public API: Text Transformation
     // ──────────────────────────────────────────────

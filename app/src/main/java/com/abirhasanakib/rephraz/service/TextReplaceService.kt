@@ -140,6 +140,7 @@ class TextReplaceService : AccessibilityService() {
 
     private var activeToast: Toast? = null
     private var indicatorOverlay: ReplacingIndicatorOverlay? = null
+    private var errorOverlay: CommandErrorOverlay? = null
 
     @Volatile
     private var activeIndicatorPackage: String? = null
@@ -152,6 +153,19 @@ class TextReplaceService : AccessibilityService() {
 
     @VisibleForTesting
     fun isIndicatorShowingForTesting(): Boolean = indicatorOverlay?.isShowing == true
+
+    @VisibleForTesting
+    fun isErrorOverlayShowingForTesting(): Boolean = errorOverlay?.isShowing == true
+
+    @VisibleForTesting
+    fun showErrorOverlayForTesting(message: String) {
+        ensureErrorOverlay().show(message)
+    }
+
+    @VisibleForTesting
+    fun hideErrorOverlayForTesting() {
+        errorOverlay?.hide()
+    }
 
     @VisibleForTesting
     fun getIndicatorPlacementForTesting(): ReplacingIndicatorPositioner.Placement? =
@@ -170,6 +184,10 @@ class TextReplaceService : AccessibilityService() {
                 }
             }
         ).also { indicatorOverlay = it }
+    }
+
+    private fun ensureErrorOverlay(): CommandErrorOverlay {
+        return errorOverlay ?: CommandErrorOverlay(serviceContext = this).also { errorOverlay = it }
     }
 
     private fun isShowFixingIndicatorEnabled(): Boolean = runCatching {
@@ -196,6 +214,7 @@ class TextReplaceService : AccessibilityService() {
         }
         registerCopyResultReceiver()
         indicatorOverlay?.hide()
+        errorOverlay?.hide()
         activeIndicatorPackage = null
         coordinator.resetTransientState("onServiceConnected")
         lastLoggedTraceKey = ""
@@ -327,6 +346,7 @@ class TextReplaceService : AccessibilityService() {
     override fun onInterrupt() {
         Log.w(TAG, "TextReplaceService interrupted")
         indicatorOverlay?.hide()
+        errorOverlay?.hide()
         activeIndicatorPackage = null
         if (::coordinator.isInitialized) {
             coordinator.resetTransientState("onInterrupt")
@@ -339,6 +359,7 @@ class TextReplaceService : AccessibilityService() {
         prefixObserverJob?.cancel()
         prefixObserverJob = null
         indicatorOverlay?.hide()
+        errorOverlay?.hide()
         activeIndicatorPackage = null
         if (::coordinator.isInitialized) {
             coordinator.resetTransientState("onUnbind")
@@ -357,6 +378,8 @@ class TextReplaceService : AccessibilityService() {
         prefixObserverJob = null
         indicatorOverlay?.hide()
         indicatorOverlay = null
+        errorOverlay?.hide()
+        errorOverlay = null
         activeIndicatorPackage = null
         unregisterCopyResultReceiver()
         if (::coordinator.isInitialized) {
@@ -718,6 +741,13 @@ class TextReplaceService : AccessibilityService() {
 
         override fun showToast(message: String, longDuration: Boolean) {
             showToastOnMain(message, longDuration)
+        }
+
+        override fun showError(message: String) {
+            ensureErrorOverlay().show(
+                message = message,
+                onFallback = { showToastOnMain(message, longDuration = true) }
+            )
         }
 
         override fun surfaceFailedWriteResult(resultText: String, copiedToClipboard: Boolean) {

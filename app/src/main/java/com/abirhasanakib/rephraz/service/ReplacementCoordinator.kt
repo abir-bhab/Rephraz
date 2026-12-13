@@ -54,6 +54,14 @@ interface TextFieldPort {
     fun showToast(message: String, longDuration: Boolean = false)
 
     /**
+     * Show an inline command error card over the active app (Screen 28).
+     * Defaults to [showToast] so existing test ports require no changes.
+     */
+    fun showError(message: String) {
+        showToast(message, longDuration = true)
+    }
+
+    /**
      * Surface a computed replacement result visibly to the user when writing directly into the
      * target field failed even after retry (Item 4), so results are never silently dropped.
      */
@@ -606,7 +614,7 @@ class ReplacementCoordinator(
             if (client == null) {
                 setCooldown(sourceText)
                 ServiceDiagnostics.log("API_ERR", "$trigger AI client unavailable")
-                port.showToast(UserMessages.NO_API_KEY, longDuration = true)
+                port.showError(UserMessages.NO_API_KEY)
                 return@launch
             }
 
@@ -621,7 +629,7 @@ class ReplacementCoordinator(
                     if (newText.isEmpty()) {
                         setCooldown(sourceText)
                         ServiceDiagnostics.log("API_ERR", "$trigger ${elapsedMs}ms: empty AI response")
-                        port.showToast(UserMessages.EMPTY_RESPONSE, longDuration = true)
+                        port.showError(UserMessages.EMPTY_RESPONSE)
                         return@launch
                     }
 
@@ -737,13 +745,13 @@ class ReplacementCoordinator(
                             "$trigger ${elapsedMs}ms (code=${result.code}$modelPart): ${sanitizeDiagnosticDetail(result.message)}"
                         )
                     }
-                    port.showToast(UserMessages.forError(result, zoneIdProvider()), longDuration = true)
+                    port.showError(UserMessages.forError(result, zoneIdProvider()))
                 }
 
                 is AiResult.NoKeysConfigured -> {
                     setCooldown(sourceText)
                     ServiceDiagnostics.log("API_NO_KEYS", trigger)
-                    port.showToast(UserMessages.NO_API_KEY, longDuration = true)
+                    port.showError(UserMessages.NO_API_KEY)
                 }
             }
         } catch (e: TimeoutCancellationException) {
@@ -751,7 +759,7 @@ class ReplacementCoordinator(
             setCooldown(sourceText)
             runCatching { clientProvider()?.resetClient("service_timeout_${aiTimeoutMs}ms") }
             ServiceDiagnostics.log("API_TIMEOUT", "$trigger ${elapsedMs}ms (service limit ${aiTimeoutMs}ms)")
-            port.showToast(UserMessages.REQUEST_TIMED_OUT, longDuration = true)
+            port.showError(UserMessages.REQUEST_TIMED_OUT)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -759,7 +767,7 @@ class ReplacementCoordinator(
             setCooldown(sourceText)
             runCatching { clientProvider()?.resetClient("exec_err_${e.javaClass.simpleName}") }
             ServiceDiagnostics.log("EXEC_ERR", "$trigger ${elapsedMs}ms: ${e.javaClass.simpleName}: ${e.message}")
-            port.showToast(UserMessages.UNEXPECTED, longDuration = true)
+            port.showError(UserMessages.UNEXPECTED)
         } finally {
             runCatching { port.onAiReplacementFinished() }
             if (activeRequestId == requestId) {

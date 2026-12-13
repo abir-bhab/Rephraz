@@ -16,6 +16,7 @@ sealed class NavRoutes(val route: String) {
     data object Onboarding : NavRoutes("onboarding")
     data object OnboardingStep2 : NavRoutes("onboarding_step2")
     data object History : NavRoutes("history")
+    data object SetupPermissions : NavRoutes("setup_permissions")
 
     data object AddSnippet : NavRoutes("add_snippet?snippetId={snippetId}") {
         const val ARG_SNIPPET_ID = "snippetId"

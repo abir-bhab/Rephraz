@@ -37,6 +37,7 @@ import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.Key
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Error
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
@@ -685,7 +686,7 @@ fun RephrazSearchField(
         } else {
             null
         },
-        shape = CircleShape,
+        shape = RoundedCornerShape(RephrazRadius.Md),
         colors = OutlinedTextFieldDefaults.colors(
             focusedContainerColor = RephrazColors.SurfaceCard,
             unfocusedContainerColor = RephrazColors.SurfaceCard,
@@ -935,6 +936,131 @@ fun RephrazEmptyState(
 }
 
 /**
+ * Amber attention pill button (`#E8B86D` fill, `#2E1500` text), reserved strictly for attention
+ * actions such as Setup Incomplete on Home Screen 30.
+ */
+@Composable
+fun RephrazAmberButton(
+    text: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    contentPadding: PaddingValues = PaddingValues(horizontal = RephrazSpacing.GutterLg, vertical = RephrazSpacing.GutterSm)
+) {
+    Surface(
+        onClick = onClick,
+        modifier = modifier,
+        enabled = enabled,
+        shape = CircleShape,
+        color = if (enabled) RephrazColors.Warning else RephrazColors.Warning.copy(alpha = 0.45f),
+        contentColor = RephrazColors.OnWarning,
+        shadowElevation = 0.dp,
+        tonalElevation = 0.dp
+    ) {
+        Box(
+            modifier = Modifier.padding(contentPadding),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = text,
+                style = RephrazTextStyles.LabelMd,
+                color = RephrazColors.OnWarning,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+/**
+ * Inline delete Undo bar (`#1F1F26` fill, 1dp `#26262D` border, mint Undo action) matching Screen 27.
+ */
+@Composable
+fun RephrazUndoBar(
+    message: String,
+    onUndo: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        modifier = modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(RephrazRadius.Card),
+        color = RephrazColors.SurfaceElevated,
+        contentColor = RephrazColors.OnSurface,
+        border = BorderStroke(1.dp, RephrazColors.BorderSubtle),
+        shadowElevation = 0.dp,
+        tonalElevation = 0.dp
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = RephrazSpacing.GutterLg, vertical = RephrazSpacing.GutterMd),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(
+                text = message,
+                style = RephrazTextStyles.BodyMd,
+                color = RephrazColors.OnSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            Spacer(modifier = Modifier.width(RephrazSpacing.GutterMd))
+            Text(
+                text = "Undo",
+                style = RephrazTextStyles.LabelMd,
+                color = RephrazColors.Mint,
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .clickable(onClick = onUndo)
+                    .padding(horizontal = RephrazSpacing.GutterXs, vertical = 2.dp)
+            )
+        }
+    }
+}
+
+/**
+ * Floating Command Error card matching Screen 28 (`#17171C` card, 1dp `#E88A8A` at 50% border,
+ * soft-red error icon and copy, no Apply/Cancel buttons).
+ */
+@Composable
+fun CommandErrorCard(
+    message: String,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        modifier = modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(RephrazRadius.Card),
+        color = RephrazColors.SurfaceCard,
+        contentColor = RephrazColors.Danger,
+        border = BorderStroke(1.dp, RephrazColors.Danger.copy(alpha = 0.5f)),
+        shadowElevation = 0.dp,
+        tonalElevation = 0.dp
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp, vertical = RephrazSpacing.GutterMd),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterMd)
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Error,
+                contentDescription = null,
+                tint = RephrazColors.Danger,
+                modifier = Modifier.size(20.dp)
+            )
+            Text(
+                text = message,
+                style = RephrazTextStyles.BodyMd,
+                color = RephrazColors.Danger,
+                modifier = Modifier.weight(1f)
+            )
+        }
+    }
+}
+
+/**
  * Fixed 4-tab Calm Dark bottom navigation bar (`Home`, `Commands`, `Keys`, `Settings`).
  * Flat `#0B0B0E` surface with `1dp #26262D` top hairline and `#8FE3C0` active tint.
  */
@@ -959,7 +1085,8 @@ fun RephrazBottomBar(
             verticalAlignment = Alignment.CenterVertically
         ) {
             RephrazBottomTab.entries.forEach { tab ->
-                val isSelected = currentRoute == tab.route
+                val isSelected = currentRoute == tab.route ||
+                    (currentRoute == "history" && tab == RephrazBottomTab.HOME)
                 val tint by animateColorAsState(
                     targetValue = if (isSelected) RephrazColors.Mint else RephrazColors.OnSurfaceMuted,
                     animationSpec = tween(durationMillis = RephrazMotion.StateChangeMs),
