@@ -37,7 +37,7 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
 
     companion object {
         const val APP_NAME = "Rephraz"
-        const val VERSION_LABEL = "Version 1.0"
+        const val VERSION_LABEL = "Rephraz 1.0"
         const val LEGAL_ATTRIBUTION = "Made to rephrase your words • by Abir Hasan Akib"
         const val GITHUB_RELEASES_URL = "https://github.com/abir-bhab/TextFix/releases"
     }
@@ -227,8 +227,26 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
         return if (ModelPreferences.sanitizeTriggerPrefix(raw) != null) {
             null
         } else {
-            "Use 1–2 symbol characters (no letters, numbers, or spaces)"
+            "Use 1 or 2 symbol characters (no letters, numbers, or spaces)"
         }
+    }
+
+    /**
+     * Returns `(usedToday, isLimitReached)` for [modelId] from the live [QuotaTracker] map.
+     * Used by the Choose Model picker (13 Dec 2026 update).
+     */
+    fun modelUsageFor(
+        modelId: String,
+        quotas: Map<String, ModelQuotaInfo> = quotaState.value
+    ): Pair<Int, Boolean> {
+        val normalized = ModelCatalog.normalizeModelId(modelId)
+        val info = quotas[normalized] ?: quotas[modelId]
+        val used = if (info != null) maxOf(info.successCount, info.todayCount) else 0
+        val limitReached = info != null && (
+            info.isExhausted ||
+                (info.dailyLimit != null && info.dailyLimit > 0 && used >= info.dailyLimit)
+            )
+        return used to limitReached
     }
 
     fun setTriggerPrefix(newPrefix: String): Boolean {
@@ -276,6 +294,11 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
     fun clearHistory() {
         container.engineStateRepository.clearHistory()
         _toastMessage.value = "History cleared"
+    }
+
+    fun clearHistoryAndUsage() {
+        container.engineStateRepository.clearHistoryAndUsage()
+        _toastMessage.value = "History and usage cleared"
     }
 
     // ── Diagnostics (Item 5) ──

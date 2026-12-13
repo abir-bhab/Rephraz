@@ -3,6 +3,7 @@ package com.abirhasanakib.rephraz.ui.screen
 
 import android.content.ClipData
 import android.content.ClipboardManager
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -12,18 +13,9 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.ChatBubbleOutline
-import androidx.compose.material.icons.outlined.EditNote
-import androidx.compose.material.icons.outlined.MailOutline
-import androidx.compose.material.icons.rounded.Check
-import androidx.compose.material.icons.rounded.ContentCopy
-import androidx.compose.material.icons.rounded.Schedule
-import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -36,18 +28,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontStyle
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
@@ -57,25 +45,22 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.abirhasanakib.rephraz.engine.ReplacementHistoryEntry
 import com.abirhasanakib.rephraz.ui.components.RephrazCard
 import com.abirhasanakib.rephraz.ui.components.RephrazDivider
-import com.abirhasanakib.rephraz.ui.components.RephrazEmptyState
 import com.abirhasanakib.rephraz.ui.components.RephrazScreenHeader
-import com.abirhasanakib.rephraz.ui.components.RephrazSecondaryButton
 import com.abirhasanakib.rephraz.ui.theme.RephrazColors
 import com.abirhasanakib.rephraz.ui.theme.RephrazSpacing
 import com.abirhasanakib.rephraz.ui.theme.RephrazTextStyles
-import com.abirhasanakib.rephraz.ui.theme.SourceCodeProFontFamily
 import com.abirhasanakib.rephraz.ui.viewmodel.HistoryViewModel
 import kotlinx.coroutines.delay
 
 /**
- * Calm Dark History timeline screen (contextual route, no bottom bar).
+ * Calm Dark History timeline screen matching final HTML Screens 20 (List) and 21 (Empty).
  *
- * - Header: Back button + "History" title only (no Undo/Redo buttons).
- * - Entry badges (D1): `?cmd · Speed` when `entry.speedMode != null`, or `?cmd` only when null.
- * - Entry body (Item 11): Shows a ~2.6-line preview of "Original" and "Result" by default
- *   (ending early on line 3 with "..." when longer). Tapping a card expands it in place to full
- *   text; tapping again collapses it. Copy buttons always copy the FULL stored text in both states.
- * - Empty state: Centered card with schedule icon and calm copy (no extra buttons).
+ * - Header: Back button + "History" title. Bottom nav stays visible with Home active.
+ * - Empty state (Screen 21): Centered muted text directly on #0B0B0E (no card, no icon).
+ * - List cards (Screen 20): Mint trigger chip left + "$appDisplayName · $relativeTime" muted right,
+ *   Original + Copy (muted) + ~2.6-line preview (or italic "Original not saved"), divider,
+ *   Result (mint) + Copy (mint) + ~2.6-line preview. Tapping a card expands/collapses full text;
+ *   Copy always copies the full stored text.
  */
 @Composable
 fun HistoryScreen(
@@ -118,9 +103,9 @@ fun HistoryScreen(
                 .fillMaxSize()
                 .padding(
                     horizontal = RephrazSpacing.PageMargin,
-                    vertical = RephrazSpacing.GutterXl
+                    vertical = RephrazSpacing.GutterLg
                 ),
-            verticalArrangement = Arrangement.spacedBy(RephrazSpacing.SectionGap)
+            verticalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterLg)
         ) {
             RephrazScreenHeader(
                 title = "History",
@@ -130,12 +115,15 @@ fun HistoryScreen(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(1f),
+                    .weight(1f)
+                    .padding(horizontal = RephrazSpacing.GutterLg),
                 contentAlignment = Alignment.Center
             ) {
-                RephrazEmptyState(
-                    message = "Nothing here yet — the texts you fix will live here.",
-                    icon = Icons.Rounded.Schedule
+                Text(
+                    text = "No history yet. Your fixes will appear here.",
+                    style = RephrazTextStyles.BodyMd,
+                    color = RephrazColors.OnSurfaceMuted,
+                    textAlign = TextAlign.Center
                 )
             }
         }
@@ -143,13 +131,15 @@ fun HistoryScreen(
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(
-                horizontal = RephrazSpacing.PageMargin,
-                vertical = RephrazSpacing.GutterXl
+                start = RephrazSpacing.PageMargin,
+                end = RephrazSpacing.PageMargin,
+                top = RephrazSpacing.GutterLg,
+                bottom = 24.dp
             ),
-            verticalArrangement = Arrangement.spacedBy(RephrazSpacing.CardGap)
+            verticalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterMd)
         ) {
             item(key = "history_header") {
-                Box(modifier = Modifier.padding(bottom = RephrazSpacing.GutterMd)) {
+                Box(modifier = Modifier.padding(bottom = RephrazSpacing.GutterXs)) {
                     RephrazScreenHeader(
                         title = "History",
                         onBack = onNavigateBack
@@ -217,85 +207,70 @@ private fun HistoryEntryCard(
     onCopyResult: () -> Unit
 ) {
     RephrazCard(
-        verticalSpacing = RephrazSpacing.GutterMd,
+        verticalSpacing = RephrazSpacing.GutterSm,
         onClick = onToggleExpand
     ) {
-        // Card header: App icon + name/time on left, D1 trigger/speed pill badge on right
+        // Header row: mint trigger pill left, "$appDisplayName · $relativeTime" muted right
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterSm)
+            horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            Row(
-                modifier = Modifier.weight(1f),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterSm)
+            Surface(
+                shape = CircleShape,
+                color = RephrazColors.MintContainer,
+                contentColor = RephrazColors.OnMintContainer,
+                shadowElevation = 0.dp,
+                tonalElevation = 0.dp
             ) {
-                Surface(
-                    modifier = Modifier.size(32.dp),
-                    shape = CircleShape,
-                    color = RephrazColors.SurfaceElevated,
-                    contentColor = RephrazColors.OnSurfaceMuted,
-                    shadowElevation = 0.dp,
-                    tonalElevation = 0.dp
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                            imageVector = iconForPackage(entry.packageName),
-                            contentDescription = null,
-                            tint = RephrazColors.OnSurfaceMuted,
-                            modifier = Modifier.size(18.dp)
-                        )
-                    }
-                }
-
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = appDisplayName,
-                        style = RephrazTextStyles.TitleSm,
-                        color = RephrazColors.OnSurface,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        text = relativeTime,
-                        style = RephrazTextStyles.BodySm,
-                        color = RephrazColors.OnSurfaceMuted,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
+                Text(
+                    text = entry.trigger,
+                    style = RephrazTextStyles.MonoSm,
+                    color = RephrazColors.OnMintContainer,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 2.dp)
+                )
             }
 
-            // D1 meta pill: `?cmd · Speed` when speedMode != null, `?cmd` only when null
-            HistoryCommandBadge(entry = entry)
+            Text(
+                text = "$appDisplayName · $relativeTime",
+                style = RephrazTextStyles.BodySm,
+                color = RephrazColors.OnSurfaceMuted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
         }
 
-        RephrazDivider()
-
-        // Original (text before transformation)
+        // Original section
         HistoryTextSection(
             label = "Original",
+            labelColor = RephrazColors.OnSurfaceMuted,
+            copyColor = RephrazColors.OnSurfaceMuted,
             text = entry.originalPreview,
+            textStyle = RephrazTextStyles.BodySm,
+            textColor = RephrazColors.OnSurfaceMuted,
             emptyPlaceholder = "Original not saved",
             copyContentDescription = "Copy original",
             isExpanded = isExpanded,
             isCopied = isOriginalCopied,
-            isPrimaryText = false,
             onCopy = onCopyOriginal
         )
 
         RephrazDivider()
 
-        // Result (text after transformation)
+        // Result section
         HistoryTextSection(
             label = "Result",
+            labelColor = RephrazColors.Mint,
+            copyColor = RephrazColors.Mint,
             text = entry.resultPreview,
+            textStyle = RephrazTextStyles.BodyMd,
+            textColor = RephrazColors.OnSurface,
             emptyPlaceholder = "Cleared",
             copyContentDescription = "Copy result",
             isExpanded = isExpanded,
             isCopied = isResultCopied,
-            isPrimaryText = true,
             onCopy = onCopyResult
         )
     }
@@ -304,19 +279,21 @@ private fun HistoryEntryCard(
 @Composable
 private fun HistoryTextSection(
     label: String,
+    labelColor: androidx.compose.ui.graphics.Color,
+    copyColor: androidx.compose.ui.graphics.Color,
     text: String,
+    textStyle: TextStyle,
+    textColor: androidx.compose.ui.graphics.Color,
     emptyPlaceholder: String,
     copyContentDescription: String,
     isExpanded: Boolean,
     isCopied: Boolean,
-    isPrimaryText: Boolean,
     onCopy: () -> Unit
 ) {
     val hasText = text.isNotEmpty()
-    val textStyle = if (isPrimaryText) RephrazTextStyles.BodyLg else RephrazTextStyles.BodyMd
     Column(
         modifier = Modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterXs)
+        verticalArrangement = Arrangement.spacedBy(2.dp)
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -326,18 +303,17 @@ private fun HistoryTextSection(
             Text(
                 text = label,
                 style = RephrazTextStyles.LabelSm,
-                color = RephrazColors.OnSurfaceMuted
+                color = labelColor
             )
             if (hasText) {
-                RephrazSecondaryButton(
+                Text(
                     text = if (isCopied) "Copied" else "Copy",
-                    onClick = onCopy,
-                    leadingIcon = if (isCopied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
-                    mintStyle = isCopied,
-                    contentPadding = PaddingValues(horizontal = RephrazSpacing.GutterMd, vertical = 6.dp),
-                    modifier = Modifier.semantics {
-                        contentDescription = copyContentDescription
-                    }
+                    style = RephrazTextStyles.LabelSm,
+                    color = if (isCopied) RephrazColors.Mint else copyColor,
+                    modifier = Modifier
+                        .semantics { contentDescription = copyContentDescription }
+                        .clickable(onClick = onCopy)
+                        .padding(horizontal = 4.dp, vertical = 2.dp)
                 )
             }
         }
@@ -346,12 +322,13 @@ private fun HistoryTextSection(
                 Text(
                     text = text,
                     style = textStyle,
-                    color = RephrazColors.OnSurface
+                    color = textColor
                 )
             } else {
                 HistoryPreviewText(
                     text = text,
-                    style = textStyle
+                    style = textStyle,
+                    color = textColor
                 )
             }
         } else {
@@ -367,7 +344,8 @@ private fun HistoryTextSection(
 @Composable
 private fun HistoryPreviewText(
     text: String,
-    style: TextStyle
+    style: TextStyle,
+    color: androidx.compose.ui.graphics.Color
 ) {
     val textMeasurer = rememberTextMeasurer()
     BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
@@ -387,7 +365,7 @@ private fun HistoryPreviewText(
         Text(
             text = displayText,
             style = style,
-            color = RephrazColors.OnSurface,
+            color = color,
             maxLines = 3,
             overflow = TextOverflow.Ellipsis
         )
@@ -437,7 +415,6 @@ private fun computeHistoryPreviewText(
         line3Start = line3Start
     )
 
-    // Verify visually that the candidate stays <= 3 lines and ends early on line 3.
     repeat(16) {
         val measured = textMeasurer.measure(
             text = candidate,
@@ -464,61 +441,4 @@ private fun computeHistoryPreviewText(
         candidate = "$prefix${HistoryPreviewFormatter.PREVIEW_ELLIPSIS}"
     }
     return candidate
-}
-
-@Composable
-private fun HistoryCommandBadge(entry: ReplacementHistoryEntry) {
-    val speed = entry.speedMode
-    Surface(
-        shape = CircleShape,
-        color = RephrazColors.MintContainer,
-        contentColor = RephrazColors.OnMintContainer,
-        shadowElevation = 0.dp,
-        tonalElevation = 0.dp
-    ) {
-        Text(
-            text = buildAnnotatedString {
-                withStyle(
-                    SpanStyle(
-                        fontFamily = SourceCodeProFontFamily,
-                        fontWeight = FontWeight.Medium
-                    )
-                ) {
-                    append(entry.trigger)
-                }
-                if (speed != null) {
-                    append(" · ")
-                    append(speed.displayName)
-                }
-            },
-            style = RephrazTextStyles.LabelSm,
-            color = RephrazColors.OnMintContainer,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.padding(horizontal = RephrazSpacing.GutterMd, vertical = RephrazSpacing.GutterXs)
-        )
-    }
-}
-
-private fun iconForPackage(packageName: String): ImageVector {
-    val lower = packageName.lowercase()
-    return when {
-        "whatsapp" in lower ||
-            "telegram" in lower ||
-            "messaging" in lower ||
-            "mms" in lower ||
-            "sms" in lower ||
-            "slack" in lower ||
-            "discord" in lower ||
-            "messenger" in lower ||
-            "orca" in lower ||
-            "signal" in lower -> Icons.Outlined.ChatBubbleOutline
-
-        "gmail" in lower ||
-            "mail" in lower ||
-            "outlook" in lower ||
-            "gm" == lower.substringAfterLast('.') -> Icons.Outlined.MailOutline
-
-        else -> Icons.Outlined.EditNote
-    }
 }

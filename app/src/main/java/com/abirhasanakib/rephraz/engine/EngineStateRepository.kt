@@ -14,7 +14,10 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.time.Instant
 import java.time.LocalDate
+import java.time.YearMonth
 import java.time.ZoneId
+import java.time.format.TextStyle
+import java.util.Locale
 
 /**
  * Validation status of the active provider's API key (P6).
@@ -64,6 +67,17 @@ data class SystemsCheckState(
 )
 
 /**
+ * Daily replacement count for the Home 7-day usage bar chart.
+ */
+data class DailyUsagePoint(
+    val dateIso: String,
+    val shortDay: String,
+    val fullDay: String,
+    val count: Int,
+    val isToday: Boolean
+)
+
+/**
  * Single immutable engine state snapshot consumed by the UI.
  */
 data class EngineStateSnapshot(
@@ -89,6 +103,11 @@ data class EngineStateSnapshot(
     ),
     val historyEntries: List<ReplacementHistoryEntry> = emptyList(),
     val weeklyCommandUsageCounts: Map<String, Int> = emptyMap(),
+    val commandUsageCounts: Map<String, Int> = emptyMap(),
+    val dailyUsagePoints: List<DailyUsagePoint> = emptyList(),
+    val monthlyUsageTotal: Int = 0,
+    val topCommandTrigger: String? = null,
+    val busiestDayLabel: String? = null,
     val triggerPrefix: String = ModelPreferences.DEFAULT_TRIGGER_PREFIX,
     val saveHistoryEnabled: Boolean = true
 )
@@ -97,7 +116,8 @@ data class EngineStateSnapshot(
  * Central state coordinator exposing [EngineStateSnapshot] as a single reactive [StateFlow].
  *
  * Persists history entries (bounded to 10), last successful replacement, rolling 7-day
- * per-command usage counts, save-history opt-out flag, and per-provider key validation state.
+ * per-command usage counts, monthly usage total, cumulative per-command counts, save-history
+ * opt-out flag, and per-provider key validation state.
  * Synchronizes [ServiceDiagnostics] provider summary.
  */
 class EngineStateRepository private constructor(
@@ -132,6 +152,9 @@ class EngineStateRepository private constructor(
         private const val PREFS_NAME = "rephraz_engine_state"
         private const val KEY_HISTORY_JSON = "history_entries"
         private const val KEY_WEEKLY_USAGE_JSON = "weekly_usage_buckets"
+        private const val KEY_MONTHLY_USAGE_YM = "monthly_usage_ym"
+        private const val KEY_MONTHLY_USAGE_TOTAL = "monthly_usage_total"
+        private const val KEY_COMMAND_TOTALS_JSON = "command_usage_totals"
         private const val KEY_LAST_REPLACEMENT_JSON = "last_replacement"
         private const val KEY_SAVE_HISTORY_ENABLED = "save_history_enabled"
         private const val KEY_KEY_STATUS_PREFIX = "key_status_"
@@ -276,6 +299,10 @@ class EngineStateRepository private constructor(
     private val history = ArrayDeque<ReplacementHistoryEntry>()
     // dateString (YYYY-MM-DD) -> (normalizedTrigger -> count)
     private val dailyCommandBuckets = mutableMapOf<String, MutableMap<String, Int>>()
+    private var trackedMonthYm: String = ""
+    private var monthlyUsageCount: Int = 0
+    // normalizedTrigger -> cumulative usage count (reset on clearHistoryAndUsage)
+    private val cumulativeCommandCounts = mutableMapOf<String, Int>()
 
     private val _state = MutableStateFlow(EngineStateSnapshot())
     val state: StateFlow<EngineStateSnapshot> = _state.asStateFlow()
@@ -416,10 +443,21 @@ class EngineStateRepository private constructor(
                 }
             }
 
-            val todayKey = localDateFor(now).toString()
+            val todayDate = localDateFor(now)
+            val todayKey = todayDate.toString()
             val bucket = dailyCommandBuckets.getOrPut(todayKey) { mutableMapOf() }
             bucket[normTrigger] = (bucket[normTrigger] ?: 0) + 1
             pruneOldBucketsLocked(now)
+
+            val currentYm = YearMonth.from(todayDate).toString()
+            if (trackedMonthYm != currentYm) {
+                trackedMonthYm = currentYm
+                monthlyUsageCount = 0
+            }
+            monthlyUsageCount += 1
+            if (normTrigger.isNotEmpty()) {
+                cumulativeCommandCounts[normTrigger] = (cumulativeCommandCounts[normTrigger] ?: 0) + 1
+            }
 
             saveReplacementStateLocked()
             _state.value = buildSnapshotLocked()
@@ -429,6 +467,55 @@ class EngineStateRepository private constructor(
     fun clearHistory() {
         synchronized(lock) {
             history.clear()
+            saveReplacementStateLocked()
+            _state.value = buildSnapshotLocked()
+        }
+    }
+
+    /**
+     * Clear all history entries AND reset every usage counter (monthly total, weekly bars,
+     * per-command used counts, last replacement, and today's model quota counts) to zero.
+     */
+    fun clearHistoryAndUsage() {
+        synchronized(lock) {
+            history.clear()
+            lastReplacement = null
+            dailyCommandBuckets.clear()
+            trackedMonthYm = YearMonth.from(localDateFor(clockMs())).toString()
+            monthlyUsageCount = 0
+            cumulativeCommandCounts.clear()
+            quotaTracker.clearAll()
+            saveReplacementStateLocked()
+            _state.value = buildSnapshotLocked()
+        }
+    }
+
+    /**
+     * Record synthetic daily usage counts for deterministic instrumentation screenshot testing.
+     */
+    fun seedUsageForTesting(
+        dailyCountsEndingToday: List<Int>,
+        monthlyTotal: Int,
+        commandCounts: Map<String, Int>
+    ) {
+        synchronized(lock) {
+            val now = clockMs()
+            val today = localDateFor(now)
+            dailyCommandBuckets.clear()
+            val days = dailyCountsEndingToday.takeLast(WEEKLY_WINDOW_DAYS.toInt())
+            val startOffset = (days.size - 1).coerceAtLeast(0)
+            days.forEachIndexed { idx, count ->
+                val date = today.minusDays((startOffset - idx).toLong())
+                if (count > 0) {
+                    dailyCommandBuckets[date.toString()] = mutableMapOf("?fix" to count)
+                }
+            }
+            trackedMonthYm = YearMonth.from(today).toString()
+            monthlyUsageCount = monthlyTotal.coerceAtLeast(0)
+            cumulativeCommandCounts.clear()
+            commandCounts.forEach { (k, v) ->
+                if (v > 0) cumulativeCommandCounts[normalizeTriggerKey(k)] = v
+            }
             saveReplacementStateLocked()
             _state.value = buildSnapshotLocked()
         }
@@ -474,6 +561,13 @@ class EngineStateRepository private constructor(
         val now = clockMs()
         pruneOldBucketsLocked(now)
 
+        val todayDate = localDateFor(now)
+        val currentYm = YearMonth.from(todayDate).toString()
+        if (trackedMonthYm.isNotEmpty() && trackedMonthYm != currentYm) {
+            trackedMonthYm = currentYm
+            monthlyUsageCount = 0
+        }
+
         val activeProvider = keyManager.getActiveProvider()
         val keyStatus = keyStatuses[activeProvider] ?: if (keyManager.hasKeys(activeProvider)) {
             KeyStatus.UNVERIFIED
@@ -486,6 +580,17 @@ class EngineStateRepository private constructor(
         val running = isServiceRunning || setupState.isAccessibilityRunning
         val quotas = quotaTracker.snapshot()
         val weeklyCounts = aggregateWeeklyCountsLocked(now)
+        val dailyPoints = buildDailyUsagePointsLocked(todayDate)
+        val effectiveCommandCounts = buildEffectiveCommandCountsLocked(weeklyCounts)
+        val effectiveMonthlyTotal = maxOf(monthlyUsageCount, dailyPoints.sumOf { it.count })
+        val topCommand = effectiveCommandCounts.entries
+            .filter { it.value > 0 && it.key.isNotBlank() }
+            .maxByOrNull { it.value }
+            ?.key
+        val busiestDay = dailyPoints
+            .filter { it.count > 0 }
+            .maxByOrNull { it.count }
+            ?.fullDay
 
         val openAiBaseUrl = keyManager.getOpenAiBaseUrl()
         val pinnedModel = modelPreferences.getPinnedModel(activeProvider)
@@ -518,9 +623,45 @@ class EngineStateRepository private constructor(
             setupState = setupState,
             historyEntries = history.toList(),
             weeklyCommandUsageCounts = weeklyCounts,
+            commandUsageCounts = effectiveCommandCounts,
+            dailyUsagePoints = dailyPoints,
+            monthlyUsageTotal = effectiveMonthlyTotal,
+            topCommandTrigger = topCommand,
+            busiestDayLabel = busiestDay,
             triggerPrefix = modelPreferences.getTriggerPrefix(),
             saveHistoryEnabled = saveHistoryEnabled
         )
+    }
+
+    private fun buildDailyUsagePointsLocked(today: LocalDate): List<DailyUsagePoint> {
+        val points = ArrayList<DailyUsagePoint>(WEEKLY_WINDOW_DAYS.toInt())
+        for (offset in (WEEKLY_WINDOW_DAYS - 1) downTo 0L) {
+            val date = today.minusDays(offset)
+            val dateStr = date.toString()
+            val count = dailyCommandBuckets[dateStr]?.values?.sum() ?: 0
+            points.add(
+                DailyUsagePoint(
+                    dateIso = dateStr,
+                    shortDay = date.dayOfWeek.getDisplayName(TextStyle.SHORT, Locale.US),
+                    fullDay = date.dayOfWeek.getDisplayName(TextStyle.FULL, Locale.US),
+                    count = count,
+                    isToday = offset == 0L
+                )
+            )
+        }
+        return points
+    }
+
+    private fun buildEffectiveCommandCountsLocked(weeklyCounts: Map<String, Int>): Map<String, Int> {
+        if (cumulativeCommandCounts.isEmpty()) return weeklyCounts
+        val merged = LinkedHashMap<String, Int>(cumulativeCommandCounts)
+        for ((trigger, count) in weeklyCounts) {
+            val current = merged[trigger] ?: 0
+            if (count > current) {
+                merged[trigger] = count
+            }
+        }
+        return merged
     }
 
     private fun localDateFor(epochMs: Long): LocalDate =
@@ -600,6 +741,11 @@ class EngineStateRepository private constructor(
                     })
                 }
             }
+            val cmdTotalsObj = JSONObject().apply {
+                for ((trigger, count) in cumulativeCommandCounts) {
+                    if (count > 0) put(trigger, count)
+                }
+            }
             val lastObj = lastReplacement?.let {
                 JSONObject().apply {
                     put("ts", it.timestampMs)
@@ -610,6 +756,9 @@ class EngineStateRepository private constructor(
             val editor = localPrefs.edit()
                 .putString(KEY_HISTORY_JSON, historyJson)
                 .putString(KEY_WEEKLY_USAGE_JSON, weeklyObj.toString())
+                .putString(KEY_MONTHLY_USAGE_YM, trackedMonthYm)
+                .putInt(KEY_MONTHLY_USAGE_TOTAL, monthlyUsageCount)
+                .putString(KEY_COMMAND_TOTALS_JSON, cmdTotalsObj.toString())
             if (lastObj != null) {
                 editor.putString(KEY_LAST_REPLACEMENT_JSON, lastObj.toString())
             } else {
@@ -724,6 +873,35 @@ class EngineStateRepository private constructor(
             }
         }.onFailure {
             logDiscard("malformed_weekly_usage err=${it.javaClass.simpleName}")
+        }
+
+        runCatching {
+            val savedYm = runCatching { localPrefs.getString(KEY_MONTHLY_USAGE_YM, "") }.getOrNull().orEmpty()
+            val savedTotal = runCatching { localPrefs.getInt(KEY_MONTHLY_USAGE_TOTAL, 0) }.getOrDefault(0)
+            if (savedYm.isNotBlank() && runCatching { YearMonth.parse(savedYm) }.isSuccess && savedTotal >= 0) {
+                trackedMonthYm = savedYm
+                monthlyUsageCount = savedTotal
+            }
+        }.onFailure {
+            logDiscard("malformed_monthly_usage err=${it.javaClass.simpleName}")
+        }
+
+        runCatching {
+            val raw = runCatching { localPrefs.getString(KEY_COMMAND_TOTALS_JSON, null) }
+                .onFailure { logDiscard("wrong_type key=$KEY_COMMAND_TOTALS_JSON err=${it.javaClass.simpleName}") }
+                .getOrNull() ?: return@runCatching
+            val root = JSONObject(raw)
+            val trigKeys = root.keys()
+            while (trigKeys.hasNext()) {
+                val trig = trigKeys.next()
+                val cleanTrig = trig.trim()
+                val cnt = SafeJson.optPositiveIntOrNull(root, trig)
+                if (cleanTrig.isNotEmpty() && !cleanTrig.equals("null", ignoreCase = true) && cnt != null) {
+                    cumulativeCommandCounts[cleanTrig] = cnt
+                }
+            }
+        }.onFailure {
+            logDiscard("malformed_command_totals err=${it.javaClass.simpleName}")
         }
 
         if (historyTrimmedOnLoad) {
