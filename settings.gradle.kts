@@ -20,5 +20,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "FixPop"
+rootProject.name = "Rephraz"
 include(":app")

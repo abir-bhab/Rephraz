@@ -1,41 +1,41 @@
 # proguard-rules.pro
 
 # Keep Room entities and DAOs
--keep class com.abirhasanakib.fixpop.data.local.entity.** { *; }
--keep class com.abirhasanakib.fixpop.data.local.dao.** { *; }
+-keep class com.abirhasanakib.rephraz.data.local.entity.** { *; }
+-keep class com.abirhasanakib.rephraz.data.local.dao.** { *; }
 
 # Keep enum names serialized to EncryptedSharedPreferences / looked up by name
--keepclassmembers enum com.abirhasanakib.fixpop.data.secure.KeyManager$Provider {
+-keepclassmembers enum com.abirhasanakib.rephraz.data.secure.KeyManager$Provider {
     public static **[] values();
     public static ** valueOf(java.lang.String);
     public static final <fields>;
 }
--keepclassmembers enum com.abirhasanakib.fixpop.data.network.AiCommand {
+-keepclassmembers enum com.abirhasanakib.rephraz.data.network.AiCommand {
     public static **[] values();
     public static ** valueOf(java.lang.String);
     public static final <fields>;
 }
--keepclassmembers enum com.abirhasanakib.fixpop.engine.SpeedMode {
+-keepclassmembers enum com.abirhasanakib.rephraz.engine.SpeedMode {
     public static **[] values();
     public static ** valueOf(java.lang.String);
     public static final <fields>;
 }
--keepclassmembers enum com.abirhasanakib.fixpop.engine.ModelClass {
+-keepclassmembers enum com.abirhasanakib.rephraz.engine.ModelClass {
     public static **[] values();
     public static ** valueOf(java.lang.String);
     public static final <fields>;
 }
--keepclassmembers enum com.abirhasanakib.fixpop.engine.ModelFamily {
+-keepclassmembers enum com.abirhasanakib.rephraz.engine.ModelFamily {
     public static **[] values();
     public static ** valueOf(java.lang.String);
     public static final <fields>;
 }
--keepclassmembers enum com.abirhasanakib.fixpop.engine.KeyStatus {
+-keepclassmembers enum com.abirhasanakib.rephraz.engine.KeyStatus {
     public static **[] values();
     public static ** valueOf(java.lang.String);
     public static final <fields>;
 }
--keepclassmembers enum com.abirhasanakib.fixpop.engine.ModelFailureKind {
+-keepclassmembers enum com.abirhasanakib.rephraz.engine.ModelFailureKind {
     public static **[] values();
     public static ** valueOf(java.lang.String);
     public static final <fields>;
