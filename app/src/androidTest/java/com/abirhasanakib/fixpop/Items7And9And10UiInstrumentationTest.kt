@@ -205,33 +205,57 @@ class Items7And9And10UiInstrumentationTest {
                     device.wait(Until.hasObject(By.text(thirdResult)), UI_TIMEOUT_MS)
                 )
 
-                // Scroll down until the bottom of the FIRST transformation entry (3rd card in newest-first order)
-                // is visible so the entire card — both Original and Result sections + Copy buttons — fits in view.
-                scrollUntilTextVisible(device, firstResult)
-                assertTrue("First entry Original text must be visible", device.hasObject(By.text(firstOriginal)))
-                assertTrue("First entry Result text must be visible", device.hasObject(By.text(firstResult)))
+                // Under Item 11, long entries start collapsed to a ~2.6-line preview ("..."),
+                // while Copy original & Copy result ALWAYS copy the full stored text.
+                val firstOriginalStart = "First original paragraph exceeding 180"
+                val firstResultStart = "First transformed result paragraph also"
+                scrollUntilTextContainsVisible(device, firstResultStart)
+                assertTrue(
+                    "First entry Original preview must be visible while collapsed",
+                    device.hasObject(By.textContains(firstOriginalStart))
+                )
+                assertTrue(
+                    "First entry Result preview must be visible while collapsed",
+                    device.hasObject(By.textContains(firstResultStart))
+                )
+                assertFalse(
+                    "First entry Original must start collapsed (not showing tail before tap)",
+                    device.hasObject(By.text(firstOriginal))
+                )
+                assertFalse(
+                    "First entry Result must start collapsed (not showing tail before tap)",
+                    device.hasObject(By.text(firstResult))
+                )
 
-                // Copy Original from the FIRST entry (bottom-most card in newest-first list)
+                // Copy Original from the FIRST entry while COLLAPSED — must copy FULL text
                 val copyOriginalButtons = device.findObjects(By.desc("Copy original"))
                 assertTrue("Expected Copy original button for first entry", copyOriginalButtons.isNotEmpty())
                 copyOriginalButtons.last().click()
                 Thread.sleep(300L)
                 assertEquals(
-                    "Copy original must yield the exact first original text",
+                    "Copy original while collapsed must yield the exact full first original text",
                     firstOriginal,
                     readClipboardText(scenario)
                 )
 
-                // Copy Result from the FIRST entry (bottom-most card in newest-first list)
+                // Copy Result from the FIRST entry while COLLAPSED — must copy FULL text
                 val copyResultButtons = device.findObjects(By.desc("Copy result"))
                 assertTrue("Expected Copy result button for first entry", copyResultButtons.isNotEmpty())
                 copyResultButtons.last().click()
                 Thread.sleep(300L)
                 assertEquals(
-                    "Copy result must yield the exact first result text",
+                    "Copy result while collapsed must yield the exact full first result text",
                     firstResult,
                     readClipboardText(scenario)
                 )
+
+                // Tap the collapsed card to expand it in place and verify full texts appear
+                val firstResultPreviewNode = device.findObject(By.textContains(firstResultStart))
+                assertNotNull("Expected collapsed result preview node to tap", firstResultPreviewNode)
+                firstResultPreviewNode.click()
+                scrollUntilTextVisible(device, firstResult)
+                assertTrue("Expanded card must show full Original text", device.hasObject(By.text(firstOriginal)))
+                assertTrue("Expanded card must show full Result text", device.hasObject(By.text(firstResult)))
             }
 
             // 2. Legacy entry test: verify persisted JSON lacking "orig" deserializes cleanly with empty original
@@ -442,6 +466,16 @@ class Items7And9And10UiInstrumentationTest {
         repeat(maxSwipes) {
             device.swipe(w / 2, (h * 0.78).toInt(), w / 2, (h * 0.25).toInt(), 18)
             if (device.wait(Until.hasObject(By.text(text)), 800L)) return
+        }
+    }
+
+    private fun scrollUntilTextContainsVisible(device: UiDevice, substring: String, maxSwipes: Int = 5) {
+        if (device.hasObject(By.textContains(substring))) return
+        val w = device.displayWidth
+        val h = device.displayHeight
+        repeat(maxSwipes) {
+            device.swipe(w / 2, (h * 0.78).toInt(), w / 2, (h * 0.25).toInt(), 18)
+            if (device.wait(Until.hasObject(By.textContains(substring)), 800L)) return
         }
     }
 

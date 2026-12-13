@@ -55,6 +55,7 @@ class ModelPreferences private constructor(
     initialFetchedModels: Map<Provider, List<ModelDescriptor>> = emptyMap(),
     initialCommandOverrides: Map<String, CommandModelOverride> = emptyMap(),
     initialTriggerPrefix: String = DEFAULT_TRIGGER_PREFIX,
+    initialShowFixingIndicator: Boolean = DEFAULT_SHOW_FIXING_INDICATOR,
     private val openAiBaseUrlProvider: () -> String? = { null }
 ) {
     constructor(
@@ -78,9 +79,11 @@ class ModelPreferences private constructor(
         private const val KEY_PINNED_PREFIX = "pinned_model_"
         private const val KEY_FETCHED_PREFIX = "fetched_models_"
         internal const val KEY_TRIGGER_PREFIX = "trigger_prefix"
+        internal const val KEY_SHOW_FIXING_INDICATOR = "show_fixing_indicator"
         internal const val KEY_MANUAL_MIGRATION_DONE = "manual_model_selection_migrated_v1"
 
         const val DEFAULT_TRIGGER_PREFIX = "?"
+        const val DEFAULT_SHOW_FIXING_INDICATOR = true
 
         fun createForTesting(
             speedMode: SpeedMode = SpeedMode.FAST,
@@ -88,6 +91,7 @@ class ModelPreferences private constructor(
             fetchedModels: Map<Provider, List<ModelDescriptor>> = emptyMap(),
             commandOverrides: Map<String, CommandModelOverride> = emptyMap(),
             triggerPrefix: String = DEFAULT_TRIGGER_PREFIX,
+            showFixingIndicator: Boolean = DEFAULT_SHOW_FIXING_INDICATOR,
             openAiBaseUrl: String? = null
         ): ModelPreferences = ModelPreferences(
             prefs = null,
@@ -96,6 +100,7 @@ class ModelPreferences private constructor(
             initialFetchedModels = fetchedModels,
             initialCommandOverrides = commandOverrides,
             initialTriggerPrefix = triggerPrefix,
+            initialShowFixingIndicator = showFixingIndicator,
             openAiBaseUrlProvider = { openAiBaseUrl }
         )
 
@@ -145,6 +150,8 @@ class ModelPreferences private constructor(
     private var cachedSpeedMode: SpeedMode = initialSpeedMode
     @Volatile
     private var cachedTriggerPrefix: String = sanitizeTriggerPrefix(initialTriggerPrefix) ?: DEFAULT_TRIGGER_PREFIX
+    @Volatile
+    private var cachedShowFixingIndicator: Boolean = initialShowFixingIndicator
 
     private val pinnedModels = mutableMapOf<Provider, String>()
     private val fetchedModels = mutableMapOf<Provider, List<ModelDescriptor>>()
@@ -155,6 +162,9 @@ class ModelPreferences private constructor(
 
     private val _triggerPrefixFlow = MutableStateFlow(cachedTriggerPrefix)
     val triggerPrefixFlow: StateFlow<String> = _triggerPrefixFlow.asStateFlow()
+
+    private val _showFixingIndicatorFlow = MutableStateFlow(cachedShowFixingIndicator)
+    val showFixingIndicatorFlow: StateFlow<Boolean> = _showFixingIndicatorFlow.asStateFlow()
 
     private val _pinnedModelsFlow = MutableStateFlow<Map<Provider, String?>>(emptyMap())
     val pinnedModelsFlow: StateFlow<Map<Provider, String?>> = _pinnedModelsFlow.asStateFlow()
@@ -168,6 +178,7 @@ class ModelPreferences private constructor(
             if (localPrefs != null) {
                 cachedSpeedMode = readSpeedModeLocked(localPrefs)
                 cachedTriggerPrefix = readTriggerPrefixLocked(localPrefs)
+                cachedShowFixingIndicator = readShowFixingIndicatorLocked(localPrefs)
 
                 val alreadyMigrated = runCatching {
                     localPrefs.getBoolean(KEY_MANUAL_MIGRATION_DONE, false)
@@ -219,6 +230,7 @@ class ModelPreferences private constructor(
             } else {
                 cachedSpeedMode = initialSpeedMode
                 cachedTriggerPrefix = sanitizeTriggerPrefix(initialTriggerPrefix) ?: DEFAULT_TRIGGER_PREFIX
+                cachedShowFixingIndicator = initialShowFixingIndicator
                 initialPinnedModels.forEach { (p, m) ->
                     val normalized = ModelCatalog.normalizeModelId(m)
                     if (!normalized.equals("auto", ignoreCase = true) &&
@@ -270,6 +282,23 @@ class ModelPreferences private constructor(
             publishLocked()
         }
         return sanitized
+    }
+
+    /**
+     * Whether the small accessibility progress spinner appears beside the active text field
+     * while an AI replacement is running (Item 1, default true).
+     */
+    fun isShowFixingIndicatorEnabled(): Boolean = cachedShowFixingIndicator
+
+    /**
+     * Persist and publish the user's "Show fixing indicator" toggle (Item 1).
+     */
+    fun setShowFixingIndicatorEnabled(enabled: Boolean) {
+        synchronized(lock) {
+            cachedShowFixingIndicator = enabled
+            runCatching { prefs?.edit()?.putBoolean(KEY_SHOW_FIXING_INDICATOR, enabled)?.apply() }
+            publishLocked()
+        }
     }
 
     /**
@@ -555,8 +584,18 @@ class ModelPreferences private constructor(
     private fun publishLocked() {
         _speedModeFlow.value = cachedSpeedMode
         _triggerPrefixFlow.value = cachedTriggerPrefix
+        _showFixingIndicatorFlow.value = cachedShowFixingIndicator
         _pinnedModelsFlow.value = Provider.entries.associateWith { pinnedModels[it] }
         _availableModelsFlow.value = Provider.entries.associateWith { getAvailableModelsLocked(it) }
+    }
+
+    private fun readShowFixingIndicatorLocked(localPrefs: SharedPreferences): Boolean {
+        return runCatching {
+            localPrefs.getBoolean(KEY_SHOW_FIXING_INDICATOR, DEFAULT_SHOW_FIXING_INDICATOR)
+        }.onFailure {
+            logDiscard("wrong_type key=$KEY_SHOW_FIXING_INDICATOR err=${it.javaClass.simpleName}")
+            runCatching { localPrefs.edit().remove(KEY_SHOW_FIXING_INDICATOR).apply() }
+        }.getOrDefault(DEFAULT_SHOW_FIXING_INDICATOR)
     }
 
     private fun readSpeedModeLocked(localPrefs: SharedPreferences): SpeedMode {

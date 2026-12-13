@@ -7,6 +7,8 @@ import androidx.test.platform.app.InstrumentationRegistry
 import com.abirhasanakib.fixpop.data.local.DatabaseSeeder
 import com.abirhasanakib.fixpop.data.local.entity.SnippetEntity
 import com.abirhasanakib.fixpop.data.secure.KeyManager
+import com.abirhasanakib.fixpop.engine.ModelCatalog
+import com.abirhasanakib.fixpop.engine.SpeedMode
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -23,8 +25,11 @@ import java.io.File
  *
  * Proves that after a fresh install of FixPop, persisting:
  *   1. An API key (via [KeyManager] backed by `fixpop_secure_keys` / `fixpop_fallback_keys`),
- *   2. A custom AI command (`SnippetEntity` with `isAi = true` in Room `fixpop.db`), and
- *   3. A static text snippet (`SnippetEntity` with `isAi = false` in Room `fixpop.db`)
+ *   2. A custom AI command (`SnippetEntity` with `isAi = true` in Room `fixpop.db`),
+ *   3. A static text snippet (`SnippetEntity` with `isAi = false` in Room `fixpop.db`),
+ *   4. An edited built-in prompt (`?formal` in Room `fixpop.db`),
+ *   5. A replacement History entry, and
+ *   6. User Settings (`showFixingIndicator` and `speedMode`)
  * all survive installing the SAME APK over the existing install (`adb install -r`).
  *
  * Runs cleanly both:
@@ -57,6 +62,12 @@ class SameIdUpgradeProofTest {
         private const val SNIPPET_TRIGGER = "?upgsnip"
         private const val SNIPPET_BODY = "FixPop same-ID upgrade proof signature"
         private const val SNIPPET_LABEL = "Upgrade Proof Snippet"
+
+        private const val EDITED_BUILTIN_TRIGGER = "?formal"
+        private const val EDITED_BUILTIN_BODY = "Rewrite in crisp executive tone (same-ID upgrade proof)."
+
+        private const val HISTORY_ORIGINAL = "upgrade proof original text before rewrite"
+        private const val HISTORY_RESULT = "Upgrade proof result text after rewrite."
     }
 
     @Test
@@ -118,11 +129,30 @@ class SameIdUpgradeProofTest {
             )
             assertTrue("Text snippet insert must return positive row ID", snippetRowId > 0L)
 
-            // Wait for KeyManager's asynchronous SharedPreferences.apply() to flush to disk
+            // 4. Edit an existing built-in prompt (?formal)
+            val builtInFormal = container.snippetRepository.findByTrigger(EDITED_BUILTIN_TRIGGER)
+            assertNotNull("Built-in $EDITED_BUILTIN_TRIGGER must exist before editing", builtInFormal)
+            container.snippetRepository.update(builtInFormal!!.copy(body = EDITED_BUILTIN_BODY))
+
+            // 5. Record a History entry
+            container.engineStateRepository.recordSuccessfulReplacement(
+                trigger = "?fix",
+                packageName = "com.whatsapp",
+                originalText = HISTORY_ORIGINAL,
+                resultText = HISTORY_RESULT,
+                modelUsed = ModelCatalog.DEFAULT_GEMINI_MODEL,
+                providerUsed = KeyManager.Provider.GEMINI
+            )
+
+            // 6. Change user Settings preferences
+            container.modelPreferences.setShowFixingIndicatorEnabled(false)
+            container.modelPreferences.setSpeedMode(SpeedMode.BALANCED)
+
+            // Wait for asynchronous SharedPreferences.apply() writes to flush to disk
             // before process exit / `adb install -r`.
             awaitKeyPrefsFlushedToDisk(sharedPrefsDir, secureFileBeforeAdd)
 
-            // Confirm all three items and the Room DB file are present prior to reinstall
+            // Confirm all seeded state and the Room DB file are present prior to reinstall
             assertTrue(
                 "Room database $EXPECTED_DB_NAME must exist on disk",
                 targetContext.getDatabasePath(EXPECTED_DB_NAME).exists()
@@ -144,11 +174,24 @@ class SameIdUpgradeProofTest {
                 "Text snippet must be persisted in Room DB",
                 container.snippetRepository.findByTrigger(SNIPPET_TRIGGER)
             )
+            assertEquals(
+                "Edited built-in prompt must be persisted in Room DB",
+                EDITED_BUILTIN_BODY,
+                container.snippetRepository.findByTrigger(EDITED_BUILTIN_TRIGGER)?.body
+            )
+            assertTrue(
+                "History entry must be recorded before upgrade",
+                container.engineStateRepository.snapshot().historyEntries.any {
+                    it.originalPreview == HISTORY_ORIGINAL && it.resultPreview == HISTORY_RESULT
+                }
+            )
+            assertFalse(container.modelPreferences.isShowFixingIndicatorEnabled())
+            assertEquals(SpeedMode.BALANCED, container.modelPreferences.getSpeedMode())
 
             Log.i(
                 TAG,
                 "Step 1 seeded: pkg=${targetContext.packageName}, key=…$DUMMY_KEY_LAST4, " +
-                    "cmd=$CUSTOM_COMMAND_TRIGGER, snippet=$SNIPPET_TRIGGER"
+                    "cmd=$CUSTOM_COMMAND_TRIGGER, snippet=$SNIPPET_TRIGGER, edited=$EDITED_BUILTIN_TRIGGER, history=1, settings=custom"
             )
         }
     }
@@ -209,7 +252,36 @@ class SameIdUpgradeProofTest {
                 assertEquals(SNIPPET_LABEL, persistedSnippet.label)
                 assertFalse("Text snippet must remain static (isAi = false)", persistedSnippet.isAi)
 
-                // 4. Verify Room DB & built-in seeded commands remain intact
+                // 4. Verify edited built-in prompt survived
+                val persistedEdited = container.snippetRepository.findByTrigger(EDITED_BUILTIN_TRIGGER)
+                assertNotNull("Edited built-in $EDITED_BUILTIN_TRIGGER must survive upgrade", persistedEdited)
+                assertEquals(
+                    "Edited built-in prompt body must survive same-ID upgrade",
+                    EDITED_BUILTIN_BODY,
+                    persistedEdited!!.body
+                )
+
+                // 5. Verify History entry survived
+                val persistedHistory = container.engineStateRepository.snapshot().historyEntries
+                assertTrue(
+                    "Recorded History entry must survive same-ID upgrade",
+                    persistedHistory.any {
+                        it.originalPreview == HISTORY_ORIGINAL && it.resultPreview == HISTORY_RESULT
+                    }
+                )
+
+                // 6. Verify Settings preferences survived
+                assertFalse(
+                    "showFixingIndicator=false setting must survive same-ID upgrade",
+                    container.modelPreferences.isShowFixingIndicatorEnabled()
+                )
+                assertEquals(
+                    "speedMode=BALANCED setting must survive same-ID upgrade",
+                    SpeedMode.BALANCED,
+                    container.modelPreferences.getSpeedMode()
+                )
+
+                // 7. Verify Room DB & built-in seeded commands remain intact
                 assertTrue(
                     "Room database $EXPECTED_DB_NAME must still exist after upgrade",
                     targetContext.getDatabasePath(EXPECTED_DB_NAME).exists()
@@ -227,6 +299,7 @@ class SameIdUpgradeProofTest {
                     TAG,
                     "Step 2 PASS: pkg=${targetContext.packageName}, key=…$DUMMY_KEY_LAST4, " +
                         "cmd=$CUSTOM_COMMAND_TRIGGER(isAi=true), snippet=$SNIPPET_TRIGGER(isAi=false), " +
+                        "edited=$EDITED_BUILTIN_TRIGGER, history=survived, settings=survived, " +
                         "db=$EXPECTED_DB_NAME($totalRows rows)"
                 )
             } finally {
@@ -243,6 +316,16 @@ class SameIdUpgradeProofTest {
                     container.snippetRepository.findByTrigger(SNIPPET_TRIGGER)?.let {
                         container.snippetRepository.delete(it)
                     }
+                }
+                runCatching {
+                    DatabaseSeeder.restoreDefaultCommands(targetContext, container.database.snippetDao(), "?")
+                }
+                runCatching {
+                    container.engineStateRepository.clearHistory()
+                }
+                runCatching {
+                    container.modelPreferences.setShowFixingIndicatorEnabled(true)
+                    container.modelPreferences.setSpeedMode(SpeedMode.FAST)
                 }
             }
         }

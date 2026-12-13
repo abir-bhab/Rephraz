@@ -15,6 +15,7 @@ import com.abirhasanakib.fixpop.engine.UserMessages
 import com.abirhasanakib.fixpop.service.CommandRegistry
 import com.abirhasanakib.fixpop.service.TextReplaceService
 import com.abirhasanakib.fixpop.service.TriggerEngine
+import com.abirhasanakib.fixpop.service.TriggerSimilarityChecker
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -49,6 +50,7 @@ data class BuiltInCommandInfo(
  *
  * Handles:
  * - Room CRUD for AI commands (`isAi = true`) and offline snippets (`isAi = false`)
+ * - Creation/edit/import duplicate & similarity guards (Item 3)
  * - Strict Export/Import JSON (`fixpop-commands.json`, commands + snippets ONLY, never keys)
  * - Restore Default Commands without overwriting user custom commands or keys
  * - Live Playground execution through the real [AppContainer.aiProviderClient] or local snippet engine
@@ -77,9 +79,11 @@ class CommandsViewModel(private val container: AppContainer) : ViewModel() {
         val trigger: String = "",
         val body: String = "",
         val editingId: Long? = null,
+        val editingOriginalTrigger: String? = null,
         val isAddExpanded: Boolean = false,
         val isEditDialogOpen: Boolean = false,
         val triggerError: String? = null,
+        val triggerWarning: String? = null,
         val bodyError: String? = null,
         val isSaving: Boolean = false
     ) {
@@ -91,12 +95,20 @@ class CommandsViewModel(private val container: AppContainer) : ViewModel() {
         val body: String = "",
         val category: String = "",
         val editingId: Long? = null,
+        val editingOriginalTrigger: String? = null,
         val triggerError: String? = null,
+        val triggerWarning: String? = null,
         val bodyError: String? = null,
         val isSaving: Boolean = false
     ) {
         val isEditing: Boolean get() = editingId != null
     }
+
+    data class ImportSummaryState(
+        val addedCount: Int,
+        val skippedDuplicates: List<String>,
+        val similarWarnings: List<CommandsTransferCodec.ImportSimilarityWarning>
+    )
 
     data class PlaygroundState(
         val selectedTrigger: String = "${ModelPreferences.DEFAULT_TRIGGER_PREFIX}fix",
@@ -247,6 +259,7 @@ class CommandsViewModel(private val container: AppContainer) : ViewModel() {
             trigger = command.trigger,
             body = command.body,
             editingId = command.id,
+            editingOriginalTrigger = command.trigger,
             isAddExpanded = false,
             isEditDialogOpen = true
         )
@@ -256,8 +269,56 @@ class CommandsViewModel(private val container: AppContainer) : ViewModel() {
         _commandForm.value = CommandFormState()
     }
 
+    private fun normalizeTriggerWithActivePrefix(rawInput: String, activePrefix: String): String {
+        val rawTrigger = rawInput.trim()
+        return if (rawTrigger.isNotEmpty() &&
+            !rawTrigger.startsWith(activePrefix) &&
+            rawTrigger.first().isLetterOrDigit()
+        ) {
+            "$activePrefix$rawTrigger"
+        } else {
+            rawTrigger
+        }
+    }
+
+    private fun evaluateTriggerFlags(
+        rawInput: String,
+        activePrefix: String,
+        roomItems: List<SnippetEntity>,
+        editingId: Long?,
+        editingOriginalTrigger: String?
+    ): Pair<String?, String?> {
+        val candidate = normalizeTriggerWithActivePrefix(rawInput, activePrefix)
+        if (candidate.isEmpty()) return null to null
+        val existingTriggers = TriggerSimilarityChecker.collectExistingTriggers(
+            activePrefix = activePrefix,
+            roomItems = roomItems,
+            excludeId = editingId,
+            excludeOriginalTrigger = editingOriginalTrigger,
+            includeBuiltInPresets = true
+        )
+        return when (val check = TriggerSimilarityChecker.check(candidate, activePrefix, existingTriggers)) {
+            is TriggerSimilarityChecker.CheckResult.ExactDuplicate -> check.message to null
+            is TriggerSimilarityChecker.CheckResult.Similar -> null to check.message
+            is TriggerSimilarityChecker.CheckResult.None -> null to null
+        }
+    }
+
     fun updateCommandTrigger(value: String) {
-        _commandForm.value = _commandForm.value.copy(trigger = value, triggerError = null)
+        val current = _commandForm.value
+        val activePrefix = container.modelPreferences.getTriggerPrefix()
+        val (dupError, warning) = evaluateTriggerFlags(
+            rawInput = value,
+            activePrefix = activePrefix,
+            roomItems = allItems.value,
+            editingId = current.editingId,
+            editingOriginalTrigger = current.editingOriginalTrigger
+        )
+        _commandForm.value = current.copy(
+            trigger = value,
+            triggerError = dupError,
+            triggerWarning = warning
+        )
     }
 
     fun updateCommandBody(value: String) {
@@ -275,40 +336,41 @@ class CommandsViewModel(private val container: AppContainer) : ViewModel() {
     fun saveCustomCommand() {
         val current = _commandForm.value
         val activePrefix = container.modelPreferences.getTriggerPrefix()
-        val rawTrigger = current.trigger.trim()
-        val trigger = if (rawTrigger.isNotEmpty() &&
-            !rawTrigger.startsWith(activePrefix) &&
-            rawTrigger.first().isLetterOrDigit()
-        ) {
-            "$activePrefix$rawTrigger"
-        } else {
-            rawTrigger
-        }
+        val trigger = normalizeTriggerWithActivePrefix(current.trigger, activePrefix)
         val body = current.body.trim()
 
-        val triggerError = CommandsTransferCodec.validateTrigger(trigger, activePrefix)
+        val syntaxError = CommandsTransferCodec.validateTrigger(trigger, activePrefix)
         val bodyError = if (body.isEmpty()) "Describe what this command should do" else null
-        if (triggerError != null || bodyError != null) {
-            _commandForm.value = current.copy(triggerError = triggerError, bodyError = bodyError)
+        if (syntaxError != null || bodyError != null) {
+            _commandForm.value = current.copy(triggerError = syntaxError, bodyError = bodyError)
             return
         }
 
         _commandForm.value = current.copy(isSaving = true)
         viewModelScope.launch {
             try {
+                val allExisting = withContext(Dispatchers.IO) { repository.getAllSnippets() }
+                val (dupError, warning) = evaluateTriggerFlags(
+                    rawInput = trigger,
+                    activePrefix = activePrefix,
+                    roomItems = allExisting,
+                    editingId = current.editingId,
+                    editingOriginalTrigger = current.editingOriginalTrigger
+                )
+                if (dupError != null) {
+                    _commandForm.value = _commandForm.value.copy(
+                        triggerError = dupError,
+                        triggerWarning = null,
+                        isSaving = false
+                    )
+                    return@launch
+                }
+
                 val label = stripAnyTriggerPrefix(trigger, activePrefix).replaceFirstChar {
                     if (it.isLowerCase()) it.titlecase() else it.toString()
                 }
                 if (current.isEditing && current.editingId != null) {
-                    val existing = repository.getAllSnippets().find { it.id == current.editingId }
-                    val conflict = repository.findByTrigger(trigger)
-                    if (conflict != null && conflict.id != current.editingId) {
-                        _commandForm.value = _commandForm.value.copy(
-                            triggerError = "Command '$trigger' already exists",
-                            isSaving = false
-                        )
-                        return@launch
-                    }
+                    val existing = allExisting.find { it.id == current.editingId }
                     repository.update(
                         SnippetEntity(
                             id = current.editingId,
@@ -323,13 +385,6 @@ class CommandsViewModel(private val container: AppContainer) : ViewModel() {
                     _commandForm.value = CommandFormState()
                     _toastMessage.value = "Updated $trigger"
                 } else {
-                    if (repository.triggerExists(trigger)) {
-                        _commandForm.value = _commandForm.value.copy(
-                            triggerError = "Command '$trigger' already exists",
-                            isSaving = false
-                        )
-                        return@launch
-                    }
                     repository.insert(
                         SnippetEntity(
                             trigger = trigger,
@@ -340,7 +395,7 @@ class CommandsViewModel(private val container: AppContainer) : ViewModel() {
                     )
                     TextReplaceService.instance?.refreshCommands()
                     _commandForm.value = CommandFormState()
-                    _toastMessage.value = "Saved $trigger"
+                    _toastMessage.value = if (warning != null) "Saved $trigger" else "Saved $trigger"
                 }
             } catch (e: Exception) {
                 _commandForm.value = _commandForm.value.copy(isSaving = false)
@@ -383,7 +438,8 @@ class CommandsViewModel(private val container: AppContainer) : ViewModel() {
                     trigger = found.trigger,
                     body = found.body,
                     category = found.label,
-                    editingId = found.id
+                    editingId = found.id,
+                    editingOriginalTrigger = found.trigger
                 )
             } else {
                 prepareCreateSnippet()
@@ -392,7 +448,20 @@ class CommandsViewModel(private val container: AppContainer) : ViewModel() {
     }
 
     fun updateSnippetTrigger(value: String) {
-        _snippetForm.value = _snippetForm.value.copy(trigger = value, triggerError = null)
+        val current = _snippetForm.value
+        val activePrefix = container.modelPreferences.getTriggerPrefix()
+        val (dupError, warning) = evaluateTriggerFlags(
+            rawInput = value,
+            activePrefix = activePrefix,
+            roomItems = allItems.value,
+            editingId = current.editingId,
+            editingOriginalTrigger = current.editingOriginalTrigger
+        )
+        _snippetForm.value = current.copy(
+            trigger = value,
+            triggerError = dupError,
+            triggerWarning = warning
+        )
     }
 
     fun updateSnippetBody(value: String) {
@@ -407,37 +476,38 @@ class CommandsViewModel(private val container: AppContainer) : ViewModel() {
     fun saveSnippet(onSaved: () -> Unit) {
         val current = _snippetForm.value
         val activePrefix = container.modelPreferences.getTriggerPrefix()
-        val rawTrigger = current.trigger.trim()
-        val trigger = if (rawTrigger.isNotEmpty() &&
-            !rawTrigger.startsWith(activePrefix) &&
-            rawTrigger.first().isLetterOrDigit()
-        ) {
-            "$activePrefix$rawTrigger"
-        } else {
-            rawTrigger
-        }
+        val trigger = normalizeTriggerWithActivePrefix(current.trigger, activePrefix)
         val body = current.body.trim()
 
-        val triggerError = CommandsTransferCodec.validateTrigger(trigger, activePrefix)
+        val syntaxError = CommandsTransferCodec.validateTrigger(trigger, activePrefix)
         val bodyError = if (body.isEmpty()) "Enter the text it should expand to" else null
-        if (triggerError != null || bodyError != null) {
-            _snippetForm.value = current.copy(triggerError = triggerError, bodyError = bodyError)
+        if (syntaxError != null || bodyError != null) {
+            _snippetForm.value = current.copy(triggerError = syntaxError, bodyError = bodyError)
             return
         }
 
         _snippetForm.value = current.copy(isSaving = true)
         viewModelScope.launch {
             try {
+                val allExisting = withContext(Dispatchers.IO) { repository.getAllSnippets() }
+                val (dupError, _) = evaluateTriggerFlags(
+                    rawInput = trigger,
+                    activePrefix = activePrefix,
+                    roomItems = allExisting,
+                    editingId = current.editingId,
+                    editingOriginalTrigger = current.editingOriginalTrigger
+                )
+                if (dupError != null) {
+                    _snippetForm.value = _snippetForm.value.copy(
+                        triggerError = dupError,
+                        triggerWarning = null,
+                        isSaving = false
+                    )
+                    return@launch
+                }
+
                 if (current.isEditing && current.editingId != null) {
-                    val existing = repository.getAllSnippets().find { it.id == current.editingId }
-                    val conflict = repository.findByTrigger(trigger)
-                    if (conflict != null && conflict.id != current.editingId) {
-                        _snippetForm.value = _snippetForm.value.copy(
-                            triggerError = "Code '$trigger' already exists",
-                            isSaving = false
-                        )
-                        return@launch
-                    }
+                    val existing = allExisting.find { it.id == current.editingId }
                     repository.update(
                         SnippetEntity(
                             id = current.editingId,
@@ -453,13 +523,6 @@ class CommandsViewModel(private val container: AppContainer) : ViewModel() {
                     _toastMessage.value = "Snippet updated"
                     onSaved()
                 } else {
-                    if (repository.triggerExists(trigger)) {
-                        _snippetForm.value = _snippetForm.value.copy(
-                            triggerError = "Code '$trigger' already exists",
-                            isSaving = false
-                        )
-                        return@launch
-                    }
                     repository.insert(
                         SnippetEntity(
                             trigger = trigger,
@@ -500,8 +563,15 @@ class CommandsViewModel(private val container: AppContainer) : ViewModel() {
     private val _importError = MutableStateFlow<String?>(null)
     val importError: StateFlow<String?> = _importError.asStateFlow()
 
+    private val _importSummary = MutableStateFlow<ImportSummaryState?>(null)
+    val importSummary: StateFlow<ImportSummaryState?> = _importSummary.asStateFlow()
+
     fun dismissImportError() {
         _importError.value = null
+    }
+
+    fun dismissImportSummary() {
+        _importSummary.value = null
     }
 
     suspend fun buildExportJson(): String = withContext(Dispatchers.IO) {
@@ -526,14 +596,23 @@ class CommandsViewModel(private val container: AppContainer) : ViewModel() {
                 is CommandsTransferCodec.ImportOutcome.Success -> {
                     _importError.value = null
                     TextReplaceService.instance?.refreshCommands()
-                    _toastMessage.value = when {
-                        outcome.totalCount == 0 -> "No commands found in file"
-                        outcome.updatedCount == 0 -> "Imported ${outcome.addedCount} command(s)"
-                        outcome.addedCount == 0 -> "Updated ${outcome.updatedCount} command(s)"
-                        else -> "Imported ${outcome.addedCount} new, updated ${outcome.updatedCount}"
+                    if (outcome.skippedDuplicates.isNotEmpty() || outcome.similarWarnings.isNotEmpty()) {
+                        _importSummary.value = ImportSummaryState(
+                            addedCount = outcome.addedCount,
+                            skippedDuplicates = outcome.skippedDuplicates,
+                            similarWarnings = outcome.similarWarnings
+                        )
+                    } else {
+                        _importSummary.value = null
+                        _toastMessage.value = if (outcome.addedCount == 0) {
+                            "No commands found in file"
+                        } else {
+                            "Imported ${outcome.addedCount} command(s)"
+                        }
                     }
                 }
                 is CommandsTransferCodec.ImportOutcome.Invalid -> {
+                    _importSummary.value = null
                     _importError.value = outcome.errorMessage
                 }
             }
