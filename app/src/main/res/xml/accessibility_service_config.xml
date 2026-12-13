@@ -7,4 +7,4 @@
     android:canPerformGestures="false"
     android:description="@string/accessibility_service_description"
     android:notificationTimeout="20"
-    android:settingsActivity="com.abirhasanakib.fixpop.ui.MainActivity" />
+    android:settingsActivity="com.abirhasanakib.rephraz.ui.MainActivity" />
