@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -44,11 +45,15 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.style.TextAlign
@@ -113,6 +118,7 @@ fun CommandsScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
+            .imePadding()
             .verticalScroll(scrollState)
             .padding(horizontal = FixPopSpacing.PageMargin),
         verticalArrangement = Arrangement.spacedBy(FixPopSpacing.SectionGap)
@@ -677,6 +683,7 @@ private fun EditableCommandCard(
     }
 }
 
+@OptIn(ExperimentalComposeUiApi::class)
 @Composable
 private fun AddCustomCommandCard(
     form: CommandsViewModel.CommandFormState,
@@ -693,7 +700,10 @@ private fun AddCustomCommandCard(
     )
     val hasSimilarityWarning = form.triggerError == null && !form.triggerWarning.isNullOrBlank()
 
-    FixPopCard(verticalSpacing = FixPopSpacing.GutterMd) {
+    FixPopCard(
+        modifier = Modifier.semantics { testTagsAsResourceId = true },
+        verticalSpacing = FixPopSpacing.GutterMd
+    ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -736,7 +746,8 @@ private fun AddCustomCommandCard(
                         errorText = form.triggerError,
                         monospace = true,
                         singleLine = true,
-                        enabled = !form.isSaving
+                        enabled = !form.isSaving,
+                        fieldTestTag = "add_command_trigger_input"
                     )
                     if (hasSimilarityWarning) {
                         TriggerWarningInlineRow(message = form.triggerWarning.orEmpty())
@@ -752,7 +763,8 @@ private fun AddCustomCommandCard(
                     singleLine = false,
                     minLines = 2,
                     maxLines = 5,
-                    enabled = !form.isSaving
+                    enabled = !form.isSaving,
+                    fieldTestTag = "add_command_body_input"
                 )
 
                 val saveLabel = when {
@@ -764,7 +776,9 @@ private fun AddCustomCommandCard(
                     text = saveLabel,
                     onClick = onSave,
                     enabled = !form.isSaving && form.triggerError == null,
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("add_command_save_button")
                 )
             }
         }

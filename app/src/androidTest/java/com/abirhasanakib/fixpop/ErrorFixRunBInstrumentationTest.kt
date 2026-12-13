@@ -335,59 +335,50 @@ class ErrorFixRunBInstrumentationTest {
                 assertNotNull("Commands tab must be visible", commandsTab)
                 commandsTab.click()
 
-                // Scroll to the collapsed Add Custom Command card at the bottom of CommandsScreen
-                scrollUntilTextVisible(device, "Add Custom Command", maxSwipes = 18)
-                val addCardHeader = device.wait(Until.findObject(By.text("Add Custom Command")), UI_TIMEOUT_MS)
-                assertNotNull("Add Custom Command card must be reachable", addCardHeader)
-                addCardHeader.click()
+                // ── Part 1: Similar command (?fixup) -> amber warning + enabled "Save anyway" ──
+                openAddCustomCommandForm(device)
+                fillAddCustomCommandForm(
+                    instrumentation = instrumentation,
+                    scenario = scenario,
+                    device = device,
+                    trigger = "?fixup",
+                    body = "Tidy up phrasing while preserving tone."
+                )
 
-                // Scroll slightly so expanded form fields and save button are all visible
-                scrollUntilTextVisible(device, "Save Command", maxSwipes = 3)
-
-                // Enter similar trigger "?fixup" (prefix-similar to built-in "?fix")
-                val editFields = device.findObjects(By.clazz("android.widget.EditText"))
-                assertTrue("Expected Command name and Prompt fields", editFields.size >= 2)
-                val triggerField = editFields[editFields.size - 2]
-                val bodyField = editFields[editFields.size - 1]
-
-                triggerField.text = "?fixup"
-                bodyField.text = "Tidy up phrasing while preserving tone."
-                hideSoftKeyboard(scenario)
-                Thread.sleep(350L)
-                scrollUntilTextVisible(device, "Save anyway", maxSwipes = 3)
-
+                scrollUntilResVisible(device, "add_command_save_button", maxSwipes = 4)
                 assertTrue(
                     "Amber similarity warning naming ?fix must appear for ?fixup",
                     device.wait(Until.hasObject(By.textContains("Similar to ?fix")), UI_TIMEOUT_MS)
                 )
-                val saveAnywayBtn = device.wait(Until.findObject(By.text("Save anyway")), UI_TIMEOUT_MS)
-                assertNotNull("Save CTA must switch to 'Save anyway' on amber similarity warning", saveAnywayBtn)
-                assertTrue("'Save anyway' must remain enabled", saveAnywayBtn.isEnabled)
+                val saveAnywayBtn = device.wait(Until.findObject(By.res("add_command_save_button")), UI_TIMEOUT_MS)
+                assertNotNull("Save CTA button must be visible on amber similarity warning", saveAnywayBtn)
+                assertTrue(
+                    "Save CTA must switch to 'Save anyway' on amber similarity warning",
+                    device.wait(Until.hasObject(By.text("Save anyway")), UI_TIMEOUT_MS)
+                )
+                assertTrue("'Save anyway' button must remain enabled", saveAnywayBtn.isEnabled)
                 captureScreenshot(instrumentation, context, device, "item3_amber_warning.png")
 
-                // Tap "Save anyway" -> must persist ?fixup
-                saveAnywayBtn.click()
+                // Re-fetch fresh node after screenshot and tap "Save anyway" -> must persist ?fixup
+                val freshSaveAnywayBtn = device.wait(Until.findObject(By.res("add_command_save_button")), UI_TIMEOUT_MS)
+                assertNotNull(freshSaveAnywayBtn)
+                freshSaveAnywayBtn.click()
                 waitUntil(5_000L, "?fixup persisted in Room DB") {
                     runBlocking { container.snippetRepository.findByTrigger("?fixup") != null }
                 }
 
-                // Re-expand Add Custom Command and test exact duplicate "?fix" -> soft-red block
+                // ── Part 2: Exact duplicate (?fix) -> soft-red block + disabled "Save Command" ──
                 val originalFixBody = container.snippetRepository.findByTrigger("?fix")?.body
-                scrollUntilTextVisible(device, "Add Custom Command", maxSwipes = 8)
-                val reAddHeader = device.wait(Until.findObject(By.text("Add Custom Command")), UI_TIMEOUT_MS)
-                assertNotNull(reAddHeader)
-                reAddHeader.click()
-                scrollUntilTextVisible(device, "Save Command", maxSwipes = 3)
+                openAddCustomCommandForm(device)
+                fillAddCustomCommandForm(
+                    instrumentation = instrumentation,
+                    scenario = scenario,
+                    device = device,
+                    trigger = "?fix",
+                    body = "Duplicate attempt."
+                )
 
-                val editFields2 = device.findObjects(By.clazz("android.widget.EditText"))
-                val triggerField2 = editFields2[editFields2.size - 2]
-                val bodyField2 = editFields2[editFields2.size - 1]
-                triggerField2.text = "?fix"
-                bodyField2.text = "Duplicate attempt."
-                hideSoftKeyboard(scenario)
-                Thread.sleep(350L)
-                scrollUntilTextVisible(device, "Save Command", maxSwipes = 3)
-
+                scrollUntilResVisible(device, "add_command_save_button", maxSwipes = 4)
                 assertTrue(
                     "Exact duplicate soft-red block must appear for ?fix",
                     device.wait(
@@ -395,13 +386,19 @@ class ErrorFixRunBInstrumentationTest {
                         UI_TIMEOUT_MS
                     )
                 )
+                val saveDisabledBtn = device.wait(Until.findObject(By.res("add_command_save_button")), UI_TIMEOUT_MS)
+                assertNotNull("Save Command button must be visible on duplicate block", saveDisabledBtn)
+                assertFalse(
+                    "Save button must be disabled on exact duplicate",
+                    saveDisabledBtn.isEnabled
+                )
                 captureScreenshot(instrumentation, context, device, "item3_red_duplicate.png")
 
-                // Attempt tapping Save Command — must be blocked (error remains visible, ?fix unchanged)
-                val saveDisabledBtn = device.findObject(By.text("Save Command"))
-                assertNotNull("Save Command button must be present on duplicate block", saveDisabledBtn)
-                saveDisabledBtn.click()
-                Thread.sleep(350L)
+                // Attempt tapping disabled Save button — error remains visible and ?fix stays unchanged
+                val freshSaveDisabledBtn = device.wait(Until.findObject(By.res("add_command_save_button")), UI_TIMEOUT_MS)
+                assertNotNull(freshSaveDisabledBtn)
+                freshSaveDisabledBtn.click()
+                Thread.sleep(300L)
                 assertTrue(
                     "Exact duplicate error must still block saving after tap",
                     device.hasObject(By.textContains("already exists — pick a different name"))
@@ -776,12 +773,84 @@ class ErrorFixRunBInstrumentationTest {
         }
     }
 
-    private fun hideSoftKeyboard(scenario: ActivityScenario<MainActivity>) {
-        scenario.onActivity { activity ->
-            val imm = activity.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
-            val token = activity.currentFocus?.windowToken ?: activity.window.decorView.windowToken
-            imm.hideSoftInputFromWindow(token, 0)
-            activity.currentFocus?.clearFocus()
+    private fun openAddCustomCommandForm(device: UiDevice) {
+        scrollUntilTextVisible(device, "Add Custom Command", maxSwipes = 24)
+        val addHeader = device.wait(Until.findObject(By.text("Add Custom Command")), UI_TIMEOUT_MS)
+        assertNotNull("Add Custom Command card must be reachable", addHeader)
+        // Expand only if trigger input isn't already open
+        if (!device.hasObject(By.res("add_command_trigger_input"))) {
+            addHeader.click()
+        }
+        scrollUntilResVisible(device, "add_command_trigger_input", maxSwipes = 4)
+        assertNotNull(
+            "Command name input must appear after expanding Add Custom Command",
+            device.wait(Until.findObject(By.res("add_command_trigger_input")), UI_TIMEOUT_MS)
+        )
+        scrollUntilResVisible(device, "add_command_save_button", maxSwipes = 4)
+    }
+
+    private fun fillAddCustomCommandForm(
+        instrumentation: Instrumentation,
+        scenario: ActivityScenario<MainActivity>,
+        device: UiDevice,
+        trigger: String,
+        body: String
+    ) {
+        scrollUntilResVisible(device, "add_command_trigger_input", maxSwipes = 4)
+        val triggerField = device.wait(Until.findObject(By.res("add_command_trigger_input")), UI_TIMEOUT_MS)
+        assertNotNull("add_command_trigger_input must be visible", triggerField)
+        triggerField.text = trigger
+        waitUntil(3_000L, "Trigger input updated to '$trigger'") {
+            device.findObject(By.res("add_command_trigger_input"))?.text == trigger
+        }
+
+        scrollUntilResVisible(device, "add_command_body_input", maxSwipes = 4)
+        val bodyField = device.wait(Until.findObject(By.res("add_command_body_input")), UI_TIMEOUT_MS)
+        assertNotNull("add_command_body_input must be visible", bodyField)
+        bodyField.text = body
+        waitUntil(3_000L, "Body input updated") {
+            device.findObject(By.res("add_command_body_input"))?.text == body
+        }
+
+        dismissImeAndWait(instrumentation, scenario)
+    }
+
+    private fun dismissImeAndWait(
+        instrumentation: Instrumentation,
+        scenario: ActivityScenario<MainActivity>
+    ) {
+        // Wait briefly so any async IME open triggered by OutlinedTextField focus has queued,
+        // then hide repeatedly until dumpsys input_method confirms mInputShown=false stably.
+        Thread.sleep(200L)
+        val deadline = System.currentTimeMillis() + 3_500L
+        var stableHiddenCount = 0
+        while (System.currentTimeMillis() < deadline) {
+            scenario.onActivity { activity ->
+                val imm = activity.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+                val token = activity.currentFocus?.windowToken ?: activity.window.decorView.windowToken
+                imm.hideSoftInputFromWindow(token, 0)
+                activity.currentFocus?.clearFocus()
+            }
+            val imeDump = runShell(instrumentation, "dumpsys input_method")
+            val isShown = imeDump.contains("mInputShown=true")
+            if (!isShown) {
+                stableHiddenCount++
+                if (stableHiddenCount >= 2) return
+            } else {
+                stableHiddenCount = 0
+            }
+            Thread.sleep(150L)
+        }
+    }
+
+    private fun scrollUntilResVisible(device: UiDevice, resourceId: String, maxSwipes: Int = 6) {
+        if (device.hasObject(By.res(resourceId))) return
+        val w = device.displayWidth
+        val h = device.displayHeight
+        repeat(maxSwipes) {
+            // Swipe strictly in the upper-middle band so an IME can never intercept gestures
+            device.swipe(w / 2, (h * 0.52).toInt(), w / 2, (h * 0.16).toInt(), 10)
+            if (device.wait(Until.hasObject(By.res(resourceId)), 600L)) return
         }
     }
 
@@ -847,8 +916,8 @@ class ErrorFixRunBInstrumentationTest {
         val w = device.displayWidth
         val h = device.displayHeight
         repeat(maxSwipes) {
-            device.swipe(w / 2, (h * 0.72).toInt(), w / 2, (h * 0.25).toInt(), 18)
-            if (device.wait(Until.hasObject(By.text(text)), 800L)) return
+            device.swipe(w / 2, (h * 0.55).toInt(), w / 2, (h * 0.16).toInt(), 10)
+            if (device.wait(Until.hasObject(By.text(text)), 600L)) return
         }
     }
 
