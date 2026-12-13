@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -34,6 +35,7 @@ import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Upload
+import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -43,11 +45,15 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.style.TextAlign
@@ -112,6 +118,7 @@ fun CommandsScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
+            .imePadding()
             .verticalScroll(scrollState)
             .padding(horizontal = FixPopSpacing.PageMargin),
         verticalArrangement = Arrangement.spacedBy(FixPopSpacing.SectionGap)
@@ -172,6 +179,7 @@ private fun CommandsTabContent(
     val aiCommands by viewModel.filteredAiCommands.collectAsStateWithLifecycle()
     val commandForm by viewModel.commandForm.collectAsStateWithLifecycle()
     val importError by viewModel.importError.collectAsStateWithLifecycle()
+    val importSummary by viewModel.importSummary.collectAsStateWithLifecycle()
 
     // SAF Export: creates fixpop-commands.json (commands & snippets ONLY — never keys)
     val exportLauncher = rememberLauncherForActivityResult(
@@ -313,6 +321,22 @@ private fun CommandsTabContent(
                     message = importError ?: CommandsTransferCodec.INVALID_FILE_ERROR,
                     onDismiss = viewModel::dismissImportError
                 )
+            }
+
+            // Commands — Import Summary card (skipped duplicates + similarity warnings, Item 3 rule 7)
+            AnimatedVisibility(
+                visible = importSummary != null,
+                enter = fadeIn(tween(FixPopMotion.SurfaceEnterMs, easing = FixPopMotion.EnterEasing)) +
+                    expandVertically(tween(FixPopMotion.SurfaceEnterMs, easing = FixPopMotion.EnterEasing)),
+                exit = fadeOut(tween(FixPopMotion.SurfaceExitMs, easing = FixPopMotion.ExitEasing)) +
+                    shrinkVertically(tween(FixPopMotion.SurfaceExitMs, easing = FixPopMotion.ExitEasing))
+            ) {
+                importSummary?.let { summary ->
+                    ImportSummaryCard(
+                        summary = summary,
+                        onDismiss = viewModel::dismissImportSummary
+                    )
+                }
             }
 
             // Flat list of all other preset + custom AI commands
@@ -498,6 +522,110 @@ private fun ImportErrorCard(
 }
 
 @Composable
+private fun ImportSummaryCard(
+    summary: CommandsViewModel.ImportSummaryState,
+    onDismiss: () -> Unit
+) {
+    FixPopCard(verticalSpacing = FixPopSpacing.GutterMd) {
+        Text(
+            text = if (summary.addedCount > 0) {
+                "Imported ${summary.addedCount} command(s)"
+            } else {
+                "No new commands imported"
+            },
+            style = FixPopTextStyles.TitleSm,
+            color = FixPopColors.OnSurface
+        )
+
+        if (summary.skippedDuplicates.isNotEmpty()) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.Top,
+                horizontalArrangement = Arrangement.spacedBy(FixPopSpacing.GutterSm)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.ErrorOutline,
+                    contentDescription = null,
+                    tint = FixPopColors.Danger,
+                    modifier = Modifier
+                        .padding(top = 1.dp)
+                        .size(18.dp)
+                )
+                Text(
+                    text = "Skipped duplicates: ${summary.skippedDuplicates.joinToString(", ")}",
+                    style = FixPopTextStyles.BodySm,
+                    color = FixPopColors.Danger,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
+
+        if (summary.similarWarnings.isNotEmpty()) {
+            val formattedWarnings = summary.similarWarnings.joinToString(", ") {
+                "${it.importedTrigger} (similar to ${it.similarToTrigger})"
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.Top,
+                horizontalArrangement = Arrangement.spacedBy(FixPopSpacing.GutterSm)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.WarningAmber,
+                    contentDescription = null,
+                    tint = FixPopColors.Warning,
+                    modifier = Modifier
+                        .padding(top = 1.dp)
+                        .size(18.dp)
+                )
+                Text(
+                    text = "Imported with similarity warnings: $formattedWarnings",
+                    style = FixPopTextStyles.BodySm,
+                    color = FixPopColors.Warning,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.End
+        ) {
+            FixPopPrimaryButton(
+                text = "OK",
+                onClick = onDismiss,
+                contentPadding = PaddingValues(
+                    horizontal = FixPopSpacing.GutterXl,
+                    vertical = FixPopSpacing.GutterSm
+                )
+            )
+        }
+    }
+}
+
+@Composable
+private fun TriggerWarningInlineRow(message: String) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.Top,
+        horizontalArrangement = Arrangement.spacedBy(FixPopSpacing.GutterXs)
+    ) {
+        Icon(
+            imageVector = Icons.Rounded.WarningAmber,
+            contentDescription = "Warning",
+            tint = FixPopColors.Warning,
+            modifier = Modifier
+                .padding(top = 1.dp)
+                .size(16.dp)
+        )
+        Text(
+            text = message,
+            style = FixPopTextStyles.BodySm,
+            color = FixPopColors.Warning
+        )
+    }
+}
+
+@Composable
 private fun EditableCommandCard(
     command: SnippetEntity,
     onTest: () -> Unit,
@@ -555,6 +683,7 @@ private fun EditableCommandCard(
     }
 }
 
+@OptIn(ExperimentalComposeUiApi::class)
 @Composable
 private fun AddCustomCommandCard(
     form: CommandsViewModel.CommandFormState,
@@ -569,8 +698,12 @@ private fun AddCustomCommandCard(
         animationSpec = tween(durationMillis = FixPopMotion.StateChangeMs),
         label = "addCommandChevron"
     )
+    val hasSimilarityWarning = form.triggerError == null && !form.triggerWarning.isNullOrBlank()
 
-    FixPopCard(verticalSpacing = FixPopSpacing.GutterMd) {
+    FixPopCard(
+        modifier = Modifier.semantics { testTagsAsResourceId = true },
+        verticalSpacing = FixPopSpacing.GutterMd
+    ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -604,16 +737,22 @@ private fun AddCustomCommandCard(
             Column(verticalArrangement = Arrangement.spacedBy(FixPopSpacing.GutterMd)) {
                 FixPopDivider()
 
-                FixPopTextField(
-                    value = form.trigger,
-                    onValueChange = onTriggerChange,
-                    label = "Command name",
-                    placeholder = "${triggerPrefix}tldr",
-                    errorText = form.triggerError,
-                    monospace = true,
-                    singleLine = true,
-                    enabled = !form.isSaving
-                )
+                Column(verticalArrangement = Arrangement.spacedBy(FixPopSpacing.GutterXs)) {
+                    FixPopTextField(
+                        value = form.trigger,
+                        onValueChange = onTriggerChange,
+                        label = "Command name",
+                        placeholder = "${triggerPrefix}tldr",
+                        errorText = form.triggerError,
+                        monospace = true,
+                        singleLine = true,
+                        enabled = !form.isSaving,
+                        fieldTestTag = "add_command_trigger_input"
+                    )
+                    if (hasSimilarityWarning) {
+                        TriggerWarningInlineRow(message = form.triggerWarning.orEmpty())
+                    }
+                }
 
                 FixPopTextField(
                     value = form.body,
@@ -624,14 +763,22 @@ private fun AddCustomCommandCard(
                     singleLine = false,
                     minLines = 2,
                     maxLines = 5,
-                    enabled = !form.isSaving
+                    enabled = !form.isSaving,
+                    fieldTestTag = "add_command_body_input"
                 )
 
+                val saveLabel = when {
+                    form.isSaving -> "Saving…"
+                    hasSimilarityWarning -> "Save anyway"
+                    else -> "Save Command"
+                }
                 FixPopPrimaryButton(
-                    text = if (form.isSaving) "Saving…" else "Save Command",
+                    text = saveLabel,
                     onClick = onSave,
-                    enabled = !form.isSaving,
-                    modifier = Modifier.fillMaxWidth()
+                    enabled = !form.isSaving && form.triggerError == null,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("add_command_save_button")
                 )
             }
         }
@@ -647,6 +794,8 @@ private fun EditCommandDialog(
     onDismiss: () -> Unit,
     onSave: () -> Unit
 ) {
+    val hasSimilarityWarning = form.triggerError == null && !form.triggerWarning.isNullOrBlank()
+
     Dialog(onDismissRequest = { if (!form.isSaving) onDismiss() }) {
         FixPopCard(
             modifier = Modifier.verticalScroll(rememberScrollState()),
@@ -658,16 +807,21 @@ private fun EditCommandDialog(
                 color = FixPopColors.OnSurface
             )
 
-            FixPopTextField(
-                value = form.trigger,
-                onValueChange = onTriggerChange,
-                label = "Command name",
-                placeholder = "${triggerPrefix}tldr",
-                errorText = form.triggerError,
-                monospace = true,
-                singleLine = true,
-                enabled = !form.isSaving
-            )
+            Column(verticalArrangement = Arrangement.spacedBy(FixPopSpacing.GutterXs)) {
+                FixPopTextField(
+                    value = form.trigger,
+                    onValueChange = onTriggerChange,
+                    label = "Command name",
+                    placeholder = "${triggerPrefix}tldr",
+                    errorText = form.triggerError,
+                    monospace = true,
+                    singleLine = true,
+                    enabled = !form.isSaving
+                )
+                if (hasSimilarityWarning) {
+                    TriggerWarningInlineRow(message = form.triggerWarning.orEmpty())
+                }
+            }
 
             FixPopTextField(
                 value = form.body,
@@ -691,10 +845,15 @@ private fun EditCommandDialog(
                     onClick = onDismiss,
                     enabled = !form.isSaving
                 )
+                val saveLabel = when {
+                    form.isSaving -> "Saving…"
+                    hasSimilarityWarning -> "Save anyway"
+                    else -> "Save"
+                }
                 FixPopPrimaryButton(
-                    text = if (form.isSaving) "Saving…" else "Save",
+                    text = saveLabel,
                     onClick = onSave,
-                    enabled = !form.isSaving,
+                    enabled = !form.isSaving && form.triggerError == null,
                     contentPadding = PaddingValues(
                         horizontal = FixPopSpacing.GutterXl,
                         vertical = FixPopSpacing.GutterSm

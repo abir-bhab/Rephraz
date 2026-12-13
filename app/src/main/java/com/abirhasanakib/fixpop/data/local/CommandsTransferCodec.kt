@@ -3,6 +3,8 @@ package com.abirhasanakib.fixpop.data.local
 
 import com.abirhasanakib.fixpop.data.local.entity.SnippetEntity
 import com.abirhasanakib.fixpop.engine.ModelPreferences
+import com.abirhasanakib.fixpop.service.TriggerEngine
+import com.abirhasanakib.fixpop.service.TriggerSimilarityChecker
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -32,8 +34,18 @@ object CommandsTransferCodec {
         data class Invalid(val errorMessage: String = INVALID_FILE_ERROR) : ParseResult()
     }
 
+    data class ImportSimilarityWarning(
+        val importedTrigger: String,
+        val similarToTrigger: String
+    )
+
     sealed class ImportOutcome {
-        data class Success(val addedCount: Int, val updatedCount: Int) : ImportOutcome() {
+        data class Success(
+            val addedCount: Int,
+            val updatedCount: Int = 0,
+            val skippedDuplicates: List<String> = emptyList(),
+            val similarWarnings: List<ImportSimilarityWarning> = emptyList()
+        ) : ImportOutcome() {
             val totalCount: Int get() = addedCount + updatedCount
         }
         data class Invalid(val errorMessage: String = INVALID_FILE_ERROR) : ImportOutcome()
@@ -199,14 +211,20 @@ object CommandsTransferCodec {
     }
 
     /**
-     * Validate and merge imported commands/snippets into existing stored entries without
-     * deleting unrelated user items or touching keys.
+     * Validate and import commands/snippets into existing stored entries without
+     * deleting unrelated user items or touching keys (Item 3 rule 7).
+     *
+     * - Exact duplicates (against existing stored commands or local engine triggers)
+     *   are skipped and listed in [ImportOutcome.Success.skippedDuplicates] — never silently imported.
+     * - Similar triggers are imported and listed in [ImportOutcome.Success.similarWarnings].
+     * - Clean-state imports (empty [existingCommands]) restore every exported command intact (Check V4).
      */
     suspend fun applyImport(
         rawJson: String,
         existingCommands: List<SnippetEntity>,
         onInsert: suspend (SnippetEntity) -> Unit,
-        onUpdate: suspend (SnippetEntity) -> Unit,
+        @Suppress("UNUSED_PARAMETER")
+        onUpdate: suspend (SnippetEntity) -> Unit = {},
         activePrefix: String = ModelPreferences.DEFAULT_TRIGGER_PREFIX
     ): ImportOutcome {
         val parsed = parseImportJson(rawJson, activePrefix)
@@ -214,28 +232,58 @@ object CommandsTransferCodec {
             return ImportOutcome.Invalid(parsed.errorMessage)
         }
         val incoming = (parsed as ParseResult.Valid).commands
-        val existingByTrigger = existingCommands.associateBy { it.trigger.trim().lowercase() }
+        val effectivePrefix = ModelPreferences.sanitizeTriggerPrefix(activePrefix)
+            ?: ModelPreferences.DEFAULT_TRIGGER_PREFIX
 
-        var added = 0
-        var updated = 0
-        for (item in incoming) {
-            val key = item.trigger.trim().lowercase()
-            val match = existingByTrigger[key]
-            if (match != null) {
-                onUpdate(
-                    match.copy(
-                        trigger = item.trigger,
-                        body = item.body,
-                        label = item.label,
-                        isAi = item.isAi
-                    )
-                )
-                updated++
-            } else {
-                onInsert(item)
-                added++
+        val knownTriggers = mutableListOf<String>()
+        TriggerSimilarityChecker.LOCAL_ENGINE_BODIES.forEach { body ->
+            knownTriggers.add("$effectivePrefix$body")
+        }
+        existingCommands.forEach { existing ->
+            val body = TriggerEngine.stripPrefix(existing.trigger, effectivePrefix)
+            if (body.isNotEmpty()) {
+                knownTriggers.add("$effectivePrefix$body")
             }
         }
-        return ImportOutcome.Success(addedCount = added, updatedCount = updated)
+
+        var added = 0
+        val skippedDuplicates = mutableListOf<String>()
+        val similarWarnings = mutableListOf<ImportSimilarityWarning>()
+
+        for (item in incoming) {
+            when (
+                val check = TriggerSimilarityChecker.check(
+                    rawTrigger = item.trigger,
+                    activePrefix = effectivePrefix,
+                    existingTriggers = knownTriggers
+                )
+            ) {
+                is TriggerSimilarityChecker.CheckResult.ExactDuplicate -> {
+                    skippedDuplicates.add(check.existingTrigger)
+                }
+                is TriggerSimilarityChecker.CheckResult.Similar -> {
+                    onInsert(item)
+                    added++
+                    knownTriggers.add(item.trigger)
+                    similarWarnings.add(
+                        ImportSimilarityWarning(
+                            importedTrigger = item.trigger,
+                            similarToTrigger = check.closestTrigger
+                        )
+                    )
+                }
+                is TriggerSimilarityChecker.CheckResult.None -> {
+                    onInsert(item)
+                    added++
+                    knownTriggers.add(item.trigger)
+                }
+            }
+        }
+        return ImportOutcome.Success(
+            addedCount = added,
+            updatedCount = 0,
+            skippedDuplicates = skippedDuplicates,
+            similarWarnings = similarWarnings
+        )
     }
 }

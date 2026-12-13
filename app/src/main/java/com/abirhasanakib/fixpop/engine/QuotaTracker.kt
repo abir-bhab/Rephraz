@@ -345,6 +345,17 @@ class QuotaTracker private constructor(
     }
 
     /**
+     * Return an immutable snapshot of per-model health stats recorded for [keyFingerprint]
+     * (or global default bucket when null) (Item 14).
+     */
+    fun getModelHealthSnapshot(keyFingerprint: String? = null): Map<String, ModelHealthStats> {
+        val scope = normalizeScope(keyFingerprint)
+        return synchronized(lock) {
+            healthStatsByScope[scope]?.toMap().orEmpty()
+        }
+    }
+
+    /**
      * Mark [modelId] as daily-quota exhausted until [resetEpochMs] (defaults to next Pacific midnight).
      */
     fun markExhausted(modelId: String, resetEpochMs: Long? = null): Long {
