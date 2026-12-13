@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">FixPop</string>
+    <string name="app_name">Rephraz</string>
     <string name="process_text_label">AI Transform</string>
-    <string name="accessibility_service_description">FixPop monitors text input fields across all apps to detect trigger commands (e.g., ?fix, ?sig). When a trigger is found, it replaces the command with your saved snippet or AI-generated text. No keystrokes or personal data are stored or transmitted beyond the triggered command text.</string>
+    <string name="accessibility_service_description">Rephraz monitors text input fields across all apps to detect trigger commands (e.g., ?fix, ?sig). When a trigger is found, it replaces the command with your saved snippet or AI-generated text. No keystrokes or personal data are stored or transmitted beyond the triggered command text.</string>
 </resources>

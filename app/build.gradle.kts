@@ -7,11 +7,11 @@ plugins {
 }
 
 android {
-    namespace = "com.abirhasanakib.fixpop"
+    namespace = "com.abirhasanakib.rephraz"
     compileSdk = 34
 
     defaultConfig {
-        applicationId = "com.abirhasanakib.fixpop"
+        applicationId = "com.abirhasanakib.rephraz"
         minSdk = 26
         targetSdk = 34
         versionCode = 1
