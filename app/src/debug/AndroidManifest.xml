@@ -6,7 +6,7 @@
 
         <!-- Debug-only test harness activity for AccessibilityService emulator stress tests -->
         <activity
-            android:name="com.abirhasanakib.fixpop.debug.TestEditorActivity"
+            android:name="com.abirhasanakib.rephraz.debug.TestEditorActivity"
             android:exported="true"
             android:windowSoftInputMode="stateHidden|adjustResize" />
 
