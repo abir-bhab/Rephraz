@@ -148,12 +148,14 @@ class ReplacingIndicatorOverlay(
 
         val view = TinyArcSpinnerView(
             context = serviceContext,
+            touchSizePx = touchSizePx,
             visualSizePx = dpToPx(VISUAL_SIZE_DP).toFloat(),
             strokeWidthPx = dpToPx(2f).toFloat(),
             borderWidthPx = dpToPx(1f).toFloat()
         ).apply {
             contentDescription = "Cancel text replacement"
             isClickable = true
+            setWillNotDraw(false)
             setOnClickListener {
                 hideOnMain()
                 onCancelTap()
@@ -166,13 +168,21 @@ class ReplacingIndicatorOverlay(
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
             this.x = x
             this.y = y
             title = "FixPopReplacingIndicator"
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                fitInsetsTypes = 0
+            }
         }
 
         runCatching {
@@ -180,6 +190,7 @@ class ReplacingIndicatorOverlay(
             spinnerView = view
             layoutParams = params
             isShowing = true
+            view.invalidate()
             view.startSpinning()
         }.onFailure { e ->
             Log.w(TAG, "Failed adding TYPE_ACCESSIBILITY_OVERLAY spinner", e)
@@ -265,6 +276,7 @@ class ReplacingIndicatorOverlay(
      */
     private class TinyArcSpinnerView(
         context: Context,
+        private val touchSizePx: Int,
         private val visualSizePx: Float,
         strokeWidthPx: Float,
         borderWidthPx: Float
@@ -291,6 +303,10 @@ class ReplacingIndicatorOverlay(
         private val arcRect = RectF()
         private var sweepAngleOffset = 0f
         private var animator: ValueAnimator? = null
+
+        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+            setMeasuredDimension(touchSizePx, touchSizePx)
+        }
 
         fun startSpinning() {
             if (animator?.isRunning == true) return
