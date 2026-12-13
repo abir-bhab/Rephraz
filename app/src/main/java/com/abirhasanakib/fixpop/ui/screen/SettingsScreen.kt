@@ -61,10 +61,7 @@ import com.abirhasanakib.fixpop.data.secure.KeyManager
 import com.abirhasanakib.fixpop.data.secure.KeyManager.Provider
 import com.abirhasanakib.fixpop.engine.ModelCatalog
 import com.abirhasanakib.fixpop.engine.ModelDescriptor
-import com.abirhasanakib.fixpop.engine.ModelFailureKind
-import com.abirhasanakib.fixpop.engine.ModelQuotaInfo
 import com.abirhasanakib.fixpop.engine.SpeedMode
-import com.abirhasanakib.fixpop.engine.UserMessages
 import com.abirhasanakib.fixpop.ui.components.BadgeTone
 import com.abirhasanakib.fixpop.ui.components.FixPopCard
 import com.abirhasanakib.fixpop.ui.components.FixPopDestructiveButton
@@ -93,10 +90,10 @@ private val PRESET_TRIGGER_SYMBOLS = listOf("?", "!", "/")
  * Calm Dark Settings screen (engine-backed controls only).
  *
  * Sections:
- * - Model: Provider selector, optional OpenAI/Ollama Base URL, live scrollable text-generation
- *   Model Picker (zero item cap), Refresh models action, and active/quota indicators.
- * - Writing: Speed pills (Fast / Balanced / Quality) applied to whichever model is chosen.
- * - Behaviour: Trigger Symbol (?, !, /, Custom) with automatic trigger migration.
+ * - Model: Provider selector, optional OpenAI/Ollama Base URL, name-only Model selector and
+ *   best-first scrollable text-generation Model Picker, Refresh models action.
+ * - Writing: Speed pills (Fast / Balanced / Quality), Trigger Symbol (?, !, /, Custom),
+ *   and Show fixing indicator toggle (default ON).
  * - Privacy: Save History toggle (default ON) and Clear History with confirmation dialog (no Excluded Apps).
  * - About: FixPop, Version 1.0, credit, Guided Setup, Check for updates, Copy & Reset Diagnostics.
  */
@@ -112,6 +109,7 @@ fun SettingsScreen(
     val keysState by viewModel.keysState.collectAsStateWithLifecycle()
     val speedMode by viewModel.speedMode.collectAsStateWithLifecycle()
     val triggerPrefix by viewModel.triggerPrefix.collectAsStateWithLifecycle()
+    val showFixingIndicator by viewModel.showFixingIndicator.collectAsStateWithLifecycle()
     val saveHistoryEnabled by viewModel.saveHistoryEnabled.collectAsStateWithLifecycle()
     val pinnedModels by viewModel.pinnedModels.collectAsStateWithLifecycle()
     val availableModels by viewModel.availableModels.collectAsStateWithLifecycle()
@@ -129,31 +127,27 @@ fun SettingsScreen(
     var diagnosticsCopied by remember { mutableStateOf(false) }
     var localFeedback by remember { mutableStateOf<String?>(null) }
 
-    val visibleProviderModels = remember(activeProvider, availableModels, unavailableState, keysState, openAiBaseUrl) {
-        viewModel.visibleAvailableModels(
-            provider = activeProvider,
-            modelsByProvider = availableModels,
-            unavailableByKey = unavailableState
-        )
-    }
     val effectiveModel = remember(activeProvider, pinnedModels, availableModels, openAiBaseUrl, engineState) {
         viewModel.effectiveModelFor(activeProvider)
     }
-    val filteredModels = remember(activeProvider, availableModels, unavailableState, keysState, openAiBaseUrl, modelSearchQuery) {
+    val filteredModels = remember(
+        activeProvider,
+        pinnedModels,
+        availableModels,
+        unavailableState,
+        quotaState,
+        keysState,
+        openAiBaseUrl,
+        modelSearchQuery
+    ) {
         viewModel.filteredAvailableModels(
             provider = activeProvider,
             modelsByProvider = availableModels,
             query = modelSearchQuery,
-            unavailableByKey = unavailableState
+            unavailableByKey = unavailableState,
+            quotas = quotaState
         )
     }
-
-    val activeModelQuota = quotaState[ModelCatalog.normalizeModelId(effectiveModel)]
-    val activeModelUnavailable = viewModel.isModelUnavailable(
-        provider = activeProvider,
-        modelId = effectiveModel,
-        unavailableByKey = unavailableState
-    )
 
     LaunchedEffect(toastMessage) {
         if (toastMessage != null) {
@@ -272,24 +266,11 @@ fun SettingsScreen(
                                 )
                             }
 
-                            val modelStatusDetail = buildActiveModelSubtitle(
-                                provider = activeProvider,
-                                totalModelsCount = visibleProviderModels.size,
-                                quotaInfo = activeModelQuota,
-                                isUnavailable = activeModelUnavailable
-                            )
-
                             SelectorField(
                                 primaryText = effectiveModel,
-                                secondaryText = modelStatusDetail,
+                                secondaryText = null,
                                 monospacePrimary = true,
-                                statusBadge = when {
-                                    activeModelUnavailable -> "Unavailable" to BadgeTone.DANGER
-                                    activeModelQuota?.lastFailureKind == ModelFailureKind.NO_CREDITS ->
-                                        "No credits" to BadgeTone.DANGER
-                                    activeModelQuota?.isExhausted == true -> "Limit reached" to BadgeTone.WARNING
-                                    else -> "Selected" to BadgeTone.MINT
-                                },
+                                statusBadge = "Selected" to BadgeTone.MINT,
                                 onClick = {
                                     viewModel.clearModelSearchQuery()
                                     showModelPickerDialog = true
@@ -306,78 +287,95 @@ fun SettingsScreen(
                 }
             }
 
-            // ── Writing / Speed Section (NO Writing Modes; applies to the selected model) ──
+            // ── Writing Section (Speed, Trigger Symbol, Show fixing indicator; no Behaviour header) ──
             item(key = "writing_section") {
+                val isCustomPrefix = triggerPrefix !in PRESET_TRIGGER_SYMBOLS
                 Column(verticalArrangement = Arrangement.spacedBy(FixPopSpacing.CardGap)) {
                     FixPopSectionHeader(title = "Writing")
 
-                    FixPopCard(verticalSpacing = FixPopSpacing.GutterSm) {
-                        Text(
-                            text = "Speed",
-                            style = FixPopTextStyles.BodyLg,
-                            color = FixPopColors.OnSurface
-                        )
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(FixPopSpacing.GutterSm)
+                    FixPopDividedCard {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(FixPopSpacing.CardPad),
+                            verticalArrangement = Arrangement.spacedBy(FixPopSpacing.GutterSm)
                         ) {
-                            SpeedMode.entries.forEach { mode ->
-                                FixPopPillChip(
-                                    text = mode.displayName,
-                                    selected = speedMode == mode,
-                                    onClick = { viewModel.setSpeedMode(mode) },
-                                    modifier = Modifier.weight(1f)
-                                )
+                            Text(
+                                text = "Speed",
+                                style = FixPopTextStyles.BodyLg,
+                                color = FixPopColors.OnSurface
+                            )
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(FixPopSpacing.GutterSm)
+                            ) {
+                                SpeedMode.entries.forEach { mode ->
+                                    FixPopPillChip(
+                                        text = mode.displayName,
+                                        selected = speedMode == mode,
+                                        onClick = { viewModel.setSpeedMode(mode) },
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
                             }
-                        }
 
-                        Text(
-                            text = speedMode.subtitle,
-                            style = FixPopTextStyles.BodySm,
-                            color = FixPopColors.OnSurfaceMuted
-                        )
-                    }
-                }
-            }
-
-            // ── Behaviour Section (Item 10: Trigger Symbol) ──
-            item(key = "behaviour_section") {
-                val isCustomPrefix = triggerPrefix !in PRESET_TRIGGER_SYMBOLS
-                Column(verticalArrangement = Arrangement.spacedBy(FixPopSpacing.CardGap)) {
-                    FixPopSectionHeader(title = "Behaviour")
-
-                    FixPopCard(verticalSpacing = FixPopSpacing.GutterSm) {
-                        Text(
-                            text = "Trigger Symbol",
-                            style = FixPopTextStyles.BodyLg,
-                            color = FixPopColors.OnSurface
-                        )
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(FixPopSpacing.GutterSm)
-                        ) {
-                            PRESET_TRIGGER_SYMBOLS.forEach { symbol ->
-                                FixPopPillChip(
-                                    text = symbol,
-                                    selected = triggerPrefix == symbol,
-                                    onClick = { viewModel.setTriggerPrefix(symbol) },
-                                    modifier = Modifier.weight(1f)
-                                )
-                            }
-                            FixPopPillChip(
-                                text = "Custom",
-                                selected = isCustomPrefix,
-                                onClick = { showCustomTriggerDialog = true },
-                                modifier = Modifier.weight(1.3f)
+                            Text(
+                                text = speedMode.subtitle,
+                                style = FixPopTextStyles.BodySm,
+                                color = FixPopColors.OnSurfaceMuted
                             )
                         }
 
-                        Text(
-                            text = "Commands start with this symbol, e.g. ${triggerPrefix}fix",
-                            style = FixPopTextStyles.BodySm,
-                            color = FixPopColors.OnSurfaceMuted
+                        FixPopDivider()
+
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(FixPopSpacing.CardPad),
+                            verticalArrangement = Arrangement.spacedBy(FixPopSpacing.GutterSm)
+                        ) {
+                            Text(
+                                text = "Trigger Symbol",
+                                style = FixPopTextStyles.BodyLg,
+                                color = FixPopColors.OnSurface
+                            )
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(FixPopSpacing.GutterSm)
+                            ) {
+                                PRESET_TRIGGER_SYMBOLS.forEach { symbol ->
+                                    FixPopPillChip(
+                                        text = symbol,
+                                        selected = triggerPrefix == symbol,
+                                        onClick = { viewModel.setTriggerPrefix(symbol) },
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                                FixPopPillChip(
+                                    text = "Custom",
+                                    selected = isCustomPrefix,
+                                    onClick = { showCustomTriggerDialog = true },
+                                    modifier = Modifier.weight(1.3f)
+                                )
+                            }
+
+                            Text(
+                                text = "Commands start with this symbol, e.g. ${triggerPrefix}fix",
+                                style = FixPopTextStyles.BodySm,
+                                color = FixPopColors.OnSurfaceMuted
+                            )
+                        }
+
+                        FixPopDivider()
+
+                        FixPopToggleRow(
+                            title = "Show fixing indicator",
+                            description = "Show a small spinner beside your text while a replacement is running. Tap it to cancel.",
+                            checked = showFixingIndicator,
+                            onCheckedChange = viewModel::setShowFixingIndicator,
+                            modifier = Modifier.padding(FixPopSpacing.CardPad)
                         )
                     }
                 }
@@ -626,19 +624,14 @@ fun SettingsScreen(
         )
     }
 
-    // ── Scrollable Model Picker Dialog (ALL text models selectable, zero item cap) ──
+    // ── Scrollable Model Picker Dialog (ALL text models selectable, name-only rows, ordered best-first) ──
     if (showModelPickerDialog) {
         ModelPickerDialog(
             provider = activeProvider,
             selectedModel = effectiveModel,
-            totalModelsCount = visibleProviderModels.size,
             filteredModels = filteredModels,
             searchQuery = modelSearchQuery,
             isRefreshing = isRefreshingModels,
-            quotaState = quotaState,
-            isModelUnavailable = { modelId ->
-                viewModel.isModelUnavailable(activeProvider, modelId, unavailableState)
-            },
             onSearchQueryChange = viewModel::updateModelSearchQuery,
             onRefresh = viewModel::refreshModels,
             onSelectModel = { modelId ->
@@ -712,8 +705,7 @@ private fun SelectorField(
                     text = primaryText,
                     style = if (monospacePrimary) FixPopTextStyles.MonoMd else FixPopTextStyles.BodyMd,
                     color = FixPopColors.OnSurface,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                    softWrap = true
                 )
                 if (!secondaryText.isNullOrBlank()) {
                     Text(
@@ -841,12 +833,9 @@ private fun ProviderPickerDialog(
 private fun ModelPickerDialog(
     provider: Provider,
     selectedModel: String,
-    totalModelsCount: Int,
     filteredModels: List<ModelDescriptor>,
     searchQuery: String,
     isRefreshing: Boolean,
-    quotaState: Map<String, ModelQuotaInfo>,
-    isModelUnavailable: (String) -> Boolean,
     onSearchQueryChange: (String) -> Unit,
     onRefresh: () -> Unit,
     onSelectModel: (String) -> Unit,
@@ -896,7 +885,7 @@ private fun ModelPickerDialog(
                             color = FixPopColors.OnSurface
                         )
                         Text(
-                            text = "${provider.displayName} · $totalModelsCount models",
+                            text = provider.displayName,
                             style = FixPopTextStyles.BodySm,
                             color = FixPopColors.OnSurfaceMuted
                         )
@@ -928,7 +917,7 @@ private fun ModelPickerDialog(
                     placeholder = "Filter models…"
                 )
 
-                // Scrollable list of ALL text-generation models (zero cap, no Auto row)
+                // Scrollable list of ALL text-generation models (zero cap, name-only rows, ordered best-first)
                 LazyColumn(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -961,24 +950,10 @@ private fun ModelPickerDialog(
                             key = { it.id }
                         ) { model ->
                             val isSelected = ModelCatalog.normalizeModelId(model.id) == normalizedSelected
-                            val unavailable = isModelUnavailable(model.id)
-                            val quotaInfo = quotaState[ModelCatalog.normalizeModelId(model.id)]
-
-                            val subtitle = model.displayName
-                                .takeIf { it.isNotBlank() && !it.equals(model.id, ignoreCase = true) }
-
-                            val statusBadge = resolveModelBadge(
-                                model = model,
-                                quotaInfo = quotaInfo,
-                                isUnavailable = unavailable
-                            )
 
                             ModelOptionRow(
                                 title = model.id,
-                                subtitle = subtitle,
                                 isSelected = isSelected,
-                                badge = statusBadge,
-                                dimmed = unavailable,
                                 onClick = { onSelectModel(model.id) }
                             )
                         }
@@ -992,19 +967,12 @@ private fun ModelPickerDialog(
 @Composable
 private fun ModelOptionRow(
     title: String,
-    subtitle: String?,
     isSelected: Boolean,
-    badge: Pair<String, BadgeTone>?,
-    dimmed: Boolean = false,
     onClick: () -> Unit
 ) {
     val containerColor = if (isSelected) FixPopColors.MintContainer else FixPopColors.SurfaceElevated
     val borderColor = if (isSelected) FixPopColors.Mint else FixPopColors.BorderSubtle
-    val titleColor = when {
-        isSelected -> FixPopColors.OnMintContainer
-        dimmed -> FixPopColors.OnSurfaceMuted
-        else -> FixPopColors.OnSurface
-    }
+    val titleColor = if (isSelected) FixPopColors.OnMintContainer else FixPopColors.OnSurface
 
     Surface(
         onClick = onClick,
@@ -1023,38 +991,13 @@ private fun ModelOptionRow(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(FixPopSpacing.GutterSm)
         ) {
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(2.dp)
-            ) {
-                Text(
-                    text = title,
-                    style = FixPopTextStyles.MonoMd,
-                    color = titleColor,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                if (!subtitle.isNullOrBlank()) {
-                    Text(
-                        text = subtitle,
-                        style = FixPopTextStyles.BodySm,
-                        color = if (isSelected) {
-                            FixPopColors.OnMintContainer.copy(alpha = 0.85f)
-                        } else {
-                            FixPopColors.OnSurfaceMuted
-                        },
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-            }
-
-            if (badge != null) {
-                FixPopStatusBadge(
-                    text = badge.first,
-                    tone = badge.second
-                )
-            }
+            Text(
+                text = title,
+                style = FixPopTextStyles.MonoMd,
+                color = titleColor,
+                softWrap = true,
+                modifier = Modifier.weight(1f)
+            )
 
             if (isSelected) {
                 Icon(
@@ -1222,57 +1165,4 @@ private fun ClearHistoryConfirmDialog(
             }
         }
     }
-}
-
-private fun buildActiveModelSubtitle(
-    provider: Provider,
-    totalModelsCount: Int,
-    quotaInfo: ModelQuotaInfo?,
-    isUnavailable: Boolean
-): String {
-    val parts = mutableListOf<String>()
-    when {
-        isUnavailable -> parts.add("Unavailable for this key")
-        quotaInfo?.lastFailureKind == ModelFailureKind.NO_CREDITS ->
-            parts.add(UserMessages.noCreditsCaption(provider))
-        quotaInfo?.isExhausted == true -> parts.add("Daily limit reached")
-        quotaInfo != null && quotaInfo.successCount == 0 && quotaInfo.failedCount > 0 ->
-            parts.add(UserMessages.failureReasonCaption(quotaInfo.lastFailureKind, provider = provider))
-        quotaInfo != null && quotaInfo.dailyLimit != null && quotaInfo.dailyLimit > 0 ->
-            parts.add("${quotaInfo.successCount} of ${quotaInfo.dailyLimit} used today")
-        quotaInfo != null && quotaInfo.successCount > 0 ->
-            parts.add("${quotaInfo.successCount} used today")
-        else -> parts.add("Selected")
-    }
-    if (totalModelsCount > 0) {
-        parts.add("$totalModelsCount available")
-    }
-    return parts.joinToString(" · ")
-}
-
-private fun resolveModelBadge(
-    model: ModelDescriptor,
-    quotaInfo: ModelQuotaInfo?,
-    isUnavailable: Boolean
-): Pair<String, BadgeTone>? {
-    if (isUnavailable) return "Unavailable" to BadgeTone.DANGER
-    if (quotaInfo?.lastFailureKind == ModelFailureKind.NO_CREDITS) return "No credits" to BadgeTone.DANGER
-    if (quotaInfo?.isExhausted == true) return "Limit reached" to BadgeTone.WARNING
-    if (model.dailyFreeLimit == 0) return "0 free/day" to BadgeTone.WARNING
-    if (quotaInfo != null && quotaInfo.successCount == 0 && quotaInfo.failedCount > 0) {
-        return "0 worked · ${quotaInfo.failedCount} tried" to BadgeTone.WARNING
-    }
-    if (quotaInfo != null && quotaInfo.successCount > 0) {
-        val label = if (quotaInfo.dailyLimit != null && quotaInfo.dailyLimit > 0) {
-            "${quotaInfo.successCount}/${quotaInfo.dailyLimit}"
-        } else {
-            "${quotaInfo.successCount} used"
-        }
-        return label to BadgeTone.NEUTRAL
-    }
-    val limit = model.dailyFreeLimit
-    if (limit != null && limit > 0) {
-        return "$limit/day" to BadgeTone.NEUTRAL
-    }
-    return null
 }

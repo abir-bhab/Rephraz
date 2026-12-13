@@ -62,6 +62,18 @@ interface TextFieldPort {
     }
 
     /**
+     * Called immediately when an async AI replacement trigger is accepted so platform
+     * implementations can display a non-blocking progress indicator beside the field (Item 1).
+     */
+    fun onAiReplacementStarted() {}
+
+    /**
+     * Called as soon as an async AI replacement writes its result, fails, or is cancelled
+     * so platform implementations can dismiss any progress indicator immediately (Item 1).
+     */
+    fun onAiReplacementFinished() {}
+
+    /**
      * Called once a dispatched local or async operation completes (success, error, or cancellation)
      * so platform implementations can release any held resources (e.g. AccessibilityNodeInfo).
      */
@@ -136,6 +148,9 @@ class ReplacementCoordinator(
     @Volatile
     private var activeJob: Job? = null
 
+    @Volatile
+    private var activePort: TextFieldPort? = null
+
     private val requestIdGen = java.util.concurrent.atomic.AtomicLong(0L)
 
     @Volatile
@@ -185,16 +200,43 @@ class ReplacementCoordinator(
     }
 
     /**
-     * Cancel any in-flight work and clear transient locks/cooldowns.
-     * Called on service connect, unbind, interrupt, and destroy.
+     * Cancel any in-flight AI replacement cleanly when the user taps the progress spinner (Item 1).
+     * Leaves the original text in the field untouched and does not set a failure cooldown.
+     *
+     * @return true if an active replacement was cancelled, false if idle.
      */
-    fun resetTransientState(reason: String, clearHistory: Boolean = false) {
+    fun cancelActiveReplacement(): Boolean {
+        if (!isReplacing) return false
         val jobToCancel = activeJob
+        val portToFinish = activePort
         activeRequestId = requestIdGen.incrementAndGet()
         replacingLoggedForRequestId = -1L
         replacingToastedForRequestId = -1L
         activeSourceNormalized = null
         activeJob = null
+        activePort = null
+        isReplacing = false
+        replacingSinceMs = 0L
+        runCatching { portToFinish?.onAiReplacementFinished() }
+        jobToCancel?.cancel()
+        ServiceDiagnostics.log("CANCELLED", "user tapped indicator")
+        syncHealth()
+        return true
+    }
+
+    /**
+     * Cancel any in-flight work and clear transient locks/cooldowns.
+     * Called on service connect, unbind, interrupt, and destroy.
+     */
+    fun resetTransientState(reason: String, clearHistory: Boolean = false) {
+        val jobToCancel = activeJob
+        val portToFinish = activePort
+        activeRequestId = requestIdGen.incrementAndGet()
+        replacingLoggedForRequestId = -1L
+        replacingToastedForRequestId = -1L
+        activeSourceNormalized = null
+        activeJob = null
+        activePort = null
         isReplacing = false
         replacingSinceMs = 0L
         cooldownText = null
@@ -205,6 +247,7 @@ class ReplacementCoordinator(
         settleUntilMs = 0L
         lastAppliedNormalized = null
         lastConsumedSourceNormalized = null
+        runCatching { portToFinish?.onAiReplacementFinished() }
         jobToCancel?.cancel()
         if (clearHistory) {
             undoHistory.clear()
@@ -231,13 +274,16 @@ class ReplacementCoordinator(
             val elapsed = if (replacingSinceMs > 0L) (now - replacingSinceMs) else 0L
             if (replacingSinceMs > 0L && elapsed > watchdogTimeoutMs) {
                 val stuckJob = activeJob
+                val stuckPort = activePort
                 activeRequestId = requestIdGen.incrementAndGet()
                 replacingLoggedForRequestId = -1L
                 replacingToastedForRequestId = -1L
                 activeSourceNormalized = null
                 activeJob = null
+                activePort = null
                 isReplacing = false
                 replacingSinceMs = 0L
+                runCatching { stuckPort?.onAiReplacementFinished() }
                 stuckJob?.cancel()
                 runCatching { clientProvider()?.resetClient("watchdog_${elapsed}ms") }
                 ServiceDiagnostics.log("WATCHDOG_RESET", "stuck=${elapsed}ms")
@@ -400,8 +446,10 @@ class ReplacementCoordinator(
         replacingLoggedForRequestId = -1L
         replacingToastedForRequestId = -1L
         activeSourceNormalized = TriggerEngine.normalizeForCompare(cleanString)
+        activePort = port
         isReplacing = true
         replacingSinceMs = now
+        runCatching { port.onAiReplacementStarted() }
         syncHealth()
 
         val instruction = registry.getInstruction(matchedTrigger)
@@ -636,6 +684,7 @@ class ReplacementCoordinator(
                     }
 
                     if (applied) {
+                        runCatching { port.onAiReplacementFinished() }
                         clearCooldown()
                         undoHistory.record(original = textToProcess, result = newText)
                         val modelSuffix = result.modelUsed?.let { " model=$it" } ?: ""
@@ -712,8 +761,10 @@ class ReplacementCoordinator(
             ServiceDiagnostics.log("EXEC_ERR", "$trigger ${elapsedMs}ms: ${e.javaClass.simpleName}: ${e.message}")
             port.showToast(UserMessages.UNEXPECTED, longDuration = true)
         } finally {
+            runCatching { port.onAiReplacementFinished() }
             if (activeRequestId == requestId) {
                 activeJob = null
+                activePort = null
                 isReplacing = false
                 replacingSinceMs = 0L
                 activeSourceNormalized = null

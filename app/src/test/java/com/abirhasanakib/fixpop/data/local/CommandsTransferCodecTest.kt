@@ -86,7 +86,7 @@ class CommandsTransferCodecTest {
     }
 
     @Test
-    fun applyImport_mergesNewAndUpdatedCommandsWithoutDeletingExistingCustomCommands() = runTest {
+    fun applyImport_skipsExactDuplicatesAndListsThem_importsNewWithoutDeletingExistingCustomCommands() = runTest {
         val existing = mutableListOf(
             SnippetEntity(id = 1L, trigger = "?fix", body = "Old fix", label = "Fix", isAi = true),
             SnippetEntity(id = 2L, trigger = "?mycustom", body = "Keep me untouched", label = "Custom", isAi = true)
@@ -97,6 +97,7 @@ class CommandsTransferCodecTest {
         val incomingJson = CommandsTransferCodec.exportToJson(
             listOf(
                 SnippetEntity(trigger = "?fix", body = "Updated fix", label = "Fix Updated", isAi = true),
+                SnippetEntity(trigger = "?fixup", body = "Polish lightly", label = "Fixup", isAi = true),
                 SnippetEntity(trigger = "?addr", body = "123 Main St", label = "Address", isAi = false)
             )
         )
@@ -110,14 +111,16 @@ class CommandsTransferCodecTest {
 
         assertTrue(outcome is CommandsTransferCodec.ImportOutcome.Success)
         val success = outcome as CommandsTransferCodec.ImportOutcome.Success
-        assertEquals(1, success.addedCount)
-        assertEquals(1, success.updatedCount)
-        assertEquals(1, inserted.size)
-        assertEquals("?addr", inserted.first().trigger)
-        assertFalse(inserted.first().isAi)
-        assertEquals(1, updated.size)
-        assertEquals(1L, updated.first().id)
-        assertEquals("Updated fix", updated.first().body)
+        assertEquals(2, success.addedCount)
+        assertEquals(0, success.updatedCount)
+        assertEquals(listOf("?fix"), success.skippedDuplicates)
+        assertEquals(1, success.similarWarnings.size)
+        assertEquals("?fixup", success.similarWarnings.first().importedTrigger)
+        assertEquals("?fix", success.similarWarnings.first().similarToTrigger)
+        assertEquals(2, inserted.size)
+        assertEquals(listOf("?fixup", "?addr"), inserted.map { it.trigger })
+        assertFalse(inserted[1].isAi)
+        assertTrue("Exact duplicates must be skipped, never silently overwritten", updated.isEmpty())
     }
 
     @Test

@@ -32,6 +32,9 @@ import org.json.JSONObject
 import java.io.IOException
 import java.io.InterruptedIOException
 import java.net.SocketTimeoutException
+import java.time.LocalDate
+import java.time.format.DateTimeFormatter
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resumeWithException
 
@@ -54,8 +57,8 @@ import kotlin.coroutines.resumeWithException
  *   unsupported model type, unreachable server, and single-key auth errors.
  * - Records honest success/failure telemetry and latency into [QuotaTracker] for display while
  *   preserving attempt-based internal quota protection.
- * - Enforces output faithfulness, same-language/same-script parity (including Bangla), and
- *   multi-language translation accuracy in [SYSTEM_GUARDRAIL].
+ * - Enforces output faithfulness, same-language/same-script parity (including Bangla),
+ *   multi-language translation accuracy in [SYSTEM_GUARDRAIL], and current-date grounding (Item 13).
  * - Never exposes full API keys in URLs, logs, or diagnostics (last 4 characters only).
  */
 class AiProviderClient(
@@ -72,6 +75,7 @@ class AiProviderClient(
     private val groqModelsListUrl: String = GROQ_MODELS_URL,
     private val retryDelayMs: (Int) -> Long = { attempt -> 300L * (1L shl (attempt - 1).coerceAtMost(2)) },
     private val clockMs: () -> Long = { System.currentTimeMillis() },
+    private val currentDateProvider: () -> LocalDate = { LocalDate.now() },
     private val onKeyValidationResult: ((Provider, Boolean) -> Unit)? = null,
     private val onDiagnostic: ((tag: String, detail: String) -> Unit)? = null,
     private val overallBudgetMs: Long = OVERALL_BUDGET_MS
@@ -112,6 +116,9 @@ class AiProviderClient(
 
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
+        private val CURRENT_DATE_FORMATTER: DateTimeFormatter =
+            DateTimeFormatter.ofPattern("EEEE, d MMMM yyyy", Locale.US)
+
         private val API_KEY_TOKEN_REGEX =
             Regex("""\b(?:AIza[A-Za-z0-9_-]{12,}|gsk_[A-Za-z0-9_-]{12,}|sk-[A-Za-z0-9_-]{12,})\b""")
         private val QUERY_KEY_REGEX =
@@ -137,6 +144,21 @@ class AiProviderClient(
                 "Output ONLY the transformed text with no quotes, backticks, markdown, code blocks, " +
                 "conversational intros (e.g., 'Here is...', 'Sure!'), explanations, or disclaimers; " +
                 "if empty or unprocessable, return the input unchanged."
+
+        /**
+         * Explicit current-date context line formatted strictly with [Locale.US] (Item 13).
+         */
+        internal fun formatCurrentDateContext(date: LocalDate): String {
+            val formatted = CURRENT_DATE_FORMATTER.format(date)
+            return "Current date: $formatted. For time-sensitive questions, answer as of this date. " +
+                "Do not include or mention this date in rewrite or editing outputs unless the user's text asks for it."
+        }
+
+        /**
+         * Full system context sent with every request across all providers (guardrail + current date).
+         */
+        internal fun buildSystemContext(date: LocalDate): String =
+            "$SYSTEM_GUARDRAIL\n\n${formatCurrentDateContext(date)}"
 
         /**
          * Build the default OkHttpClient tuned for mobile LLM latency with
@@ -1134,18 +1156,19 @@ class AiProviderClient(
     ): JSONObject {
         val family = ModelCatalog.modelFamily(candidate.modelId, Provider.GEMINI)
         val isGemma = family == ModelFamily.GEMMA
+        val systemContext = buildSystemContext(currentDateProvider())
 
         return JSONObject().apply {
             if (!isGemma) {
                 put("system_instruction", JSONObject().apply {
                     put("parts", JSONArray().apply {
-                        put(JSONObject().put("text", SYSTEM_GUARDRAIL))
+                        put(JSONObject().put("text", systemContext))
                     })
                 })
             }
 
             val userPrompt = if (isGemma) {
-                "$SYSTEM_GUARDRAIL\n\n$instruction\n\n---\n\n$payloadText"
+                "$systemContext\n\n$instruction\n\n---\n\n$payloadText"
             } else {
                 "$instruction\n\n---\n\n$payloadText"
             }
@@ -1256,12 +1279,13 @@ class AiProviderClient(
         instruction: String,
         maxOutputTokens: Int = DEFAULT_MAX_OUTPUT_TOKENS
     ): JSONObject {
+        val systemContext = buildSystemContext(currentDateProvider())
         return JSONObject().apply {
             put("model", model)
             put("messages", JSONArray().apply {
                 put(JSONObject().apply {
                     put("role", "system")
-                    put("content", SYSTEM_GUARDRAIL)
+                    put("content", systemContext)
                 })
                 put(JSONObject().apply {
                     put("role", "user")

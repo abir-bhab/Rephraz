@@ -1,0 +1,830 @@
+// app/src/androidTest/java/com/abirhasanakib/fixpop/ErrorFixRunBInstrumentationTest.kt
+package com.abirhasanakib.fixpop
+
+import android.app.Instrumentation
+import android.content.ClipboardManager
+import android.content.Context
+import android.database.sqlite.SQLiteDatabase
+import android.os.Environment
+import android.os.ParcelFileDescriptor
+import androidx.test.core.app.ActivityScenario
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import androidx.test.uiautomator.By
+import androidx.test.uiautomator.UiDevice
+import androidx.test.uiautomator.Until
+import com.abirhasanakib.fixpop.data.local.AppDatabase
+import com.abirhasanakib.fixpop.data.local.entity.SnippetEntity
+import com.abirhasanakib.fixpop.data.network.AiProviderClient
+import com.abirhasanakib.fixpop.data.secure.KeyManager
+import com.abirhasanakib.fixpop.debug.TestEditorActivity
+import com.abirhasanakib.fixpop.engine.ModelCatalog
+import com.abirhasanakib.fixpop.engine.ModelPreferences
+import com.abirhasanakib.fixpop.engine.QuotaTracker
+import com.abirhasanakib.fixpop.engine.SpeedMode
+import com.abirhasanakib.fixpop.service.ReplacingIndicatorPositioner
+import com.abirhasanakib.fixpop.service.ServiceDiagnostics
+import com.abirhasanakib.fixpop.service.TextReplaceService
+import com.abirhasanakib.fixpop.ui.MainActivity
+import kotlinx.coroutines.runBlocking
+import okhttp3.OkHttpClient
+import okhttp3.mockwebserver.Dispatcher
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import java.io.BufferedReader
+import java.io.File
+import java.io.InputStreamReader
+import java.net.InetAddress
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+
+/**
+ * End-to-end Android API 34 emulator instrumentation proofs for:
+ * - Item 1: TYPE_ACCESSIBILITY_OVERLAY replacement progress indicator beside EditText,
+ *   retry persistence, tap-to-cancel leaving field untouched, failure cleanup, toggle OFF.
+ * - Item 3: Inline amber similarity warning with "Save anyway" + soft-red exact duplicate block.
+ * - Item 11: History ~2.6-line collapsed previews, full-text copy while collapsed, tap to expand,
+ *   Bangla & emoji preservation, and collapsed/expanded emulator screenshots.
+ * - Item 12 & 14: Name-only Model card + Choose Model picker, full wrapped long model name,
+ *   best-first deterministic ordering across repeated opens, zero usage/tier metadata.
+ * - Item 19: Non-destructive Room database migration safety (version mismatch throws loudly
+ *   without wiping persisted custom commands, snippets, or edited prompts).
+ * - Check V3: Multi-paragraph (`\n\n`) formatting preserved through real EditText `ACTION_SET_TEXT`.
+ * - Banking apps note: Exact verbatim title & body on the shipped Onboarding Step 2 setup surface.
+ */
+@RunWith(AndroidJUnit4::class)
+class ErrorFixRunBInstrumentationTest {
+
+    companion object {
+        private const val DUMMY_KEY = "fixpop-runb-ui-dummy-key-8421"
+        private const val UI_TIMEOUT_MS = 10_000L
+        private const val SCREENSHOT_DIR = "/data/local/tmp/fixpop-screenshots"
+    }
+
+    @Test
+    fun item1_and_checkV3_replacingIndicatorOverlayLifecycleCancelToggleAndParagraphs() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val targetContext = instrumentation.targetContext
+        val device = UiDevice.getInstance(instrumentation)
+        val app = targetContext.applicationContext as FixPopApp
+        val container = app.container
+        val serviceComponent = "${targetContext.packageName}/${TextReplaceService::class.java.name}"
+
+        runShell(instrumentation, "settings put global hide_error_dialogs 1")
+        runShell(instrumentation, "input keyevent KEYCODE_WAKEUP")
+        runShell(instrumentation, "wm dismiss-keyguard")
+        runShell(instrumentation, "cmd statusbar collapse")
+        runShell(instrumentation, "am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS")
+        runShell(instrumentation, "appops set ${targetContext.packageName} ACCESS_RESTRICTED_SETTINGS allow")
+
+        val previousEnabledServices = runShell(instrumentation, "settings get secure enabled_accessibility_services").trim()
+        val previousAccessibilityEnabled = runShell(instrumentation, "settings get secure accessibility_enabled").trim()
+        val previousIndicatorSetting = container.modelPreferences.isShowFixingIndicatorEnabled()
+        val mockWebServer = MockWebServer()
+        val retryAttempt = AtomicInteger(0)
+        val multiParaOutput = "First paragraph corrected cleanly.\n\n" +
+            "Second paragraph stays separated.\n\n" +
+            "Third paragraph closes the note."
+
+        try {
+            ServiceDiagnostics.resetAll()
+            container.modelPreferences.setShowFixingIndicatorEnabled(true)
+
+            if (TextReplaceService.instance != null) {
+                runShell(instrumentation, "settings delete secure enabled_accessibility_services")
+                waitUntil(5_000L, "TextReplaceService unbind before test") {
+                    TextReplaceService.instance == null
+                }
+            }
+
+            runShell(instrumentation, "settings put secure enabled_accessibility_services $serviceComponent")
+            runShell(instrumentation, "settings put secure accessibility_enabled 1")
+
+            waitUntil(20_000L, "TextReplaceService connected and commands ready") {
+                val svc = TextReplaceService.instance
+                svc != null && svc.getCoordinatorForTesting().commandRegistry.sortedTriggers.isNotEmpty()
+            }
+
+            TextReplaceService.setAllowSelfPackageForTesting(true)
+            mockWebServer.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    val bodyText = request.body.clone().readUtf8()
+                    return when {
+                        bodyText.contains("i goes to store") -> {
+                            geminiSuccessResponse("I went to the store.")
+                                .setBodyDelay(1_600L, TimeUnit.MILLISECONDS)
+                        }
+                        bodyText.contains("retry this wording") -> {
+                            if (retryAttempt.incrementAndGet() == 1) {
+                                MockResponse()
+                                    .setResponseCode(503)
+                                    .setBodyDelay(450L, TimeUnit.MILLISECONDS)
+                                    .setBody("""{"error":{"message":"Service temporarily unavailable"}}""")
+                            } else {
+                                geminiSuccessResponse("Retried clean output.")
+                                    .setBodyDelay(650L, TimeUnit.MILLISECONDS)
+                            }
+                        }
+                        bodyText.contains("keep this untouched") -> {
+                            geminiSuccessResponse("Should never overwrite canceled text.")
+                                .setBodyDelay(4_000L, TimeUnit.MILLISECONDS)
+                        }
+                        bodyText.contains("trigger failure cleanup") -> {
+                            MockResponse()
+                                .setResponseCode(500)
+                                .setBodyDelay(350L, TimeUnit.MILLISECONDS)
+                                .setBody("""{"error":{"message":"Internal error"}}""")
+                        }
+                        bodyText.contains("quiet replacement") -> {
+                            geminiSuccessResponse("Quiet replacement succeeded.")
+                                .setBodyDelay(700L, TimeUnit.MILLISECONDS)
+                        }
+                        bodyText.contains("first paragraph err") -> {
+                            geminiSuccessResponse(multiParaOutput)
+                        }
+                        else -> {
+                            MockResponse()
+                                .setResponseCode(500)
+                                .setBody("""{"error":{"message":"Unexpected test payload"}}""")
+                        }
+                    }
+                }
+            }
+            mockWebServer.start(InetAddress.getByName("127.0.0.1"), 0)
+
+            val testClient = AiProviderClient(
+                keyManager = KeyManager.createForTesting(
+                    keys = mapOf(KeyManager.Provider.GEMINI to listOf("emulator-runb-key-1234")),
+                    activeProvider = KeyManager.Provider.GEMINI
+                ),
+                quotaTracker = QuotaTracker.createForTesting(),
+                modelPreferences = ModelPreferences.createForTesting(speedMode = SpeedMode.FAST),
+                clientFactory = {
+                    OkHttpClient.Builder()
+                        .connectTimeout(3, TimeUnit.SECONDS)
+                        .readTimeout(6, TimeUnit.SECONDS)
+                        .writeTimeout(3, TimeUnit.SECONDS)
+                        .callTimeout(7, TimeUnit.SECONDS)
+                        .build()
+                },
+                geminiModelUrlBuilder = { modelId, _ ->
+                    mockWebServer.url("/v1beta/models/$modelId:generateContent").toString()
+                },
+                retryDelayMs = { 100L },
+                onDiagnostic = { tag, detail -> ServiceDiagnostics.log(tag, detail) }
+            )
+            TextReplaceService.setClientOverrideForTesting(testClient)
+
+            ActivityScenario.launch(TestEditorActivity::class.java).use { scenario ->
+                waitForEditorFocus(instrumentation, scenario, targetContext.packageName)
+                val svc = TextReplaceService.instance!!
+
+                // ── A. Slow response -> indicator anchored beside EditText + screenshot -> hides on success ──
+                setEditorText(scenario, "i goes to store ?fix ")
+
+                waitUntil(5_000L, "Replacing indicator overlay shown") {
+                    svc.isIndicatorShowingForTesting()
+                }
+                val placement = svc.getIndicatorPlacementForTesting()
+                assertTrue(
+                    "Expected anchored placement beside EditText, got $placement",
+                    placement is ReplacingIndicatorPositioner.Placement.Anchored
+                )
+                captureScreenshot(instrumentation, targetContext, device, "item1_spinner_editor.png")
+
+                waitUntil(8_000L, "Replacement text written to EditText") {
+                    getEditorText(scenario) == "I went to the store."
+                }
+                waitUntil(3_000L, "Indicator dismissed on success") {
+                    !svc.isIndicatorShowingForTesting()
+                }
+
+                // ── B. Transient 503 retry -> indicator stays visible across retry, hides on final success ──
+                setEditorText(scenario, "retry this wording ?fix ")
+                waitUntil(4_000L, "Indicator shown for retried request") {
+                    svc.isIndicatorShowingForTesting()
+                }
+                Thread.sleep(500L)
+                assertTrue(
+                    "Indicator should remain visible while retry is in flight",
+                    svc.isIndicatorShowingForTesting() || getEditorText(scenario) == "Retried clean output."
+                )
+                waitUntil(8_000L, "Retried replacement completes") {
+                    getEditorText(scenario) == "Retried clean output."
+                }
+                waitUntil(3_000L, "Indicator hides after retried success") {
+                    !svc.isIndicatorShowingForTesting()
+                }
+
+                // ── C. Cancel tap -> stops in-flight request, dismisses indicator, leaves original text untouched ──
+                val originalBeforeCancel = "keep this untouched ?fix "
+                setEditorText(scenario, originalBeforeCancel)
+                waitUntil(4_000L, "Indicator shown before cancel") {
+                    svc.isIndicatorShowingForTesting()
+                }
+                Thread.sleep(150L)
+                assertTrue(
+                    "cancelActiveReplacementForTesting must return true when request is in flight",
+                    svc.cancelActiveReplacementForTesting()
+                )
+                waitUntil(3_000L, "Indicator dismissed after cancel") {
+                    !svc.isIndicatorShowingForTesting() && !svc.isReplacingForTesting()
+                }
+                Thread.sleep(350L)
+                assertEquals(
+                    "Original text must remain untouched after cancel",
+                    originalBeforeCancel,
+                    getEditorText(scenario)
+                )
+
+                // ── D. Failure (HTTP 500) -> dismisses indicator cleanly ──
+                setEditorText(scenario, "trigger failure cleanup ?fix ")
+                waitUntil(4_000L, "Indicator shown on failing request") {
+                    svc.isIndicatorShowingForTesting()
+                }
+                waitUntil(6_000L, "Failing request completes and hides indicator") {
+                    !svc.isReplacingForTesting() && !svc.isIndicatorShowingForTesting()
+                }
+
+                // ── E. Settings toggle OFF -> indicator never shows, replacement still works ──
+                container.modelPreferences.setShowFixingIndicatorEnabled(false)
+                setEditorText(scenario, "quiet replacement ?fix ")
+                val pollStart = System.currentTimeMillis()
+                while (System.currentTimeMillis() - pollStart < 450L) {
+                    assertFalse(
+                        "Indicator must NEVER show when 'Show fixing indicator' toggle is OFF",
+                        svc.isIndicatorShowingForTesting()
+                    )
+                    Thread.sleep(40L)
+                }
+                waitUntil(6_000L, "Replacement still succeeds with indicator OFF") {
+                    getEditorText(scenario) == "Quiet replacement succeeded."
+                }
+                assertFalse(svc.isIndicatorShowingForTesting())
+
+                // ── F. Check V3: Multi-paragraph formatting (\n\n) survives real EditText ACTION_SET_TEXT ──
+                setEditorText(
+                    scenario,
+                    "first paragraph err.\n\nsecond paragraph err.\n\nthird paragraph err. ?fix "
+                )
+                waitUntil(6_000L, "Multi-paragraph replacement lands in EditText") {
+                    getEditorText(scenario) == multiParaOutput
+                }
+                assertEquals(multiParaOutput, getEditorText(scenario))
+            }
+        } finally {
+            container.modelPreferences.setShowFixingIndicatorEnabled(previousIndicatorSetting)
+            TextReplaceService.clearClientOverrideForTesting()
+            TextReplaceService.setAllowSelfPackageForTesting(false)
+            runCatching { mockWebServer.shutdown() }
+            if (previousEnabledServices.isBlank() || previousEnabledServices == "null") {
+                runShell(instrumentation, "settings delete secure enabled_accessibility_services")
+            } else {
+                runShell(instrumentation, "settings put secure enabled_accessibility_services $previousEnabledServices")
+            }
+            if (previousAccessibilityEnabled.isBlank() || previousAccessibilityEnabled == "null") {
+                runShell(instrumentation, "settings put secure accessibility_enabled 0")
+            } else {
+                runShell(instrumentation, "settings put secure accessibility_enabled $previousAccessibilityEnabled")
+            }
+        }
+    }
+
+    @Test
+    fun item3_similarCommandGuard_amberWarningRedDuplicateAndSaveAnyway() = runBlocking {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val context = instrumentation.targetContext
+        val device = UiDevice.getInstance(instrumentation)
+        val app = context.applicationContext as FixPopApp
+        val container = app.container
+
+        val hadDummyKey = DUMMY_KEY in container.keyManager.getKeys(KeyManager.Provider.GEMINI)
+        if (!hadDummyKey) {
+            container.keyManager.setActiveProvider(KeyManager.Provider.GEMINI)
+            container.keyManager.addKey(KeyManager.Provider.GEMINI, DUMMY_KEY)
+        }
+        container.snippetRepository.findByTrigger("?fixup")?.let {
+            container.snippetRepository.delete(it)
+        }
+
+        try {
+            ActivityScenario.launch(MainActivity::class.java).use {
+                val commandsTab = device.wait(Until.findObject(By.text("Commands")), UI_TIMEOUT_MS)
+                assertNotNull("Commands tab must be visible", commandsTab)
+                commandsTab.click()
+
+                // Scroll to the collapsed Add Custom Command card at the bottom of CommandsScreen
+                scrollUntilTextVisible(device, "Add Custom Command", maxSwipes = 18)
+                val addCardHeader = device.wait(Until.findObject(By.text("Add Custom Command")), UI_TIMEOUT_MS)
+                assertNotNull("Add Custom Command card must be reachable", addCardHeader)
+                addCardHeader.click()
+
+                // Scroll slightly so expanded form fields and save button are all visible
+                scrollUntilTextVisible(device, "Save Command", maxSwipes = 3)
+
+                // Enter similar trigger "?fixup" (prefix-similar to built-in "?fix")
+                val editFields = device.findObjects(By.clazz("android.widget.EditText"))
+                assertTrue("Expected Command name and Prompt fields", editFields.size >= 2)
+                val triggerField = editFields[editFields.size - 2]
+                val bodyField = editFields[editFields.size - 1]
+
+                triggerField.text = "?fixup"
+                bodyField.text = "Tidy up phrasing while preserving tone."
+                scrollUntilTextVisible(device, "Save anyway", maxSwipes = 2)
+
+                assertTrue(
+                    "Amber similarity warning naming ?fix must appear for ?fixup",
+                    device.wait(Until.hasObject(By.textContains("Similar to ?fix")), UI_TIMEOUT_MS)
+                )
+                val saveAnywayBtn = device.wait(Until.findObject(By.text("Save anyway")), UI_TIMEOUT_MS)
+                assertNotNull("Save CTA must switch to 'Save anyway' on amber similarity warning", saveAnywayBtn)
+                assertTrue("'Save anyway' must remain enabled", saveAnywayBtn.isEnabled)
+                captureScreenshot(instrumentation, context, device, "item3_amber_warning.png")
+
+                // Tap "Save anyway" -> must persist ?fixup
+                saveAnywayBtn.click()
+                waitUntil(5_000L, "?fixup persisted in Room DB") {
+                    runBlocking { container.snippetRepository.findByTrigger("?fixup") != null }
+                }
+
+                // Re-expand Add Custom Command and test exact duplicate "?fix" -> soft-red block
+                scrollUntilTextVisible(device, "Add Custom Command", maxSwipes = 8)
+                val reAddHeader = device.wait(Until.findObject(By.text("Add Custom Command")), UI_TIMEOUT_MS)
+                assertNotNull(reAddHeader)
+                reAddHeader.click()
+                scrollUntilTextVisible(device, "Save Command", maxSwipes = 3)
+
+                val editFields2 = device.findObjects(By.clazz("android.widget.EditText"))
+                val triggerField2 = editFields2[editFields2.size - 2]
+                val bodyField2 = editFields2[editFields2.size - 1]
+                triggerField2.text = "?fix"
+                bodyField2.text = "Duplicate attempt."
+                scrollUntilTextVisible(device, "Save Command", maxSwipes = 2)
+
+                assertTrue(
+                    "Exact duplicate soft-red block must appear for ?fix",
+                    device.wait(
+                        Until.hasObject(By.textContains("already exists — pick a different name")),
+                        UI_TIMEOUT_MS
+                    )
+                )
+                val saveDisabledBtn = device.findObject(By.text("Save Command"))
+                assertNotNull("Save Command button must be present on duplicate block", saveDisabledBtn)
+                assertFalse("Save must be disabled on exact duplicate", saveDisabledBtn.isEnabled)
+                captureScreenshot(instrumentation, context, device, "item3_red_duplicate.png")
+            }
+        } finally {
+            runBlocking {
+                container.snippetRepository.findByTrigger("?fixup")?.let {
+                    container.snippetRepository.delete(it)
+                }
+            }
+            if (!hadDummyKey) {
+                container.keyManager.removeKey(KeyManager.Provider.GEMINI, DUMMY_KEY)
+            }
+        }
+    }
+
+    @Test
+    fun item11_historyPreviews_collapsedExpandedScreenshotsAndBanglaEmoji() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val context = instrumentation.targetContext
+        val device = UiDevice.getInstance(instrumentation)
+        val app = context.applicationContext as FixPopApp
+        val container = app.container
+
+        val longOriginal = buildString {
+            append("Long draft paragraph for Item 11 History preview verification: ")
+            repeat(12) { idx ->
+                append("Sentence #${idx + 1} verifies that collapsed cards show roughly two and a half lines with a clean ellipsis while keeping the full stored original recoverable on copy or tap. ")
+            }
+            append("UNIQUE_TAIL_ORIGINAL_END_950")
+        }
+        val longResult = buildString {
+            append("Polished result paragraph for Item 11 History preview verification: ")
+            repeat(10) { idx ->
+                append("Clean sentence #${idx + 1} confirms tapping the card expands the complete result smoothly in place without truncating any stored characters. ")
+            }
+            append("UNIQUE_TAIL_RESULT_END_950")
+        }
+        val banglaEmojiOriginal = "বাংলা লেখা এবং ইমোজি পরীক্ষা 🧪👨‍👩‍👧‍👦🚀 যেন প্রিভিউ কাটার সময় কোনো যুক্তবর্ণ বা ইমোজি ভেঙে না যায়। " +
+            "দ্বিতীয় বাক্যে আরও কিছু বাংলা শব্দ যুক্ত করা হলো যাতে দুই-আড়াই লাইনের বেশি হয় এবং শেষে তিনটি ডট সুন্দরভাবে বসে। বাংলা_শেষ_টোকেন"
+        val banglaEmojiResult = "বাংলা লেখা এবং ইমোজি পরীক্ষা 🧪👨‍👩‍👧‍👦🚀 — যুক্তবর্ণ ও ইমোজি অক্ষত আছে। " +
+            "দ্বিতীয় বাক্যে পরিষ্কার বাংলা অনুবাদ রাখা হয়েছে যাতে প্রিভিউ এবং পূর্ণ টেক্সট উভয়ই সঠিকভাবে দেখা যায়। ফলাফল_শেষ_টোকেন"
+
+        val hadDummyKey = DUMMY_KEY in container.keyManager.getKeys(KeyManager.Provider.GEMINI)
+        if (!hadDummyKey) {
+            container.keyManager.setActiveProvider(KeyManager.Provider.GEMINI)
+            container.keyManager.addKey(KeyManager.Provider.GEMINI, DUMMY_KEY)
+        }
+        container.engineStateRepository.clearHistory()
+
+        try {
+            container.engineStateRepository.recordSuccessfulReplacement(
+                trigger = "?bn",
+                packageName = "com.whatsapp",
+                originalText = banglaEmojiOriginal,
+                resultText = banglaEmojiResult,
+                modelUsed = ModelCatalog.DEFAULT_GEMINI_MODEL,
+                providerUsed = KeyManager.Provider.GEMINI
+            )
+            container.engineStateRepository.recordSuccessfulReplacement(
+                trigger = "?improve",
+                packageName = "com.whatsapp",
+                originalText = longOriginal,
+                resultText = longResult,
+                modelUsed = ModelCatalog.DEFAULT_GEMINI_MODEL,
+                providerUsed = KeyManager.Provider.GEMINI
+            )
+
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                val historyRow = device.wait(Until.findObject(By.text("History")), UI_TIMEOUT_MS)
+                assertNotNull(historyRow)
+                historyRow.click()
+
+                assertTrue(
+                    "Collapsed History preview must appear",
+                    device.wait(Until.hasObject(By.textContains("Long draft paragraph for Item 11")), UI_TIMEOUT_MS)
+                )
+                assertFalse(
+                    "Collapsed card must NOT display tail before tapping",
+                    device.hasObject(By.textContains("UNIQUE_TAIL_ORIGINAL_END_950"))
+                )
+                captureScreenshot(instrumentation, context, device, "item11_history_collapsed.png")
+
+                // Copy original while collapsed -> must copy ENTIRE stored text (exact length & contents)
+                val copyOriginalBtn = device.wait(Until.findObject(By.desc("Copy original")), UI_TIMEOUT_MS)
+                assertNotNull(copyOriginalBtn)
+                copyOriginalBtn.click()
+                Thread.sleep(300L)
+                val copiedOriginal = readClipboardText(scenario)
+                assertEquals(longOriginal.length, copiedOriginal.length)
+                assertEquals(longOriginal, copiedOriginal)
+
+                // Tap top card to expand -> full text becomes visible
+                val previewNode = device.findObject(By.textContains("Long draft paragraph for Item 11"))
+                assertNotNull(previewNode)
+                previewNode.click()
+                Thread.sleep(350L)
+
+                assertTrue(
+                    "Expanded card must show full Original tail",
+                    device.wait(Until.hasObject(By.textContains("UNIQUE_TAIL_ORIGINAL_END_950")), UI_TIMEOUT_MS)
+                )
+                captureScreenshot(instrumentation, context, device, "item11_history_expanded.png")
+            }
+        } finally {
+            container.engineStateRepository.clearHistory()
+            if (!hadDummyKey) {
+                container.keyManager.removeKey(KeyManager.Provider.GEMINI, DUMMY_KEY)
+            }
+        }
+    }
+
+    @Test
+    fun item12_and_item14_modelSelectionNameOnlyAndDeterministicBestFirstOrder() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val context = instrumentation.targetContext
+        val device = UiDevice.getInstance(instrumentation)
+        val app = context.applicationContext as FixPopApp
+        val container = app.container
+
+        val hadDummyKey = DUMMY_KEY in container.keyManager.getKeys(KeyManager.Provider.GEMINI)
+        val priorPinned = container.modelPreferences.getPinnedModel(KeyManager.Provider.GEMINI)
+        val priorAvailable = container.modelPreferences.getAvailableModels(KeyManager.Provider.GEMINI)
+
+        val selectedLongModel = "gemini-3.5-flash-preview-long-experimental-2026-12"
+        val starterModel = ModelCatalog.DEFAULT_GEMINI_MODEL
+        val provenModel = "gemini-2.5-flash"
+        val untestedModel = "gemini-2.5-pro"
+        val exhaustedModel = "gemini-2.0-flash"
+
+        try {
+            container.keyManager.setActiveProvider(KeyManager.Provider.GEMINI)
+            if (!hadDummyKey) {
+                container.keyManager.addKey(KeyManager.Provider.GEMINI, DUMMY_KEY)
+            }
+            val keyFp = container.keyManager.getActiveKeyFingerprint(KeyManager.Provider.GEMINI)
+            container.quotaTracker.clearAll()
+            container.modelPreferences.updateFetchedModels(
+                KeyManager.Provider.GEMINI,
+                listOf(untestedModel, exhaustedModel, provenModel, starterModel, selectedLongModel)
+                    .map { ModelCatalog.classifyModel(it, KeyManager.Provider.GEMINI) }
+            )
+            container.modelPreferences.setPinnedModel(KeyManager.Provider.GEMINI, selectedLongModel)
+            container.quotaTracker.recordSuccess(provenModel, keyFingerprint = keyFp)
+            container.quotaTracker.markExhausted(exhaustedModel)
+            container.engineStateRepository.refresh()
+
+            ActivityScenario.launch(MainActivity::class.java).use {
+                val settingsTab = device.wait(Until.findObject(By.text("Settings")), UI_TIMEOUT_MS)
+                assertNotNull("Settings tab must be visible", settingsTab)
+                settingsTab.click()
+
+                val modelCardNode = device.wait(Until.findObject(By.text(selectedLongModel)), UI_TIMEOUT_MS)
+                assertNotNull("Settings Model card must display full long model name without truncation", modelCardNode)
+                assertFalse("Settings Model card must not show 'used today'", device.hasObject(By.textContains("used today")))
+                assertFalse("Settings Model card must not show 'requests left'", device.hasObject(By.textContains("requests left")))
+                captureScreenshot(instrumentation, context, device, "item12_settings_model_card.png")
+
+                // Open Choose Model picker
+                modelCardNode.click()
+                assertTrue(
+                    "Choose Model dialog must open",
+                    device.wait(Until.hasObject(By.text("Choose Model")), UI_TIMEOUT_MS)
+                )
+                captureScreenshot(instrumentation, context, device, "item12_14_model_picker.png")
+
+                val expectedOrder = listOf(selectedLongModel, starterModel, provenModel, untestedModel, exhaustedModel)
+                val firstOpenTops = expectedOrder.map { id ->
+                    val node = device.wait(Until.findObject(By.text(id)), UI_TIMEOUT_MS)
+                    assertNotNull("Model '$id' must remain visible in Choose Model picker", node)
+                    node.visibleBounds.top
+                }
+                for (i in 0 until firstOpenTops.lastIndex) {
+                    assertTrue(
+                        "Expected '${expectedOrder[i]}' (y=${firstOpenTops[i]}) above '${expectedOrder[i + 1]}' (y=${firstOpenTops[i + 1]})",
+                        firstOpenTops[i] < firstOpenTops[i + 1]
+                    )
+                }
+                // No usage/tier/count copy inside picker
+                assertFalse("Picker must not show 'used today'", device.hasObject(By.textContains("used today")))
+                assertFalse("Picker must not show 'High quota'", device.hasObject(By.textContains("High quota")))
+                assertFalse("Picker must not show 'Low quota'", device.hasObject(By.textContains("Low quota")))
+
+                // Close and reopen picker -> order must remain identical
+                val closeBtn = device.wait(Until.findObject(By.desc("Close")), UI_TIMEOUT_MS)
+                assertNotNull(closeBtn)
+                closeBtn.click()
+                Thread.sleep(250L)
+
+                val modelCardAgain = device.wait(Until.findObject(By.text(selectedLongModel)), UI_TIMEOUT_MS)
+                assertNotNull(modelCardAgain)
+                modelCardAgain.click()
+                assertTrue(device.wait(Until.hasObject(By.text("Choose Model")), UI_TIMEOUT_MS))
+
+                val secondOpenTops = expectedOrder.map { id ->
+                    val node = device.wait(Until.findObject(By.text(id)), UI_TIMEOUT_MS)
+                    assertNotNull(node)
+                    node.visibleBounds.top
+                }
+                for (i in 0 until secondOpenTops.lastIndex) {
+                    assertTrue(
+                        "Second open must keep identical ordering for '${expectedOrder[i]}' above '${expectedOrder[i + 1]}'",
+                        secondOpenTops[i] < secondOpenTops[i + 1]
+                    )
+                }
+            }
+        } finally {
+            container.quotaTracker.clearAll()
+            if (priorAvailable.isNotEmpty()) {
+                container.modelPreferences.updateFetchedModels(KeyManager.Provider.GEMINI, priorAvailable)
+            }
+            container.modelPreferences.setPinnedModel(KeyManager.Provider.GEMINI, priorPinned)
+            if (!hadDummyKey) {
+                container.keyManager.removeKey(KeyManager.Provider.GEMINI, DUMMY_KEY)
+            }
+            container.engineStateRepository.refresh()
+        }
+    }
+
+    @Test
+    fun item19_roomVersionMismatchWithoutMigration_throwsLoudlyAndPreservesAllData() = runBlocking {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val dbName = "test_item19_migration_guard.db"
+        context.deleteDatabase(dbName)
+
+        try {
+            // 1. Create real v1 Room database using production AppDatabase.createDatabaseBuilder
+            val dbV1 = AppDatabase.createDatabaseBuilder(context, dbName)
+                .allowMainThreadQueries()
+                .build()
+            val daoV1 = dbV1.snippetDao()
+            daoV1.insert(SnippetEntity(trigger = "?custom19", body = "Custom AI prompt", label = "Custom19", isAi = true))
+            daoV1.insert(SnippetEntity(trigger = "?snip19", body = "Static snippet body", label = "Snip19", isAi = false))
+            daoV1.insert(SnippetEntity(trigger = "?fix", body = "User edited built-in fix prompt", label = "Fix", isAi = true))
+            assertEquals(3, daoV1.count())
+            dbV1.close()
+
+            // 2. Simulate an unmigrated schema version mismatch (PRAGMA user_version = 2 vs AppDatabase v1)
+            val dbFile = context.getDatabasePath(dbName)
+            SQLiteDatabase.openDatabase(dbFile.absolutePath, null, SQLiteDatabase.OPEN_READWRITE).use { rawDb ->
+                rawDb.execSQL("PRAGMA user_version = 2")
+            }
+
+            // 3. Reopening via production AppDatabase.createDatabaseBuilder MUST throw IllegalStateException loudly
+            val mismatchDb = AppDatabase.createDatabaseBuilder(context, dbName)
+                .allowMainThreadQueries()
+                .build()
+            var threwLoudly = false
+            try {
+                mismatchDb.snippetDao().count()
+            } catch (e: IllegalStateException) {
+                threwLoudly = e.message?.contains("migration", ignoreCase = true) == true
+            } finally {
+                runCatching { mismatchDb.close() }
+            }
+            assertTrue(
+                "Missing migration must throw IllegalStateException loudly instead of silently wiping tables",
+                threwLoudly
+            )
+
+            // 4. Restore PRAGMA user_version = 1 and prove ZERO rows were dropped or altered
+            SQLiteDatabase.openDatabase(dbFile.absolutePath, null, SQLiteDatabase.OPEN_READWRITE).use { rawDb ->
+                rawDb.execSQL("PRAGMA user_version = 1")
+            }
+            val verifyDb = AppDatabase.createDatabaseBuilder(context, dbName)
+                .allowMainThreadQueries()
+                .build()
+            try {
+                val dao = verifyDb.snippetDao()
+                assertEquals("All 3 rows must survive unmigrated open failure", 3, dao.count())
+                assertEquals("Custom AI prompt", dao.findByTrigger("?custom19")?.body)
+                assertEquals("Static snippet body", dao.findByTrigger("?snip19")?.body)
+                assertEquals("User edited built-in fix prompt", dao.findByTrigger("?fix")?.body)
+            } finally {
+                verifyDb.close()
+            }
+        } finally {
+            context.deleteDatabase(dbName)
+        }
+    }
+
+    @Test
+    fun bankingAppsNote_visibleInOnboardingStep2_withExactVerbatimCopy() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val context = instrumentation.targetContext
+        val device = UiDevice.getInstance(instrumentation)
+        val app = context.applicationContext as FixPopApp
+        val container = app.container
+
+        val hadDummyKey = DUMMY_KEY in container.keyManager.getKeys(KeyManager.Provider.GEMINI)
+        if (!hadDummyKey) {
+            container.keyManager.setActiveProvider(KeyManager.Provider.GEMINI)
+            container.keyManager.addKey(KeyManager.Provider.GEMINI, DUMMY_KEY)
+        }
+
+        val expectedBody = "Some banking and payment apps may ask you to turn off accessibility services " +
+            "before they open. That is their security check. FixPop cannot change it. If that happens, " +
+            "turn FixPop off in Settings, use the banking app, then turn FixPop back on."
+
+        try {
+            ActivityScenario.launch(MainActivity::class.java).use {
+                val settingsTab = device.wait(Until.findObject(By.text("Settings")), UI_TIMEOUT_MS)
+                assertNotNull(settingsTab)
+                settingsTab.click()
+
+                scrollUntilTextVisible(device, "Guided Setup", maxSwipes = 6)
+                val guidedSetupRow = device.wait(Until.findObject(By.text("Guided Setup")), UI_TIMEOUT_MS)
+                assertNotNull("Guided Setup row must be reachable in Settings", guidedSetupRow)
+                guidedSetupRow.click()
+
+                // Step 1 -> Step 2 (Enable FixPop / permissions setup surface)
+                val continueBtn = device.wait(Until.findObject(By.text("Continue")), UI_TIMEOUT_MS)
+                assertNotNull("Continue CTA must appear on Onboarding Step 1", continueBtn)
+                continueBtn.click()
+
+                scrollUntilTextVisible(device, "Banking apps", maxSwipes = 4)
+                assertTrue(
+                    "Exact 'Banking apps' title must be visible on Onboarding Step 2",
+                    device.wait(Until.hasObject(By.text("Banking apps")), UI_TIMEOUT_MS)
+                )
+                assertTrue(
+                    "Exact verbatim Banking apps body text must be visible on Onboarding Step 2",
+                    device.wait(Until.hasObject(By.text(expectedBody)), UI_TIMEOUT_MS)
+                )
+                captureScreenshot(instrumentation, context, device, "banking_apps_note.png")
+            }
+        } finally {
+            if (!hadDummyKey) {
+                container.keyManager.removeKey(KeyManager.Provider.GEMINI, DUMMY_KEY)
+            }
+        }
+    }
+
+    // ──────────────────────────────────────────────
+    // Helpers
+    // ──────────────────────────────────────────────
+
+    private fun waitForEditorFocus(
+        instrumentation: Instrumentation,
+        scenario: ActivityScenario<TestEditorActivity>,
+        targetPackage: String
+    ) {
+        var lastNudgeMs = System.currentTimeMillis()
+        waitUntil(15_000L, "TestEditorActivity window & EditText focus") {
+            var hasWinFocus = false
+            var hasEditFocus = false
+            scenario.onActivity { activity ->
+                if (!activity.editText.hasFocus()) {
+                    activity.editText.requestFocus()
+                }
+                hasWinFocus = activity.hasWindowFocus()
+                hasEditFocus = activity.editText.hasFocus()
+            }
+            if (hasWinFocus && hasEditFocus) return@waitUntil true
+            val now = System.currentTimeMillis()
+            if (!hasWinFocus && now - lastNudgeMs >= 2_000L) {
+                lastNudgeMs = now
+                runShell(instrumentation, "input keyevent KEYCODE_WAKEUP")
+                runShell(instrumentation, "wm dismiss-keyguard")
+                runShell(instrumentation, "cmd statusbar collapse")
+                runShell(instrumentation, "am start -n $targetPackage/${TestEditorActivity::class.java.name} --activity-single-top")
+            }
+            false
+        }
+    }
+
+    private fun setEditorText(scenario: ActivityScenario<TestEditorActivity>, text: String) {
+        scenario.onActivity { activity ->
+            activity.editText.setText(text)
+            activity.editText.setSelection(text.length)
+        }
+    }
+
+    private fun getEditorText(scenario: ActivityScenario<TestEditorActivity>): String {
+        var value = ""
+        scenario.onActivity { activity ->
+            value = activity.editText.text?.toString().orEmpty()
+        }
+        return value
+    }
+
+    private fun geminiSuccessResponse(outputText: String): MockResponse {
+        val body = JSONObject().put(
+            "candidates",
+            JSONArray().put(
+                JSONObject().put(
+                    "content",
+                    JSONObject().put(
+                        "parts",
+                        JSONArray().put(JSONObject().put("text", outputText))
+                    )
+                )
+            )
+        ).toString()
+        return MockResponse()
+            .setResponseCode(200)
+            .addHeader("Content-Type", "application/json")
+            .setBody(body)
+    }
+
+    private fun captureScreenshot(
+        instrumentation: Instrumentation,
+        context: Context,
+        device: UiDevice,
+        filename: String
+    ) {
+        val picturesDir = context.getExternalFilesDir(Environment.DIRECTORY_PICTURES)
+        assertNotNull("App external pictures directory must be writable", picturesDir)
+        picturesDir!!.mkdirs()
+        val shot = File(picturesDir, filename)
+        assertTrue("Screenshot capture failed for $filename", device.takeScreenshot(shot))
+        runShell(instrumentation, "mkdir -p $SCREENSHOT_DIR")
+        runShell(instrumentation, "cp ${shot.absolutePath} $SCREENSHOT_DIR/$filename")
+    }
+
+    private fun scrollUntilTextVisible(device: UiDevice, text: String, maxSwipes: Int = 6) {
+        if (device.hasObject(By.text(text))) return
+        val w = device.displayWidth
+        val h = device.displayHeight
+        repeat(maxSwipes) {
+            device.swipe(w / 2, (h * 0.78).toInt(), w / 2, (h * 0.25).toInt(), 18)
+            if (device.wait(Until.hasObject(By.text(text)), 800L)) return
+        }
+    }
+
+    private fun readClipboardText(scenario: ActivityScenario<MainActivity>): String {
+        var result = ""
+        scenario.onActivity { activity ->
+            val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            result = cm.primaryClip?.getItemAt(0)?.text?.toString().orEmpty()
+        }
+        return result
+    }
+
+    private fun waitUntil(timeoutMs: Long, description: String, condition: () -> Boolean) {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            if (condition()) return
+            Thread.sleep(50L)
+        }
+        throw AssertionError("Timed out after ${timeoutMs}ms waiting for: $description")
+    }
+
+    private fun runShell(instrumentation: Instrumentation, command: String): String {
+        val pfd = instrumentation.uiAutomation.executeShellCommand(command)
+        return ParcelFileDescriptor.AutoCloseInputStream(pfd).use { input ->
+            BufferedReader(InputStreamReader(input)).readText()
+        }
+    }
+}
