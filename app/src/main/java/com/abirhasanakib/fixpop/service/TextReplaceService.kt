@@ -223,7 +223,11 @@ class TextReplaceService : AccessibilityService() {
                 eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED ||
                 eventType == AccessibilityEvent.TYPE_VIEW_FOCUSED
             ) {
-                refreshActiveIndicatorPosition(eventType, event.packageName?.toString() ?: "")
+                refreshActiveIndicatorPosition(
+                    eventType = eventType,
+                    eventPackageName = event.packageName?.toString() ?: "",
+                    eventClassName = event.className?.toString() ?: ""
+                )
             }
         }
 
@@ -792,8 +796,14 @@ class TextReplaceService : AccessibilityService() {
         }.getOrNull()
     }
 
-    private fun refreshActiveIndicatorPosition(eventType: Int, eventPackageName: String) {
+    private fun refreshActiveIndicatorPosition(eventType: Int, eventPackageName: String, eventClassName: String = "") {
         val targetPkg = activeIndicatorPackage ?: return
+        // Never treat accessibility events emitted by our own overlay window as an app switch.
+        if (eventClassName.contains("TinyArcSpinnerView") ||
+            eventClassName.contains("ReplacingIndicator")
+        ) {
+            return
+        }
         if (eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
             eventPackageName.isNotEmpty() &&
             eventPackageName != targetPkg &&
@@ -806,7 +816,12 @@ class TextReplaceService : AccessibilityService() {
         }
         val focused = findFocusedEditableNode(preferredPackage = targetPkg)
         if (focused == null) {
-            indicatorOverlay?.hide()
+            // Only hide on real window/focus transitions — not transient null during content churn.
+            if (eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+                eventPackageName != applicationContext.packageName
+            ) {
+                indicatorOverlay?.hide()
+            }
             return
         }
         try {

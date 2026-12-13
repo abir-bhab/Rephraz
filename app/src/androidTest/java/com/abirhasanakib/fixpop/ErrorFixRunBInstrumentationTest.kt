@@ -207,8 +207,12 @@ class ErrorFixRunBInstrumentationTest {
                     placement is ReplacingIndicatorPositioner.Placement.Anchored
                 )
                 // Brief settle so the overlay view has drawn its first frame before capturing screenshot
-                Thread.sleep(150L)
-                captureScreenshotWithUiAutomation(uiAutomation, targetContext, "item1_spinner_editor.png")
+                Thread.sleep(250L)
+                assertTrue(
+                    "Indicator must remain visible (not self-dismissed) while request is in flight",
+                    svc.isIndicatorShowingForTesting()
+                )
+                captureScreencap(uiAutomation, "item1_spinner_editor.png")
 
                 waitUntil(8_000L, "Replacement text written to EditText") {
                     getEditorText(scenario) == "I went to the store."
@@ -368,6 +372,7 @@ class ErrorFixRunBInstrumentationTest {
                 }
 
                 // Re-expand Add Custom Command and test exact duplicate "?fix" -> soft-red block
+                val originalFixBody = container.snippetRepository.findByTrigger("?fix")?.body
                 scrollUntilTextVisible(device, "Add Custom Command", maxSwipes = 8)
                 val reAddHeader = device.wait(Until.findObject(By.text("Add Custom Command")), UI_TIMEOUT_MS)
                 assertNotNull(reAddHeader)
@@ -390,10 +395,22 @@ class ErrorFixRunBInstrumentationTest {
                         UI_TIMEOUT_MS
                     )
                 )
+                captureScreenshot(instrumentation, context, device, "item3_red_duplicate.png")
+
+                // Attempt tapping Save Command — must be blocked (error remains visible, ?fix unchanged)
                 val saveDisabledBtn = device.findObject(By.text("Save Command"))
                 assertNotNull("Save Command button must be present on duplicate block", saveDisabledBtn)
-                assertFalse("Save must be disabled on exact duplicate", saveDisabledBtn.isEnabled)
-                captureScreenshot(instrumentation, context, device, "item3_red_duplicate.png")
+                saveDisabledBtn.click()
+                Thread.sleep(350L)
+                assertTrue(
+                    "Exact duplicate error must still block saving after tap",
+                    device.hasObject(By.textContains("already exists — pick a different name"))
+                )
+                assertEquals(
+                    "Existing ?fix command body must remain untouched",
+                    originalFixBody,
+                    container.snippetRepository.findByTrigger("?fix")?.body
+                )
             }
         } finally {
             runBlocking {
@@ -800,23 +817,12 @@ class ErrorFixRunBInstrumentationTest {
             .setBody(body)
     }
 
-    private fun captureScreenshotWithUiAutomation(
+    private fun captureScreencap(
         uiAutomation: UiAutomation,
-        context: Context,
         filename: String
     ) {
-        val picturesDir = context.getExternalFilesDir(Environment.DIRECTORY_PICTURES)
-        assertNotNull("App external pictures directory must be writable", picturesDir)
-        picturesDir!!.mkdirs()
-        val shot = File(picturesDir, filename)
-        val bitmap = uiAutomation.takeScreenshot()
-        assertNotNull("UiAutomation screenshot capture failed for $filename", bitmap)
-        FileOutputStream(shot).use { out ->
-            assertTrue("PNG compression failed for $filename", bitmap!!.compress(Bitmap.CompressFormat.PNG, 100, out))
-        }
-        bitmap!!.recycle()
         runShell(uiAutomation, "mkdir -p $SCREENSHOT_DIR")
-        runShell(uiAutomation, "cp ${shot.absolutePath} $SCREENSHOT_DIR/$filename")
+        runShell(uiAutomation, "screencap -p $SCREENSHOT_DIR/$filename")
     }
 
     private fun captureScreenshot(
