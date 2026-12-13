@@ -20,16 +20,22 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import java.io.File
+import java.time.LocalDate
 import java.util.concurrent.TimeUnit
 
 /**
- * Request Contract & Output Faithfulness Guardrail tests (Items 7 & 8).
+ * Request Contract & Output Faithfulness Guardrail tests (Items 7, 8 & 13).
  *
  * Verifies the EXACT serialized JSON request body over the wire (via MockWebServer)
  * per model family for the default `?fix` command path, and confirms the output-faithfulness
- * guardrail is present in every command's system prompt.
+ * guardrail plus deterministic current-date context are present in every command's system prompt.
  */
 class RequestContractTest {
+
+    companion object {
+        private val FIXED_TEST_DATE: LocalDate = LocalDate.of(2026, 12, 10)
+        private val EXPECTED_SYSTEM_CONTEXT: String = AiProviderClient.buildSystemContext(FIXED_TEST_DATE)
+    }
 
     private lateinit var server: MockWebServer
 
@@ -92,7 +98,8 @@ class RequestContractTest {
             geminiModelUrlBuilder = { modelId, _ ->
                 server.url("/v1beta/models/$modelId:generateContent").toString()
             },
-            retryDelayMs = { 0L }
+            retryDelayMs = { 0L },
+            currentDateProvider = { FIXED_TEST_DATE }
         )
     }
 
@@ -286,7 +293,7 @@ class RequestContractTest {
             assertEquals(1, parts.length())
             val userText = parts.getJSONObject(0).getString("text")
             assertEquals(
-                "${AiProviderClient.SYSTEM_GUARDRAIL}\n\n${AiCommand.FIX.instruction}\n\n---\n\n$payload",
+                "$EXPECTED_SYSTEM_CONTEXT\n\n${AiCommand.FIX.instruction}\n\n---\n\n$payload",
                 userText
             )
         }
@@ -410,7 +417,7 @@ class RequestContractTest {
                 .getJSONArray("parts")
                 .getJSONObject(0)
                 .getString("text")
-            assertEquals("System prompt for $trigger must equal SYSTEM_GUARDRAIL", guardrail, sysText)
+            assertEquals("System prompt for $trigger must equal guardrail + current date", EXPECTED_SYSTEM_CONTEXT, sysText)
 
             val userText = body
                 .getJSONArray("contents")
@@ -442,7 +449,7 @@ class RequestContractTest {
         assertEquals(1, parts.length())
         val part = parts.getJSONObject(0)
         assertEquals(setOf("text"), part.keySet())
-        assertEquals(AiProviderClient.SYSTEM_GUARDRAIL, part.getString("text"))
+        assertEquals(EXPECTED_SYSTEM_CONTEXT, part.getString("text"))
     }
 
     private fun assertStandardUserContents(json: JSONObject, instruction: String, payload: String) {

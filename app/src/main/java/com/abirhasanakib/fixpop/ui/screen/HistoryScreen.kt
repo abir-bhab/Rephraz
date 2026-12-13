@@ -5,6 +5,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -34,16 +35,20 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -67,8 +72,9 @@ import kotlinx.coroutines.delay
  *
  * - Header: Back button + "History" title only (no Undo/Redo buttons).
  * - Entry badges (D1): `?cmd · Speed` when `entry.speedMode != null`, or `?cmd` only when null.
- * - Entry body: Both "Original" (before transformation, or "Original not saved" for legacy entries
- *   without a stored original) and "Result" (after transformation), each with its own exact Copy button.
+ * - Entry body (Item 11): Shows a ~2.6-line preview of "Original" and "Result" by default
+ *   (ending early on line 3 with "..." when longer). Tapping a card expands it in place to full
+ *   text; tapping again collapses it. Copy buttons always copy the FULL stored text in both states.
  * - Empty state: Centered card with schedule icon and calm copy (no extra buttons).
  */
 @Composable
@@ -85,6 +91,7 @@ fun HistoryScreen(
     val entries by viewModel.entries.collectAsStateWithLifecycle()
 
     var copiedTargetKey by remember { mutableStateOf<String?>(null) }
+    var expandedEntryKeys by remember { mutableStateOf<Set<String>>(emptySet()) }
 
     DisposableEffect(lifecycleOwner, viewModel) {
         val observer = LifecycleEventObserver { _, event ->
@@ -157,6 +164,7 @@ fun HistoryScreen(
                 val entryKey = "${entry.timestampMs}_${entry.trigger}_$index"
                 val originalCopyKey = "${entryKey}:original"
                 val resultCopyKey = "${entryKey}:result"
+                val isExpanded = entryKey in expandedEntryKeys
                 val appDisplayName = remember(entry.packageName) {
                     viewModel.resolveAppDisplayName(entry.packageName)
                 }
@@ -166,8 +174,16 @@ fun HistoryScreen(
                     entry = entry,
                     appDisplayName = appDisplayName,
                     relativeTime = relativeTime,
+                    isExpanded = isExpanded,
                     isOriginalCopied = copiedTargetKey == originalCopyKey,
                     isResultCopied = copiedTargetKey == resultCopyKey,
+                    onToggleExpand = {
+                        expandedEntryKeys = if (isExpanded) {
+                            expandedEntryKeys - entryKey
+                        } else {
+                            expandedEntryKeys + entryKey
+                        }
+                    },
                     onCopyOriginal = {
                         val clipboard = context.getSystemService(ClipboardManager::class.java)
                         clipboard?.setPrimaryClip(
@@ -193,12 +209,17 @@ private fun HistoryEntryCard(
     entry: ReplacementHistoryEntry,
     appDisplayName: String,
     relativeTime: String,
+    isExpanded: Boolean,
     isOriginalCopied: Boolean,
     isResultCopied: Boolean,
+    onToggleExpand: () -> Unit,
     onCopyOriginal: () -> Unit,
     onCopyResult: () -> Unit
 ) {
-    FixPopCard(verticalSpacing = FixPopSpacing.GutterMd) {
+    FixPopCard(
+        verticalSpacing = FixPopSpacing.GutterMd,
+        onClick = onToggleExpand
+    ) {
         // Card header: App icon + name/time on left, D1 trigger/speed pill badge on right
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -258,6 +279,7 @@ private fun HistoryEntryCard(
             text = entry.originalPreview,
             emptyPlaceholder = "Original not saved",
             copyContentDescription = "Copy original",
+            isExpanded = isExpanded,
             isCopied = isOriginalCopied,
             isPrimaryText = false,
             onCopy = onCopyOriginal
@@ -271,6 +293,7 @@ private fun HistoryEntryCard(
             text = entry.resultPreview,
             emptyPlaceholder = "Cleared",
             copyContentDescription = "Copy result",
+            isExpanded = isExpanded,
             isCopied = isResultCopied,
             isPrimaryText = true,
             onCopy = onCopyResult
@@ -284,11 +307,13 @@ private fun HistoryTextSection(
     text: String,
     emptyPlaceholder: String,
     copyContentDescription: String,
+    isExpanded: Boolean,
     isCopied: Boolean,
     isPrimaryText: Boolean,
     onCopy: () -> Unit
 ) {
     val hasText = text.isNotEmpty()
+    val textStyle = if (isPrimaryText) FixPopTextStyles.BodyLg else FixPopTextStyles.BodyMd
     Column(
         modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(FixPopSpacing.GutterXs)
@@ -317,11 +342,18 @@ private fun HistoryTextSection(
             }
         }
         if (hasText) {
-            Text(
-                text = text,
-                style = if (isPrimaryText) FixPopTextStyles.BodyLg else FixPopTextStyles.BodyMd,
-                color = FixPopColors.OnSurface
-            )
+            if (isExpanded) {
+                Text(
+                    text = text,
+                    style = textStyle,
+                    color = FixPopColors.OnSurface
+                )
+            } else {
+                HistoryPreviewText(
+                    text = text,
+                    style = textStyle
+                )
+            }
         } else {
             Text(
                 text = emptyPlaceholder,
@@ -330,6 +362,108 @@ private fun HistoryTextSection(
             )
         }
     }
+}
+
+@Composable
+private fun HistoryPreviewText(
+    text: String,
+    style: TextStyle
+) {
+    val textMeasurer = rememberTextMeasurer()
+    BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+        val maxWidthPx = constraints.maxWidth
+        val displayText = remember(text, style, maxWidthPx) {
+            if (maxWidthPx <= 0) {
+                text
+            } else {
+                computeHistoryPreviewText(
+                    text = text,
+                    style = style,
+                    maxWidthPx = maxWidthPx,
+                    textMeasurer = textMeasurer
+                )
+            }
+        }
+        Text(
+            text = displayText,
+            style = style,
+            color = FixPopColors.OnSurface,
+            maxLines = 3,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+private fun computeHistoryPreviewText(
+    text: String,
+    style: TextStyle,
+    maxWidthPx: Int,
+    textMeasurer: androidx.compose.ui.text.TextMeasurer
+): String {
+    val layoutConstraints = Constraints(maxWidth = maxWidthPx)
+    val fullLayout = textMeasurer.measure(
+        text = text,
+        style = style,
+        constraints = layoutConstraints
+    )
+    if (fullLayout.lineCount <= 2) return text
+
+    val line3Width = fullLayout.getLineRight(2) - fullLayout.getLineLeft(2)
+    val needsEarlyCut = fullLayout.lineCount > 3 ||
+        line3Width > maxWidthPx * HistoryPreviewFormatter.THIRD_LINE_TRIGGER_FRACTION
+    if (!needsEarlyCut) return text
+
+    val ellipsisWidth = textMeasurer.measure(
+        text = HistoryPreviewFormatter.PREVIEW_ELLIPSIS,
+        style = style
+    ).size.width.toFloat()
+
+    val line3Start = fullLayout.getLineStart(2)
+    val line3End = fullLayout.getLineEnd(2, visibleEnd = true)
+    val targetLine3TextWidth = (maxWidthPx * HistoryPreviewFormatter.THIRD_LINE_TARGET_FRACTION - ellipsisWidth)
+        .coerceAtLeast(0f)
+
+    val probeOffset = fullLayout.getOffsetForPosition(
+        Offset(
+            x = (fullLayout.getLineLeft(2) + targetLine3TextWidth).coerceAtLeast(0f),
+            y = fullLayout.getLineTop(2) + 1f
+        )
+    ).coerceIn(line3Start, line3End)
+
+    var candidateEnd = probeOffset
+    var candidate = HistoryPreviewFormatter.buildTruncatedPreview(
+        text = text,
+        proposedEnd = candidateEnd,
+        line3Start = line3Start
+    )
+
+    // Verify visually that the candidate stays <= 3 lines and ends early on line 3.
+    repeat(16) {
+        val measured = textMeasurer.measure(
+            text = candidate,
+            style = style,
+            constraints = layoutConstraints
+        )
+        val fitsThreeLines = measured.lineCount <= 3
+        val lastLineWidth = if (measured.lineCount >= 3) {
+            measured.getLineRight(2) - measured.getLineLeft(2)
+        } else {
+            0f
+        }
+        val endsEarlyEnough = measured.lineCount < 3 ||
+            lastLineWidth <= maxWidthPx * HistoryPreviewFormatter.THIRD_LINE_MAX_FRACTION
+        if (fitsThreeLines && endsEarlyEnough) {
+            return candidate
+        }
+        val steppedBack = HistoryPreviewFormatter.stepBackOneGrapheme(text, candidateEnd)
+        if (steppedBack >= candidateEnd || steppedBack <= 0) {
+            return candidate
+        }
+        candidateEnd = steppedBack
+        val prefix = text.substring(0, candidateEnd).trimEnd()
+        candidate = "$prefix${HistoryPreviewFormatter.PREVIEW_ELLIPSIS}"
+    }
+    return candidate
 }
 
 @Composable

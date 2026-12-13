@@ -8,6 +8,7 @@ import com.abirhasanakib.fixpop.di.AppContainer
 import com.abirhasanakib.fixpop.engine.EngineStateSnapshot
 import com.abirhasanakib.fixpop.engine.ModelCatalog
 import com.abirhasanakib.fixpop.engine.ModelDescriptor
+import com.abirhasanakib.fixpop.engine.ModelPickerOrderer
 import com.abirhasanakib.fixpop.engine.ModelPreferences
 import com.abirhasanakib.fixpop.engine.ModelQuotaInfo
 import com.abirhasanakib.fixpop.engine.SpeedMode
@@ -27,9 +28,8 @@ import kotlinx.coroutines.withContext
  * ViewModel for the Settings screen (engine-backed controls only).
  *
  * Sections:
- * - Model: Provider, optional OpenAI/Ollama Base URL, Model picker (plain searchable text-model list), Refresh models
- * - Writing: Speed (Fast / Balanced / Quality) — applies to the selected model; NO Writing Modes
- * - Behaviour: Trigger Symbol (?, !, /, Custom) with automatic command/snippet prefix migration
+ * - Model: Provider, optional OpenAI/Ollama Base URL, Model picker (name-only rows ordered best-first), Refresh models
+ * - Writing: Speed (Fast / Balanced / Quality), Trigger Symbol (?, !, /, Custom), Show fixing indicator toggle
  * - Privacy: Save History toggle (default ON) + Clear History — NO Excluded Apps
  * - About: FixPop, Version 1.0, credit, Guided Setup, Check for updates, Copy & Reset Diagnostics
  */
@@ -47,6 +47,7 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
     val keysState: StateFlow<Map<Provider, List<String>>> = container.keyManager.keysState
     val speedMode: StateFlow<SpeedMode> = container.modelPreferences.speedModeFlow
     val triggerPrefix: StateFlow<String> = container.modelPreferences.triggerPrefixFlow
+    val showFixingIndicator: StateFlow<Boolean> = container.modelPreferences.showFixingIndicatorFlow
     val pinnedModels: StateFlow<Map<Provider, String?>> = container.modelPreferences.pinnedModelsFlow
     val availableModels: StateFlow<Map<Provider, List<ModelDescriptor>>> = container.modelPreferences.availableModelsFlow
     val quotaState: StateFlow<Map<String, ModelQuotaInfo>> = container.quotaTracker.quotaState
@@ -135,35 +136,55 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
     }
 
     /**
-     * Return clean text-generation models for [provider], hiding models proven 404-unavailable
-     * for the current key while keeping daily-quota-exhausted models visible.
+     * Return all text-generation models for [provider] ordered best-first for the active key (Item 14):
+     * 1. Currently selected model first
+     * 2. Healthy provider starter default second (omitted for custom OpenAI-compatible endpoints)
+     * 3. Proven-working models for this key
+     * 4. Untested / neutral models
+     * 5. Dead (404/retired) or today's quota-exhausted models at the bottom
+     *
+     * Nothing is hidden or removed; within each tier original provider order is preserved.
      */
     fun visibleAvailableModels(
         provider: Provider,
         modelsByProvider: Map<Provider, List<ModelDescriptor>> = availableModels.value,
-        unavailableByKey: Map<String, Set<String>> = unavailableState.value
+        unavailableByKey: Map<String, Set<String>> = unavailableState.value,
+        quotas: Map<String, ModelQuotaInfo> = quotaState.value
     ): List<ModelDescriptor> {
-        val unavailable = unavailableModelsFor(provider, unavailableByKey)
+        val openAiUrl = container.keyManager.getOpenAiBaseUrl()
         val source = if (provider == Provider.OPENAI && modelsByProvider[provider].isNullOrEmpty()) {
-            container.modelPreferences.getAvailableModels(provider, container.keyManager.getOpenAiBaseUrl())
+            container.modelPreferences.getAvailableModels(provider, openAiUrl)
         } else {
             modelsByProvider[provider].orEmpty()
         }
-        return source
+        val textModels = source
             .filter { desc ->
-                ModelCatalog.isTextGenerationModel(desc.id, provider, desc.displayName) &&
-                    ModelCatalog.normalizeModelId(desc.id) !in unavailable
+                ModelCatalog.isTextGenerationModel(desc.id, provider, desc.displayName)
             }
             .distinctBy { it.id }
+
+        val activeFp = container.keyManager.getActiveKeyFingerprint(provider)
+        val unavailable = unavailableModelsFor(provider, unavailableByKey)
+        val healthByModel = container.quotaTracker.getModelHealthSnapshot(activeFp)
+
+        return ModelPickerOrderer.orderModels(
+            models = textModels,
+            selectedModelId = effectiveModelFor(provider),
+            starterDefaultId = ModelCatalog.starterDefaultFor(provider, openAiUrl),
+            quotaByModel = quotas,
+            unavailableModelsForKey = unavailable,
+            healthByModel = healthByModel
+        )
     }
 
     fun filteredAvailableModels(
         provider: Provider,
         modelsByProvider: Map<Provider, List<ModelDescriptor>> = availableModels.value,
         query: String = _modelSearchQuery.value,
-        unavailableByKey: Map<String, Set<String>> = unavailableState.value
+        unavailableByKey: Map<String, Set<String>> = unavailableState.value,
+        quotas: Map<String, ModelQuotaInfo> = quotaState.value
     ): List<ModelDescriptor> {
-        val visible = visibleAvailableModels(provider, modelsByProvider, unavailableByKey)
+        val visible = visibleAvailableModels(provider, modelsByProvider, unavailableByKey, quotas)
         val trimmed = query.trim()
         if (trimmed.isEmpty()) return visible
         return visible.filter { desc ->
@@ -228,6 +249,17 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
             _toastMessage.value = "Trigger symbol set to $valid"
         }
         return true
+    }
+
+    // ── Fixing Indicator Toggle (Item 1) ──
+
+    fun setShowFixingIndicator(enabled: Boolean) {
+        container.modelPreferences.setShowFixingIndicatorEnabled(enabled)
+        _toastMessage.value = if (enabled) {
+            "Fixing indicator turned on"
+        } else {
+            "Fixing indicator turned off"
+        }
     }
 
     // ── Privacy (Item 18) ──

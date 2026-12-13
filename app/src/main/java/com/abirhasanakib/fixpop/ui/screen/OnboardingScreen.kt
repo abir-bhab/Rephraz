@@ -483,6 +483,29 @@ private fun StepTwoEnableServiceContent(
                 color = FixPopColors.OnSurfaceMuted,
                 modifier = Modifier.padding(horizontal = FixPopSpacing.GutterXs)
             )
+
+            // Quiet secondary documentation note: banking apps limitation (owner approved copy)
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(
+                        start = FixPopSpacing.GutterXs,
+                        end = FixPopSpacing.GutterXs,
+                        top = FixPopSpacing.GutterSm
+                    ),
+                verticalArrangement = Arrangement.spacedBy(FixPopSpacing.GutterXs)
+            ) {
+                Text(
+                    text = "Banking apps",
+                    style = FixPopTextStyles.LabelMd,
+                    color = FixPopColors.OnSurfaceMuted
+                )
+                Text(
+                    text = "Some banking and payment apps may ask you to turn off accessibility services before they open. That is their security check. FixPop cannot change it. If that happens, turn FixPop off in Settings, use the banking app, then turn FixPop back on.",
+                    style = FixPopTextStyles.BodySm,
+                    color = FixPopColors.OnSurfaceMuted
+                )
+            }
         }
     }
 }

@@ -14,6 +14,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.graphics.Rect
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -138,12 +139,42 @@ class TextReplaceService : AccessibilityService() {
     private var lastContentEventMs: Long = 0L
 
     private var activeToast: Toast? = null
+    private var indicatorOverlay: ReplacingIndicatorOverlay? = null
+
+    @Volatile
+    private var activeIndicatorPackage: String? = null
 
     @VisibleForTesting
     fun getCoordinatorForTesting(): ReplacementCoordinator = coordinator
 
     @VisibleForTesting
     fun isReplacingForTesting(): Boolean = ::coordinator.isInitialized && coordinator.isReplacing
+
+    @VisibleForTesting
+    fun isIndicatorShowingForTesting(): Boolean = indicatorOverlay?.isShowing == true
+
+    @VisibleForTesting
+    fun getIndicatorPlacementForTesting(): ReplacingIndicatorPositioner.Placement? =
+        indicatorOverlay?.lastPlacement
+
+    @VisibleForTesting
+    fun cancelActiveReplacementForTesting(): Boolean =
+        ::coordinator.isInitialized && coordinator.cancelActiveReplacement()
+
+    private fun ensureIndicatorOverlay(): ReplacingIndicatorOverlay {
+        return indicatorOverlay ?: ReplacingIndicatorOverlay(
+            serviceContext = this,
+            onCancelTap = {
+                if (::coordinator.isInitialized) {
+                    coordinator.cancelActiveReplacement()
+                }
+            }
+        ).also { indicatorOverlay = it }
+    }
+
+    private fun isShowFixingIndicatorEnabled(): Boolean = runCatching {
+        (application as? FixPopApp)?.container?.modelPreferences?.isShowFixingIndicatorEnabled()
+    }.getOrNull() ?: true
 
     override fun onCreate() {
         super.onCreate()
@@ -164,6 +195,8 @@ class TextReplaceService : AccessibilityService() {
             coordinator = createCoordinator()
         }
         registerCopyResultReceiver()
+        indicatorOverlay?.hide()
+        activeIndicatorPackage = null
         coordinator.resetTransientState("onServiceConnected")
         lastLoggedTraceKey = ""
         lastContentEventMs = 0L
@@ -181,6 +214,23 @@ class TextReplaceService : AccessibilityService() {
         if (event == null || !::coordinator.isInitialized) return
 
         val eventType = event.eventType
+
+        // While an AI replacement is running and the tiny indicator is visible, follow field
+        // scrolls / keyboard transitions or hide immediately if focus/window moved away (Item 1).
+        if (coordinator.isReplacing && indicatorOverlay?.isShowing == true) {
+            if (eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED ||
+                eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
+                eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED ||
+                eventType == AccessibilityEvent.TYPE_VIEW_FOCUSED
+            ) {
+                refreshActiveIndicatorPosition(
+                    eventType = eventType,
+                    eventPackageName = event.packageName?.toString() ?: "",
+                    eventClassName = event.className?.toString() ?: ""
+                )
+            }
+        }
+
         if (eventType != AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED &&
             eventType != AccessibilityEvent.TYPE_VIEW_TEXT_SELECTION_CHANGED &&
             eventType != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
@@ -276,6 +326,8 @@ class TextReplaceService : AccessibilityService() {
 
     override fun onInterrupt() {
         Log.w(TAG, "TextReplaceService interrupted")
+        indicatorOverlay?.hide()
+        activeIndicatorPackage = null
         if (::coordinator.isInitialized) {
             coordinator.resetTransientState("onInterrupt")
         }
@@ -286,6 +338,8 @@ class TextReplaceService : AccessibilityService() {
         Log.w(TAG, "TextReplaceService unbound by OS")
         prefixObserverJob?.cancel()
         prefixObserverJob = null
+        indicatorOverlay?.hide()
+        activeIndicatorPackage = null
         if (::coordinator.isInitialized) {
             coordinator.resetTransientState("onUnbind")
         }
@@ -301,6 +355,9 @@ class TextReplaceService : AccessibilityService() {
         super.onDestroy()
         prefixObserverJob?.cancel()
         prefixObserverJob = null
+        indicatorOverlay?.hide()
+        indicatorOverlay = null
+        activeIndicatorPackage = null
         unregisterCopyResultReceiver()
         if (::coordinator.isInitialized) {
             coordinator.resetTransientState("onDestroy")
@@ -680,8 +737,30 @@ class TextReplaceService : AccessibilityService() {
             postFailedWriteNotification(resultText, copied)
         }
 
+        override fun onAiReplacementStarted() {
+            if (!isShowFixingIndicatorEnabled()) return
+            activeIndicatorPackage = expectedPackage
+            val bounds = readCurrentFieldScreenBounds()
+            val imeBounds = findImeWindowBounds()
+            ensureIndicatorOverlay().show(fieldBounds = bounds, imeBounds = imeBounds)
+        }
+
+        override fun onAiReplacementFinished() {
+            activeIndicatorPackage = null
+            indicatorOverlay?.hide()
+        }
+
         override fun onComplete() {
             releaseFallbackNode()
+        }
+
+        private fun readCurrentFieldScreenBounds(): ScreenRect? {
+            val (target, shouldRecycle) = acquireFreshTarget() ?: return null
+            return try {
+                readNodeScreenBounds(target)
+            } finally {
+                if (shouldRecycle) recycleSafely(target)
+            }
         }
 
         private fun moveCursorToEnd(target: AccessibilityNodeInfo, endIndex: Int) {
@@ -690,6 +769,68 @@ class TextReplaceService : AccessibilityService() {
                 putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, endIndex)
             }
             target.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, selArgs)
+        }
+    }
+
+    private fun readNodeScreenBounds(node: AccessibilityNodeInfo): ScreenRect? {
+        val rect = Rect()
+        runCatching { node.getBoundsInScreen(rect) }.onFailure { return null }
+        if (rect.isEmpty) return null
+        return ScreenRect(
+            left = rect.left,
+            top = rect.top,
+            right = rect.right,
+            bottom = rect.bottom
+        )
+    }
+
+    private fun findImeWindowBounds(): ScreenRect? {
+        return runCatching {
+            val allWindows = windows ?: return null
+            val imeWin = allWindows.firstOrNull {
+                it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD
+            } ?: return null
+            val rect = Rect()
+            imeWin.getBoundsInScreen(rect)
+            if (rect.isEmpty) null else ScreenRect(rect.left, rect.top, rect.right, rect.bottom)
+        }.getOrNull()
+    }
+
+    private fun refreshActiveIndicatorPosition(eventType: Int, eventPackageName: String, eventClassName: String = "") {
+        val targetPkg = activeIndicatorPackage ?: return
+        // Never treat accessibility events emitted by our own overlay window as an app switch.
+        if (eventClassName.contains("TinyArcSpinnerView") ||
+            eventClassName.contains("ReplacingIndicator")
+        ) {
+            return
+        }
+        if (eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+            eventPackageName.isNotEmpty() &&
+            eventPackageName != targetPkg &&
+            eventPackageName != applicationContext.packageName &&
+            eventPackageName !in SYSTEM_NOISE_PACKAGES
+        ) {
+            // User switched apps or an overlapping modal opened — hide rather than float wrongly.
+            indicatorOverlay?.hide()
+            return
+        }
+        val focused = findFocusedEditableNode(preferredPackage = targetPkg)
+        if (focused == null) {
+            // Only hide on real window/focus transitions — not transient null during content churn.
+            if (eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+                eventPackageName != applicationContext.packageName
+            ) {
+                indicatorOverlay?.hide()
+            }
+            return
+        }
+        try {
+            runCatching { focused.refresh() }
+            val bounds = readNodeScreenBounds(focused)
+            val imeBounds = findImeWindowBounds()
+            indicatorOverlay?.updatePosition(fieldBounds = bounds, imeBounds = imeBounds)
+        } finally {
+            recycleSafely(focused)
         }
     }
 
