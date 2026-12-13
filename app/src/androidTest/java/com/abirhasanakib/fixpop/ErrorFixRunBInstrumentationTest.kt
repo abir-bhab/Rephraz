@@ -566,8 +566,10 @@ class ErrorFixRunBInstrumentationTest {
                 assertFalse("Settings Model card must not show 'requests left'", device.hasObject(By.textContains("requests left")))
                 captureScreenshot(instrumentation, context, device, "item12_settings_model_card.png")
 
-                // Open Choose Model picker
-                modelCardNode.click()
+                // Open Choose Model picker (re-fetch node fresh after screenshot in case Compose recomposed)
+                val freshModelCard = device.wait(Until.findObject(By.text(selectedLongModel)), UI_TIMEOUT_MS)
+                assertNotNull("Settings Model card must remain clickable after screenshot", freshModelCard)
+                freshModelCard.click()
                 assertTrue(
                     "Choose Model dialog must open",
                     device.wait(Until.hasObject(By.text("Choose Model")), UI_TIMEOUT_MS)
