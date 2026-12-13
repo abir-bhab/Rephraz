@@ -154,7 +154,7 @@ class CommandsViewModel(private val container: AppContainer) : ViewModel() {
     // ── Reactive Command & Snippet Streams ──
 
     val allItems: StateFlow<List<SnippetEntity>> = repository.allSnippets
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     val filteredBuiltInCommands: StateFlow<List<BuiltInCommandInfo>> = combine(
         triggerPrefix,

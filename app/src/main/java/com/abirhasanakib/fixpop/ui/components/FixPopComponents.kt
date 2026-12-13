@@ -59,6 +59,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
@@ -541,7 +542,8 @@ fun FixPopTextField(
     enabled: Boolean = true,
     keyboardOptions: KeyboardOptions = KeyboardOptions.Default,
     keyboardActions: KeyboardActions = KeyboardActions.Default,
-    trailingContent: (@Composable () -> Unit)? = null
+    trailingContent: (@Composable () -> Unit)? = null,
+    fieldTestTag: String? = null
 ) {
     var passwordVisible by remember { mutableStateOf(false) }
     val textStyle = if (monospace) FixPopTextStyles.MonoMd else FixPopTextStyles.BodyMd
@@ -561,7 +563,9 @@ fun FixPopTextField(
         OutlinedTextField(
             value = value,
             onValueChange = onValueChange,
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .then(if (fieldTestTag != null) Modifier.testTag(fieldTestTag) else Modifier),
             enabled = enabled,
             textStyle = textStyle.copy(color = FixPopColors.OnSurface),
             placeholder = placeholder?.let { hint ->
