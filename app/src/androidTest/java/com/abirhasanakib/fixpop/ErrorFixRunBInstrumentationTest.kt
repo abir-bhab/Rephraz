@@ -2,11 +2,14 @@
 package com.abirhasanakib.fixpop
 
 import android.app.Instrumentation
+import android.app.UiAutomation
 import android.content.ClipboardManager
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
+import android.graphics.Bitmap
 import android.os.Environment
 import android.os.ParcelFileDescriptor
+import android.view.inputmethod.InputMethodManager
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -42,6 +45,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.BufferedReader
 import java.io.File
+import java.io.FileOutputStream
 import java.io.InputStreamReader
 import java.net.InetAddress
 import java.util.concurrent.TimeUnit
@@ -74,20 +78,23 @@ class ErrorFixRunBInstrumentationTest {
     fun item1_and_checkV3_replacingIndicatorOverlayLifecycleCancelToggleAndParagraphs() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val targetContext = instrumentation.targetContext
-        val device = UiDevice.getInstance(instrumentation)
         val app = targetContext.applicationContext as FixPopApp
         val container = app.container
         val serviceComponent = "${targetContext.packageName}/${TextReplaceService::class.java.name}"
 
-        runShell(instrumentation, "settings put global hide_error_dialogs 1")
-        runShell(instrumentation, "input keyevent KEYCODE_WAKEUP")
-        runShell(instrumentation, "wm dismiss-keyguard")
-        runShell(instrumentation, "cmd statusbar collapse")
-        runShell(instrumentation, "am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS")
-        runShell(instrumentation, "appops set ${targetContext.packageName} ACCESS_RESTRICTED_SETTINGS allow")
+        // IMPORTANT: Use FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES so Android does NOT suppress
+        // TextReplaceService when UiAutomation is acquired in this process.
+        val uiAutomation = instrumentation.getUiAutomation(UiAutomation.FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES)
 
-        val previousEnabledServices = runShell(instrumentation, "settings get secure enabled_accessibility_services").trim()
-        val previousAccessibilityEnabled = runShell(instrumentation, "settings get secure accessibility_enabled").trim()
+        runShell(uiAutomation, "settings put global hide_error_dialogs 1")
+        runShell(uiAutomation, "input keyevent KEYCODE_WAKEUP")
+        runShell(uiAutomation, "wm dismiss-keyguard")
+        runShell(uiAutomation, "cmd statusbar collapse")
+        runShell(uiAutomation, "am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS")
+        runShell(uiAutomation, "appops set ${targetContext.packageName} ACCESS_RESTRICTED_SETTINGS allow")
+
+        val previousEnabledServices = runShell(uiAutomation, "settings get secure enabled_accessibility_services").trim()
+        val previousAccessibilityEnabled = runShell(uiAutomation, "settings get secure accessibility_enabled").trim()
         val previousIndicatorSetting = container.modelPreferences.isShowFixingIndicatorEnabled()
         val mockWebServer = MockWebServer()
         val retryAttempt = AtomicInteger(0)
@@ -100,14 +107,14 @@ class ErrorFixRunBInstrumentationTest {
             container.modelPreferences.setShowFixingIndicatorEnabled(true)
 
             if (TextReplaceService.instance != null) {
-                runShell(instrumentation, "settings delete secure enabled_accessibility_services")
+                runShell(uiAutomation, "settings delete secure enabled_accessibility_services")
                 waitUntil(5_000L, "TextReplaceService unbind before test") {
                     TextReplaceService.instance == null
                 }
             }
 
-            runShell(instrumentation, "settings put secure enabled_accessibility_services $serviceComponent")
-            runShell(instrumentation, "settings put secure accessibility_enabled 1")
+            runShell(uiAutomation, "settings put secure enabled_accessibility_services $serviceComponent")
+            runShell(uiAutomation, "settings put secure accessibility_enabled 1")
 
             waitUntil(20_000L, "TextReplaceService connected and commands ready") {
                 val svc = TextReplaceService.instance
@@ -185,7 +192,7 @@ class ErrorFixRunBInstrumentationTest {
             TextReplaceService.setClientOverrideForTesting(testClient)
 
             ActivityScenario.launch(TestEditorActivity::class.java).use { scenario ->
-                waitForEditorFocus(instrumentation, scenario, targetContext.packageName)
+                waitForEditorFocus(uiAutomation, scenario, targetContext.packageName)
                 val svc = TextReplaceService.instance!!
 
                 // ── A. Slow response -> indicator anchored beside EditText + screenshot -> hides on success ──
@@ -199,7 +206,9 @@ class ErrorFixRunBInstrumentationTest {
                     "Expected anchored placement beside EditText, got $placement",
                     placement is ReplacingIndicatorPositioner.Placement.Anchored
                 )
-                captureScreenshot(instrumentation, targetContext, device, "item1_spinner_editor.png")
+                // Brief settle so the overlay view has drawn its first frame before capturing screenshot
+                Thread.sleep(150L)
+                captureScreenshotWithUiAutomation(uiAutomation, targetContext, "item1_spinner_editor.png")
 
                 waitUntil(8_000L, "Replacement text written to EditText") {
                     getEditorText(scenario) == "I went to the store."
@@ -287,14 +296,14 @@ class ErrorFixRunBInstrumentationTest {
             TextReplaceService.setAllowSelfPackageForTesting(false)
             runCatching { mockWebServer.shutdown() }
             if (previousEnabledServices.isBlank() || previousEnabledServices == "null") {
-                runShell(instrumentation, "settings delete secure enabled_accessibility_services")
+                runShell(uiAutomation, "settings delete secure enabled_accessibility_services")
             } else {
-                runShell(instrumentation, "settings put secure enabled_accessibility_services $previousEnabledServices")
+                runShell(uiAutomation, "settings put secure enabled_accessibility_services $previousEnabledServices")
             }
             if (previousAccessibilityEnabled.isBlank() || previousAccessibilityEnabled == "null") {
-                runShell(instrumentation, "settings put secure accessibility_enabled 0")
+                runShell(uiAutomation, "settings put secure accessibility_enabled 0")
             } else {
-                runShell(instrumentation, "settings put secure accessibility_enabled $previousAccessibilityEnabled")
+                runShell(uiAutomation, "settings put secure accessibility_enabled $previousAccessibilityEnabled")
             }
         }
     }
@@ -317,7 +326,7 @@ class ErrorFixRunBInstrumentationTest {
         }
 
         try {
-            ActivityScenario.launch(MainActivity::class.java).use {
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
                 val commandsTab = device.wait(Until.findObject(By.text("Commands")), UI_TIMEOUT_MS)
                 assertNotNull("Commands tab must be visible", commandsTab)
                 commandsTab.click()
@@ -339,7 +348,9 @@ class ErrorFixRunBInstrumentationTest {
 
                 triggerField.text = "?fixup"
                 bodyField.text = "Tidy up phrasing while preserving tone."
-                scrollUntilTextVisible(device, "Save anyway", maxSwipes = 2)
+                hideSoftKeyboard(scenario)
+                Thread.sleep(350L)
+                scrollUntilTextVisible(device, "Save anyway", maxSwipes = 3)
 
                 assertTrue(
                     "Amber similarity warning naming ?fix must appear for ?fixup",
@@ -368,7 +379,9 @@ class ErrorFixRunBInstrumentationTest {
                 val bodyField2 = editFields2[editFields2.size - 1]
                 triggerField2.text = "?fix"
                 bodyField2.text = "Duplicate attempt."
-                scrollUntilTextVisible(device, "Save Command", maxSwipes = 2)
+                hideSoftKeyboard(scenario)
+                Thread.sleep(350L)
+                scrollUntilTextVisible(device, "Save Command", maxSwipes = 3)
 
                 assertTrue(
                     "Exact duplicate soft-red block must appear for ?fix",
@@ -716,7 +729,7 @@ class ErrorFixRunBInstrumentationTest {
     // ──────────────────────────────────────────────
 
     private fun waitForEditorFocus(
-        instrumentation: Instrumentation,
+        uiAutomation: UiAutomation,
         scenario: ActivityScenario<TestEditorActivity>,
         targetPackage: String
     ) {
@@ -735,12 +748,21 @@ class ErrorFixRunBInstrumentationTest {
             val now = System.currentTimeMillis()
             if (!hasWinFocus && now - lastNudgeMs >= 2_000L) {
                 lastNudgeMs = now
-                runShell(instrumentation, "input keyevent KEYCODE_WAKEUP")
-                runShell(instrumentation, "wm dismiss-keyguard")
-                runShell(instrumentation, "cmd statusbar collapse")
-                runShell(instrumentation, "am start -n $targetPackage/${TestEditorActivity::class.java.name} --activity-single-top")
+                runShell(uiAutomation, "input keyevent KEYCODE_WAKEUP")
+                runShell(uiAutomation, "wm dismiss-keyguard")
+                runShell(uiAutomation, "cmd statusbar collapse")
+                runShell(uiAutomation, "am start -n $targetPackage/${TestEditorActivity::class.java.name} --activity-single-top")
             }
             false
+        }
+    }
+
+    private fun hideSoftKeyboard(scenario: ActivityScenario<MainActivity>) {
+        scenario.onActivity { activity ->
+            val imm = activity.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+            val token = activity.currentFocus?.windowToken ?: activity.window.decorView.windowToken
+            imm.hideSoftInputFromWindow(token, 0)
+            activity.currentFocus?.clearFocus()
         }
     }
 
@@ -778,6 +800,25 @@ class ErrorFixRunBInstrumentationTest {
             .setBody(body)
     }
 
+    private fun captureScreenshotWithUiAutomation(
+        uiAutomation: UiAutomation,
+        context: Context,
+        filename: String
+    ) {
+        val picturesDir = context.getExternalFilesDir(Environment.DIRECTORY_PICTURES)
+        assertNotNull("App external pictures directory must be writable", picturesDir)
+        picturesDir!!.mkdirs()
+        val shot = File(picturesDir, filename)
+        val bitmap = uiAutomation.takeScreenshot()
+        assertNotNull("UiAutomation screenshot capture failed for $filename", bitmap)
+        FileOutputStream(shot).use { out ->
+            assertTrue("PNG compression failed for $filename", bitmap!!.compress(Bitmap.CompressFormat.PNG, 100, out))
+        }
+        bitmap!!.recycle()
+        runShell(uiAutomation, "mkdir -p $SCREENSHOT_DIR")
+        runShell(uiAutomation, "cp ${shot.absolutePath} $SCREENSHOT_DIR/$filename")
+    }
+
     private fun captureScreenshot(
         instrumentation: Instrumentation,
         context: Context,
@@ -798,7 +839,7 @@ class ErrorFixRunBInstrumentationTest {
         val w = device.displayWidth
         val h = device.displayHeight
         repeat(maxSwipes) {
-            device.swipe(w / 2, (h * 0.78).toInt(), w / 2, (h * 0.25).toInt(), 18)
+            device.swipe(w / 2, (h * 0.72).toInt(), w / 2, (h * 0.25).toInt(), 18)
             if (device.wait(Until.hasObject(By.text(text)), 800L)) return
         }
     }
@@ -821,10 +862,14 @@ class ErrorFixRunBInstrumentationTest {
         throw AssertionError("Timed out after ${timeoutMs}ms waiting for: $description")
     }
 
-    private fun runShell(instrumentation: Instrumentation, command: String): String {
-        val pfd = instrumentation.uiAutomation.executeShellCommand(command)
+    private fun runShell(uiAutomation: UiAutomation, command: String): String {
+        val pfd = uiAutomation.executeShellCommand(command)
         return ParcelFileDescriptor.AutoCloseInputStream(pfd).use { input ->
             BufferedReader(InputStreamReader(input)).readText()
         }
+    }
+
+    private fun runShell(instrumentation: Instrumentation, command: String): String {
+        return runShell(instrumentation.uiAutomation, command)
     }
 }

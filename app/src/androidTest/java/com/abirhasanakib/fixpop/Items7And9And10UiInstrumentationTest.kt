@@ -253,8 +253,10 @@ class Items7And9And10UiInstrumentationTest {
                 val firstResultPreviewNode = device.findObject(By.textContains(firstResultStart))
                 assertNotNull("Expected collapsed result preview node to tap", firstResultPreviewNode)
                 firstResultPreviewNode.click()
-                scrollUntilTextVisible(device, firstResult)
+                Thread.sleep(300L)
+                scrollUntilTextVisible(device, firstOriginal, maxSwipes = 3)
                 assertTrue("Expanded card must show full Original text", device.hasObject(By.text(firstOriginal)))
+                scrollUntilTextVisible(device, firstResult, maxSwipes = 3)
                 assertTrue("Expanded card must show full Result text", device.hasObject(By.text(firstResult)))
             }
 
