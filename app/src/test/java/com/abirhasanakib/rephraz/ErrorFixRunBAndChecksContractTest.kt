@@ -464,7 +464,7 @@ class ErrorFixRunBAndChecksContractTest {
                 retryDelayMs = { 0L }
             )
             server.enqueue(geminiResponse("Donald Trump"))
-            val res = client.transform("who is the president of USA", AiCommand.ANS)
+            val res = client.transform("who is the president of USA", AiCommand.ANSWER)
             assertTrue(res is AiResult.Success)
             val bodyStr = server.takeRequest(2, TimeUnit.SECONDS)!!.body.readUtf8()
             assertTrue("$modelId/$mode must carry Locale.US current date", bodyStr.contains("Current date: Sunday, 13 December 2026."))
@@ -494,7 +494,7 @@ class ErrorFixRunBAndChecksContractTest {
                 retryDelayMs = { 0L }
             )
             server.enqueue(openAiChatResponse("Donald Trump"))
-            val res = client.transform("who is the president of USA", AiCommand.ANS)
+            val res = client.transform("who is the president of USA", AiCommand.ANSWER)
             assertTrue("Expected success for $provider, got $res", res is AiResult.Success)
             val json = JSONObject(server.takeRequest(2, TimeUnit.SECONDS)!!.body.readUtf8())
             val messages = json.getJSONArray("messages")
@@ -606,16 +606,23 @@ class ErrorFixRunBAndChecksContractTest {
 
     @Test
     fun item19_appDatabase_hasExportedSchemaV1_andNoDestructiveFallback() {
-        assertEquals("MIGRATIONS starts empty while DB is version 1", 0, AppDatabase.MIGRATIONS.size)
+        assertEquals("AppDatabase must register explicit MIGRATION_1_2", 1, AppDatabase.MIGRATIONS.size)
+        assertEquals(1, AppDatabase.MIGRATION_1_2.startVersion)
+        assertEquals(2, AppDatabase.MIGRATION_1_2.endVersion)
 
-        val schemaFile = listOf(
+        val schemaV1File = listOf(
             File("schemas/com.abirhasanakib.rephraz.data.local.AppDatabase/1.json"),
             File("app/schemas/com.abirhasanakib.rephraz.data.local.AppDatabase/1.json")
         ).firstOrNull { it.exists() }
-        assertNotNull("Room schema export 1.json must exist under app/schemas/", schemaFile)
-        val schemaJson = JSONObject(schemaFile!!.readText())
+        assertNotNull("Room schema export 1.json must exist under app/schemas/", schemaV1File)
+        val schemaV2File = listOf(
+            File("schemas/com.abirhasanakib.rephraz.data.local.AppDatabase/2.json"),
+            File("app/schemas/com.abirhasanakib.rephraz.data.local.AppDatabase/2.json")
+        ).firstOrNull { it.exists() }
+        assertNotNull("Room schema export 2.json must exist under app/schemas/", schemaV2File)
+        val schemaJson = JSONObject(schemaV2File!!.readText())
         val dbObj = schemaJson.getJSONObject("database")
-        assertEquals("Database version must remain 1 (no schema change in Item 19)", 1, dbObj.getInt("version"))
+        assertEquals("Current database schema version must be 2", 2, dbObj.getInt("version"))
         val entities = dbObj.getJSONArray("entities")
         val tableNames = (0 until entities.length()).map { entities.getJSONObject(it).getString("tableName") }.toSet()
         assertEquals(setOf("snippets", "blacklist"), tableNames)
@@ -728,7 +735,7 @@ class ErrorFixRunBAndChecksContractTest {
         )
         val registry = CommandRegistry.Builder("?")
             .register("?fix", AiCommand.FIX.instruction, isAi = true, isBuiltInAi = true)
-            .register("?improve", AiCommand.IMP.instruction, isAi = true, isBuiltInAi = true)
+            .register("?improve", AiCommand.IMPROVE.instruction, isAi = true, isBuiltInAi = true)
             .build()
         val coordinator = ReplacementCoordinator(
             scope = this,

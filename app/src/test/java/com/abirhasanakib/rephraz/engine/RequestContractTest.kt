@@ -381,24 +381,23 @@ class RequestContractTest {
         ).first { it.exists() }
         val jsonArray = JSONArray(jsonFile.readText())
 
-        val allCommands = linkedMapOf<String, String>(
-            "?short" to AiCommand.SHORTEN.instruction,
-            "?op" to AiCommand.OPT.instruction,
-            "?hum" to AiCommand.HUMAN.instruction
-        )
+        val allCommands = linkedMapOf<String, String>()
         for (cmd in AiCommand.entries) {
             allCommands[cmd.trigger.lowercase()] = cmd.instruction
+            cmd.alias?.let { allCommands[it.lowercase()] = cmd.instruction }
         }
         for (i in 0 until jsonArray.length()) {
             val obj = jsonArray.getJSONObject(i)
             val trigger = obj.getString("trigger").trim().lowercase()
+            val alias = obj.optString("alias", "").trim().lowercase().takeIf { it.isNotEmpty() }
             val prompt = obj.getString("prompt").trim()
             val isAi = obj.optString("type", "AI").equals("AI", ignoreCase = true)
             if (isAi) {
                 allCommands[trigger] = prompt
+                alias?.let { allCommands[it] = prompt }
             }
         }
-        assertTrue("Expected at least 51 AI commands/aliases, found ${allCommands.size}", allCommands.size >= 51)
+        assertEquals("Expected exact 32 visible commands + 12 visible aliases = 44 triggers", 44, allCommands.size)
 
         val client = createClient(speedMode = SpeedMode.FAST, pinnedModel = null)
         val samplePayload = "Alice owes Bob $45 for the May 12 dinner."

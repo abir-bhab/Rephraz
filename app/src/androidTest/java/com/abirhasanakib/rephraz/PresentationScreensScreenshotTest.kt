@@ -23,6 +23,7 @@ import com.abirhasanakib.rephraz.ui.MainActivity
 import com.abirhasanakib.rephraz.ui.viewmodel.CommandsViewModel
 import com.abirhasanakib.rephraz.ui.viewmodel.OnboardingViewModel
 import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -288,40 +289,56 @@ class PresentationScreensScreenshotTest {
                 }
                 Thread.sleep(250L)
 
-                // ── Screen 27: Commands Delete Undo ──
-                val deleteDemo = device.wait(Until.findObject(By.desc("Delete Demo Note")), 4_000L)
+                // ── Screen 27: Commands Delete + Undo restores exact original middle position (Item 7) ──
+                scrollToTop(device)
+                val initialOrderedTriggers = container.snippetRepository.getAllSnippets()
+                    .filter { it.isAi }
+                    .map { it.trigger }
+                val targetIndex = initialOrderedTriggers.indexOf("?formal").takeIf { it >= 0 } ?: 1
+                val targetTrigger = initialOrderedTriggers[targetIndex]
+                val targetLabel = CommandsViewModel.displayNameForCommand(
+                    container.snippetRepository.findByTrigger(targetTrigger)!!,
+                    container.modelPreferences.getTriggerPrefix()
+                )
+                val deleteTarget = device.wait(Until.findObject(By.desc("Delete $targetLabel")), 1_500L)
                     ?: run {
-                        scrollUntilDescVisible(device, "Delete Demo Note", maxSwipes = 10)
-                        device.findObject(By.desc("Delete Demo Note"))
+                        scrollUntilDescVisible(device, "Delete $targetLabel", maxSwipes = 14)
+                        device.findObject(By.desc("Delete $targetLabel"))
                     }
-                if (deleteDemo != null) {
-                    deleteDemo.click()
-                    scrollToBottomFast(device)
-                    assertTrue(
-                        "Undo bar must appear after delete",
-                        device.wait(Until.hasObject(By.text("Undo")), 4_000L)
-                    )
-                    Thread.sleep(200L)
-                    captureScreenshot(instrumentation, context, device, "screen_27_commands_delete_undo.png")
-                    // Undo so delete state clears cleanly
-                    device.findObject(By.text("Undo"))?.click()
-                    Thread.sleep(250L)
-                }
+                assertNotNull("Delete icon for middle command $targetLabel must be reachable", deleteTarget)
+                deleteTarget!!.click()
+                assertTrue(
+                    "Undo bar must appear fixed at bottom after delete",
+                    device.wait(Until.hasObject(By.text("Undo")), 4_000L)
+                )
+                Thread.sleep(200L)
+                captureScreenshot(instrumentation, context, device, "screen_27_commands_delete_undo.png")
+                // Tap Undo and prove the command returned to its EXACT original index
+                device.findObject(By.text("Undo"))?.click()
+                Thread.sleep(400L)
+                val restoredOrderedTriggers = container.snippetRepository.getAllSnippets()
+                    .filter { it.isAi }
+                    .map { it.trigger }
+                assertEquals(
+                    "Delete + Undo must restore $targetTrigger to exact original index $targetIndex",
+                    initialOrderedTriggers,
+                    restoredOrderedTriggers
+                )
 
-                // ── Screen 11: Commands Add Expanded ──
-                scrollUntilTextContainsVisible(device, "Add Custom Command", maxSwipes = 20)
+                // ── Screen 11: Commands Add Expanded (button is pinned fixed at bottom, Item 6) ──
                 val addCmdBtn = device.wait(Until.findObject(By.textContains("Add Custom Command")), UI_TIMEOUT_MS)
-                assertNotNull(addCmdBtn)
+                assertNotNull("Add Custom Command button must stay pinned at bottom", addCmdBtn)
                 addCmdBtn.click()
                 assertTrue(
-                    "Expanded add command form must show Trigger input",
+                    "Expanded add command form must show prompt field",
                     device.wait(Until.hasObject(By.text("What should it do")), UI_TIMEOUT_MS)
                 )
                 dismissIme(scenario)
-                scrollUntilResVisible(device, "add_command_save_button", maxSwipes = 4)
                 Thread.sleep(300L)
                 captureScreenshot(instrumentation, context, device, "screen_11_commands_add_expanded.png")
-                scrollToTop(device)
+                // Collapse add form
+                device.findObject(By.desc("Collapse form"))?.click()
+                Thread.sleep(200L)
 
                 // ── Screen 12: Snippets Empty ──
                 val snippetsTab = device.wait(Until.findObject(By.text("Snippets")), UI_TIMEOUT_MS)
@@ -371,10 +388,18 @@ class PresentationScreensScreenshotTest {
                 Thread.sleep(300L)
                 captureScreenshot(instrumentation, context, device, "screen_13_snippets_list.png")
 
-                // ── Screen 15: Playground ──
+                // ── Screen 15: Restored Playground (Command + Speed dropdowns side by side, Item 11) ──
                 val playgroundTab = device.wait(Until.findObject(By.text("Playground")), UI_TIMEOUT_MS)
                 assertNotNull(playgroundTab)
                 playgroundTab.click()
+                assertTrue(
+                    "Restored Playground must show Command dropdown",
+                    device.wait(Until.hasObject(By.text("Command")), UI_TIMEOUT_MS)
+                )
+                assertTrue(
+                    "Restored Playground must show Speed dropdown",
+                    device.wait(Until.hasObject(By.text("Speed")), UI_TIMEOUT_MS)
+                )
                 assertTrue(
                     "Playground must show Run Test button",
                     device.wait(Until.hasObject(By.text("Run Test")), UI_TIMEOUT_MS)
@@ -460,6 +485,7 @@ class PresentationScreensScreenshotTest {
 
             ActivityScenario.launch(MainActivity::class.java).use { scenario ->
                 // ── Screen 20: History List ──
+                scrollUntilTextVisible(device, "History")
                 val historyRow = device.wait(Until.findObject(By.text("History")), UI_TIMEOUT_MS)
                 assertNotNull(historyRow)
                 historyRow.click()
@@ -634,6 +660,18 @@ class PresentationScreensScreenshotTest {
                     "Escape screen must hide Allow restricted settings",
                     device.wait(Until.gone(By.text("Allow restricted settings")), UI_TIMEOUT_MS)
                 )
+                assertTrue(
+                    "Escape screen must keep Step 2 of 3 heading (Item 21)",
+                    device.wait(Until.hasObject(By.text("Step 2 of 3")), UI_TIMEOUT_MS)
+                )
+                assertTrue(
+                    "Escape screen must keep Continue setup button at bottom (Item 21)",
+                    device.wait(Until.hasObject(By.text("Continue setup")), UI_TIMEOUT_MS)
+                )
+                assertTrue(
+                    "Escape screen must keep Skip for now at top (Item 21)",
+                    device.wait(Until.hasObject(By.text("Skip for now")), UI_TIMEOUT_MS)
+                )
                 Thread.sleep(350L)
                 captureScreenshot(instrumentation, context, device, "screen_25_onboarding_step2_escape.png")
             }
@@ -777,12 +815,13 @@ class PresentationScreensScreenshotTest {
         }
     }
 
-    private fun scrollUntilDescVisible(device: UiDevice, desc: String, maxSwipes: Int = 10) {
+    private fun scrollUntilDescVisible(device: UiDevice, desc: String, maxSwipes: Int = 14) {
         if (device.hasObject(By.desc(desc))) return
         val w = device.displayWidth
         val h = device.displayHeight
         repeat(maxSwipes) {
-            device.swipe(w / 2, (h * 0.65).toInt(), w / 2, (h * 0.20).toInt(), 10)
+            // Gentle non-fling drag inside the scrollable list band so target rows are never overshot
+            device.swipe(w / 2, (h * 0.60).toInt(), w / 2, (h * 0.35).toInt(), 40)
             if (device.wait(Until.hasObject(By.desc(desc)), 600L)) return
         }
     }

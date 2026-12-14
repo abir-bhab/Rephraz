@@ -262,6 +262,7 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
                     container.snippetRepository.migrateTriggerPrefix(oldPrefix, valid)
                 }
             }
+            container.engineStateRepository.migrateTriggerPrefix(oldPrefix, valid)
             TextReplaceService.instance?.refreshCommands()
             container.engineStateRepository.refresh()
             _toastMessage.value = "Trigger symbol set to $valid"

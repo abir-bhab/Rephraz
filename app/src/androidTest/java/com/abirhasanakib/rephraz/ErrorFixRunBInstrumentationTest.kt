@@ -661,10 +661,10 @@ class ErrorFixRunBInstrumentationTest {
             assertEquals(3, daoV1.count())
             dbV1.close()
 
-            // 2. Simulate an unmigrated schema version mismatch (PRAGMA user_version = 2 vs AppDatabase v1)
+            // 2. Simulate an unmigrated schema version mismatch (PRAGMA user_version = 3 vs AppDatabase v2)
             val dbFile = context.getDatabasePath(dbName)
             SQLiteDatabase.openDatabase(dbFile.absolutePath, null, SQLiteDatabase.OPEN_READWRITE).use { rawDb ->
-                rawDb.execSQL("PRAGMA user_version = 2")
+                rawDb.execSQL("PRAGMA user_version = 3")
             }
 
             // 3. Reopening via production AppDatabase.createDatabaseBuilder MUST throw IllegalStateException loudly
@@ -684,9 +684,9 @@ class ErrorFixRunBInstrumentationTest {
                 threwLoudly
             )
 
-            // 4. Restore PRAGMA user_version = 1 and prove ZERO rows were dropped or altered
+            // 4. Restore PRAGMA user_version = 2 and prove ZERO rows were dropped or altered
             SQLiteDatabase.openDatabase(dbFile.absolutePath, null, SQLiteDatabase.OPEN_READWRITE).use { rawDb ->
-                rawDb.execSQL("PRAGMA user_version = 1")
+                rawDb.execSQL("PRAGMA user_version = 2")
             }
             val verifyDb = AppDatabase.createDatabaseBuilder(context, dbName)
                 .allowMainThreadQueries()
@@ -699,6 +699,71 @@ class ErrorFixRunBInstrumentationTest {
                 assertEquals("User edited built-in fix prompt", dao.findByTrigger("?fix")?.body)
             } finally {
                 verifyDb.close()
+            }
+        } finally {
+            context.deleteDatabase(dbName)
+        }
+    }
+
+    @Test
+    fun item19b_roomMigration1To2_preservesAllRowsAndCreatesExactAliasIndex() = runBlocking {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val dbName = "test_item19_real_v1_to_v2.db"
+        context.deleteDatabase(dbName)
+
+        try {
+            val dbFile = context.getDatabasePath(dbName)
+            dbFile.parentFile?.mkdirs()
+            // Build an authentic Room v1 database matching schemas/.../1.json
+            SQLiteDatabase.openOrCreateDatabase(dbFile, null).use { rawDb ->
+                rawDb.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `snippets` (" +
+                        "`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                        "`trigger` TEXT NOT NULL, " +
+                        "`body` TEXT NOT NULL, " +
+                        "`label` TEXT NOT NULL DEFAULT '', " +
+                        "`is_ai` INTEGER NOT NULL DEFAULT 0, " +
+                        "`created_at` INTEGER NOT NULL)"
+                )
+                rawDb.execSQL(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS `index_snippets_trigger` ON `snippets` (`trigger`)"
+                )
+                rawDb.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `blacklist` (" +
+                        "`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                        "`package_name` TEXT NOT NULL, " +
+                        "`app_label` TEXT NOT NULL DEFAULT '')"
+                )
+                rawDb.execSQL(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS `index_blacklist_package_name` ON `blacklist` (`package_name`)"
+                )
+                rawDb.execSQL(
+                    "INSERT INTO `snippets` (`trigger`, `body`, `label`, `is_ai`, `created_at`) " +
+                        "VALUES ('?answer', 'Answer concisely.', 'Answer', 1, 1700000000000)"
+                )
+                rawDb.execSQL(
+                    "INSERT INTO `snippets` (`trigger`, `body`, `label`, `is_ai`, `created_at`) " +
+                        "VALUES ('?sig', 'Best, Akib', 'Sig', 0, 1700000000001)"
+                )
+                rawDb.execSQL("PRAGMA user_version = 1")
+            }
+
+            // Open via production AppDatabase (runs MIGRATION_1_2 and validates schema + index_snippets_alias)
+            val migratedDb = AppDatabase.createDatabaseBuilder(context, dbName)
+                .allowMainThreadQueries()
+                .build()
+            try {
+                val dao = migratedDb.snippetDao()
+                assertEquals(2, dao.count())
+                val answer = dao.findByTrigger("?answer")
+                assertNotNull(answer)
+                assertEquals(null, answer!!.alias)
+                // Backfill alias and verify findByTriggerOrAlias works on migrated DB
+                dao.update(answer.copy(alias = "?ans"))
+                assertEquals("?answer", dao.findByTriggerOrAlias("?ans")?.trigger)
+                assertEquals("Best, Akib", dao.findByTrigger("?sig")?.body)
+            } finally {
+                migratedDb.close()
             }
         } finally {
             context.deleteDatabase(dbName)

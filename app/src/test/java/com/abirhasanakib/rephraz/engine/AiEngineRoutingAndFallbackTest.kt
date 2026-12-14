@@ -200,23 +200,25 @@ class AiEngineRoutingAndFallbackTest {
         val jsonArray = JSONArray(jsonFile.readText())
 
         val builder = CommandRegistry.Builder()
-            .registerLocalTriggers("?undo", "/undo", "?redo", "/redo", "?cut", "/cut")
-            .register("?short", AiCommand.SHORTEN.instruction, isAi = true, isBuiltInAi = true)
-            .register("?op", AiCommand.OPT.instruction, isAi = true, isBuiltInAi = true)
-            .register("?hum", AiCommand.HUMAN.instruction, isAi = true, isBuiltInAi = true)
+            .registerLocalTriggers("?copy", "?cut", "?paste", "?undo", "?redo")
 
-        val allTriggers = linkedSetOf("?short", "?op", "?hum")
+        val allTriggers = linkedSetOf<String>()
         for (cmd in AiCommand.entries) {
-            builder.register(cmd.trigger, cmd.instruction, isAi = true, isBuiltInAi = true)
+            builder.register(cmd.trigger, cmd.instruction, isAi = true, isBuiltInAi = true, rawAlias = cmd.alias)
             allTriggers.add(cmd.trigger.lowercase())
+            cmd.alias?.let { allTriggers.add(it.lowercase()) }
         }
         for (i in 0 until jsonArray.length()) {
             val obj = jsonArray.getJSONObject(i)
             val trigger = obj.getString("trigger").trim()
+            val alias = obj.optString("alias", "").trim().takeIf { it.isNotEmpty() }
             val prompt = obj.getString("prompt").trim()
             val isAi = obj.optString("type", "AI").equals("AI", ignoreCase = true)
-            builder.register(trigger, prompt, isAi = isAi, isBuiltInAi = isAi)
-            if (isAi) allTriggers.add(trigger.lowercase())
+            builder.register(trigger, prompt, isAi = isAi, isBuiltInAi = isAi, rawAlias = alias)
+            if (isAi) {
+                allTriggers.add(trigger.lowercase())
+                alias?.let { allTriggers.add(it.lowercase()) }
+            }
         }
 
         val registry = builder.build()
@@ -274,7 +276,7 @@ class AiEngineRoutingAndFallbackTest {
             )
         }
 
-        assertTrue("Expected at least 56 triggers (54 JSON + 3 aliases), got ${allTriggers.size}", allTriggers.size >= 56)
+        assertEquals("Expected exact 44 triggers (32 visible commands + 12 visible aliases)", 44, allTriggers.size)
         assertEquals(allTriggers.size, quotaTracker.getModelQuota("gemini-3.5-flash-lite").todayCount)
         assertEquals(allTriggers.size, quotaTracker.getModelQuota("gemini-3.5-flash-lite").successCount)
         assertEquals(0, quotaTracker.getModelQuota("gemini-3.5-flash-lite").failedCount)

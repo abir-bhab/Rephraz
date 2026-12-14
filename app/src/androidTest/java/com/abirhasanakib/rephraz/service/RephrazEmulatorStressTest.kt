@@ -215,12 +215,21 @@ class RephrazEmulatorStressTest {
             setEditorText(scenario, "I am happy?fix ")
             awaitReplacement(scenario, "I am happy.", "Item 2 no-space ?fix")
 
-            // ── 2. Cycles 1..5: ?human, ?fix, ?slang, ?imp, ?shorten ──
+            // ── 1c. Verify Item 9: removed hidden legacy triggers (?imp, ?slgn) NEVER fire ──
+            setEditorText(scenario, "make this better ?imp ")
+            Thread.sleep(350L)
+            assertEquals("Hidden trigger ?imp must NOT fire", "make this better ?imp ", getEditorText(scenario))
+            setEditorText(scenario, "that is really cool ?slgn ")
+            Thread.sleep(350L)
+            assertEquals("Hidden trigger ?slgn must NOT fire", "that is really cool ?slgn ", getEditorText(scenario))
+            assertEquals("Hidden triggers ?imp/?slgn must not call API", 1, mockWebServer.requestCount)
+
+            // ── 2. Cycles 1..5: ?human, ?fix, ?slang, ?improve, ?shorten ──
             val firstBatch = listOf(
                 Triple("hello wrld ?human", " ", "Hey there world!"),
                 Triple("i goes to store ?fix", " ", "I go to the store."),
                 Triple("that is really great ?slang", " ", "yo thats fire ngl"),
-                Triple("make this better ?imp", " ", "Please elevate this phrasing."),
+                Triple("make this better ?improve", " ", "Please elevate this phrasing."),
                 Triple("this is a very long sentence with filler ?shorten", " ", "Concise sentence.")
             )
             for ((index, spec) in firstBatch.withIndex()) {
@@ -254,6 +263,17 @@ class RephrazEmulatorStressTest {
             appendEditorText(scenario, " ?redo ")
             awaitReplacement(scenario, "", "Cycle 10 ?redo after ?cut")
 
+            // ── 4b. Item 10 live built-ins: ?copy, ?paste, and ?replace old>new ──
+            setEditorText(scenario, "copy this exact line ?copy ")
+            awaitReplacement(scenario, "copy this exact line", "Item 10 ?copy keeps text and strips trigger")
+            assertEquals("copy this exact line", getClipboardText(scenario))
+
+            setEditorText(scenario, "Prefix: ?paste ")
+            awaitReplacement(scenario, "Prefix: copy this exact line", "Item 10 ?paste inserts clipboard")
+
+            setEditorText(scenario, "hello world world ?replace world>earth ")
+            awaitReplacement(scenario, "hello earth earth", "Item 10 ?replace old>new")
+
             // ── 5. Cycle 11: Transient HTTP 503 -> automatic retry -> succeeds! ──
             responseQueue.add(MockResponse().setResponseCode(503).setBody("""{"error":{"message":"Temporarily overloaded"}}"""))
             responseQueue.add(geminiSuccessResponse("Recovered after 503"))
@@ -271,9 +291,9 @@ class RephrazEmulatorStressTest {
             }
             assertEquals("Field remains intact on timeout", "will time out ?fix ", getEditorText(scenario))
 
-            // ── 7. Cycles 13..22: 10 MORE consecutive AI replacements after timeout! ──
+            // ── 7. Cycles 13..22: 10 MORE consecutive AI replacements after timeout (both full triggers & visible short aliases!) ──
             val postRecoveryTriggers = listOf(
-                "?fix", "?imp", "?human", "?slang", "?slgn",
+                "?fix", "?improve", "?human", "?slang", "?ans",
                 "?formal", "?casual", "?rewrite", "?opt", "?short"
             )
             postRecoveryTriggers.forEachIndexed { idx, trigger ->

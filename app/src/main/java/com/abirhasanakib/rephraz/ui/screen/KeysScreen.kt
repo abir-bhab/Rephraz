@@ -1,6 +1,7 @@
 // app/src/main/java/com/abirhasanakib/rephraz/ui/screen/KeysScreen.kt
 package com.abirhasanakib.rephraz.ui.screen
 
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -90,7 +91,7 @@ private enum class ProviderOption(
         defaultBaseUrl = null,
         portalUrl = "https://aistudio.google.com/apikey",
         portalLabel = "Get your free API key",
-        keyPlaceholder = "Paste your API key"
+        keyPlaceholder = "Paste your key here"
     ),
     GROQ(
         label = "Groq",
@@ -98,7 +99,7 @@ private enum class ProviderOption(
         defaultBaseUrl = null,
         portalUrl = "https://console.groq.com/keys",
         portalLabel = "Get your free API key",
-        keyPlaceholder = "Paste your API key"
+        keyPlaceholder = "Paste your key here"
     ),
     OPENAI(
         label = "OpenAI",
@@ -106,7 +107,7 @@ private enum class ProviderOption(
         defaultBaseUrl = OPENAI_CLOUD_BASE_URL,
         portalUrl = "https://platform.openai.com/api-keys",
         portalLabel = "Get your free API key",
-        keyPlaceholder = "Paste your API key"
+        keyPlaceholder = "Paste your key here"
     ),
     OLLAMA(
         label = "Ollama",
@@ -114,7 +115,7 @@ private enum class ProviderOption(
         defaultBaseUrl = KeyManager.DEFAULT_OLLAMA_URL,
         portalUrl = "https://ollama.com",
         portalLabel = "Learn about Ollama",
-        keyPlaceholder = "Paste your server key or token"
+        keyPlaceholder = "Paste your key here"
     )
 }
 
@@ -477,7 +478,9 @@ private fun AddKeyPanel(
             )
         }
 
-        // API Key input (shows plain text when error is shown, matching Screen 18, masked otherwise)
+        // API Key input (Item 12: explicit tap auto-fills valid API key from clipboard and runs validation;
+        // never triggers on screen open, and leaves empty/non-key clipboard untouched for manual typing)
+        val panelContext = LocalContext.current
         RephrazTextField(
             value = keyInput,
             onValueChange = onKeyInputChange,
@@ -489,6 +492,16 @@ private fun AddKeyPanel(
             singleLine = true,
             enabled = !isValidating,
             fieldTestTag = "keys_api_key_input",
+            onFieldTap = {
+                if (!isValidating && keyInput.isBlank()) {
+                    val clipText = readClipboardPlainText(panelContext)
+                    val candidateKey = extractAutoPasteApiKey(clipText)
+                    if (candidateKey != null) {
+                        onKeyInputChange(candidateKey)
+                        onSubmitKey()
+                    }
+                }
+            },
             keyboardOptions = KeyboardOptions(
                 keyboardType = KeyboardType.Password,
                 imeAction = ImeAction.Done
@@ -737,6 +750,42 @@ private fun buildSavedKeyEntries(
     }
     return result
 }
+
+/**
+ * Validate whether [rawClipboard] looks like an API key suitable for explicit tap-to-auto-paste
+ * (Item 12). Rejects empty text, multi-line text, text with spaces, URLs, and short words so
+ * non-key clipboard contents never overwrite manual typing.
+ */
+internal fun extractAutoPasteApiKey(rawClipboard: String?): String? {
+    val trimmed = rawClipboard?.trim() ?: return null
+    if (trimmed.isEmpty()) return null
+    if ('\n' in trimmed || '\r' in trimmed || trimmed.any { it.isWhitespace() }) return null
+    if (trimmed.startsWith("http://", ignoreCase = true) ||
+        trimmed.startsWith("https://", ignoreCase = true)
+    ) {
+        return null
+    }
+    if (!trimmed.all { it.code in 33..126 }) return null
+    val hasKnownPrefix = trimmed.startsWith("AIza") ||
+        trimmed.startsWith("gsk_") ||
+        trimmed.startsWith("sk-") ||
+        trimmed.startsWith("sk_")
+    val minLength = if (hasKnownPrefix) 12 else 20
+    if (trimmed.length !in minLength..256) return null
+    // Require a mix of alphanumeric characters (not just punctuation or a single plain lowercase word)
+    val hasDigit = trimmed.any { it.isDigit() }
+    val hasUpper = trimmed.any { it.isUpperCase() }
+    val hasSeparator = trimmed.any { it == '-' || it == '_' }
+    if (!hasKnownPrefix && !hasDigit && !hasUpper && !hasSeparator) return null
+    return trimmed
+}
+
+private fun readClipboardPlainText(context: Context): String? = runCatching {
+    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        ?: return null
+    if (!clipboard.hasPrimaryClip()) return null
+    clipboard.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()
+}.getOrNull()
 
 private fun openExternalUrlSafely(context: Context, url: String) {
     runCatching {

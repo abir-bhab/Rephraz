@@ -30,8 +30,8 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import com.abirhasanakib.rephraz.RephrazApp
+import com.abirhasanakib.rephraz.data.local.DatabaseSeeder
 import com.abirhasanakib.rephraz.data.local.entity.SnippetEntity
-import com.abirhasanakib.rephraz.data.network.AiCommand
 import com.abirhasanakib.rephraz.data.network.TextTransformClient
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -40,7 +40,6 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import org.json.JSONArray
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -739,6 +738,18 @@ class TextReplaceService : AccessibilityService() {
             }
         }
 
+        override fun readFromClipboard(): String? {
+            return try {
+                val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                if (!clipboard.hasPrimaryClip()) return null
+                val item = clipboard.primaryClip?.getItemAt(0) ?: return null
+                item.coerceToText(applicationContext)?.toString()
+            } catch (e: Exception) {
+                Log.e(TAG, "readFromClipboard failed", e)
+                null
+            }
+        }
+
         override fun showToast(message: String, longDuration: Boolean) {
             showToastOnMain(message, longDuration)
         }
@@ -865,44 +876,36 @@ class TextReplaceService : AccessibilityService() {
     }
 
     /**
-     * Build an immutable [CommandRegistry] snapshot from built-in defaults, [AiCommand],
-     * `Rephraz_commands.json`, and Room DB user snippets using the active trigger prefix (Item 10),
-     * then swap atomically.
+     * Build an immutable [CommandRegistry] snapshot strictly from the visible Room DB rows
+     * (commands + their visible short aliases + snippets) and the 7 built-in local/dynamic triggers
+     * using the active trigger prefix. Zero hidden fallback layers: deleted commands never resurrect,
+     * and diagnostics counts match the exact visible command & snippet counts.
      */
     private fun loadRegisteredCommands() {
         val generation = commandLoadGeneration.incrementAndGet()
         val activePrefix = currentTriggerPrefix()
-        val baseBuilder = buildBaseCommandRegistryBuilder(activePrefix)
-        val baseSnapshot = baseBuilder.build()
 
-        if (::coordinator.isInitialized) {
-            coordinator.updateRegistry(baseSnapshot)
+        // Ensure local built-ins are immediately available while Room loads asynchronously.
+        if (::coordinator.isInitialized && coordinator.commandRegistry.sortedTriggers.isEmpty()) {
+            val localOnly = CommandRegistry.fromDatabaseSnippets(emptyList(), activePrefix)
+            coordinator.updateRegistry(localOnly)
         }
-        ServiceDiagnostics.log(
-            "COMMANDS_READY",
-            "total=${baseSnapshot.sortedTriggers.size} ai=${baseSnapshot.aiTriggerCount} static=${baseSnapshot.staticTriggerCount} prefix=$activePrefix"
-        )
 
-        // Overlay user-customized snippets/commands from Room DB asynchronously and swap atomically.
         serviceScope.launch {
             try {
                 val app: RephrazApp? = application as? RephrazApp
-                val snippets: List<SnippetEntity>? =
-                    app?.container?.snippetRepository?.getAllSnippets()
+                val container = app?.container ?: return@launch
+                DatabaseSeeder.seedCommandsIfNeeded(
+                    context = applicationContext,
+                    snippetDao = container.database.snippetDao(),
+                    activePrefix = activePrefix
+                )
+                val snippets: List<SnippetEntity> = container.snippetRepository.getAllSnippets()
 
                 if (commandLoadGeneration.get() != generation) return@launch
 
                 val latestPrefix = currentTriggerPrefix()
-                val mergedBuilder = buildBaseCommandRegistryBuilder(latestPrefix)
-                snippets?.forEach { snippet ->
-                    mergedBuilder.register(
-                        rawTrigger = snippet.trigger,
-                        bodyOrInstruction = snippet.body,
-                        isAi = snippet.isAi,
-                        fromDatabase = true
-                    )
-                }
-                val mergedSnapshot = mergedBuilder.build()
+                val mergedSnapshot = CommandRegistry.fromDatabaseSnippets(snippets, latestPrefix)
 
                 if (commandLoadGeneration.get() == generation && ::coordinator.isInitialized) {
                     coordinator.updateRegistry(mergedSnapshot)
@@ -916,57 +919,6 @@ class TextReplaceService : AccessibilityService() {
                 Log.w(TAG, "Failed loading snippets from DB", e)
             }
         }
-    }
-
-    private fun buildBaseCommandRegistryBuilder(
-        activePrefix: String = TriggerEngine.DEFAULT_PREFIX
-    ): CommandRegistry.Builder {
-        val builder = CommandRegistry.Builder(activePrefix)
-
-        // Local built-in commands (<activePrefix>undo, <activePrefix>redo, <activePrefix>cut)
-        builder.registerLocalTriggers("undo", "redo", "cut")
-
-        // Short aliases & standard defaults
-        builder.register(
-            "short",
-            "Rewrite to be more concise while preserving all important information, tone, intent, and key details. Do not omit essential context. Output ONLY the final text. Do not include explanations, notes, introductions, markdown, quotation marks, or code fences unless explicitly requested.",
-            isAi = true,
-            isBuiltInAi = true
-        )
-        builder.register(
-            "op",
-            "Rewrite the provided text into a clear, concise, and highly effective AI prompt. Improve directness and precision without adding unnecessary length, complex frameworks, or extra fluff. Ensure the original intent is preserved but optimized for the best possible AI response. Output ONLY the final text without quotes, introductions, or filler.",
-            isAi = true,
-            isBuiltInAi = true
-        )
-        builder.register(
-            "hum",
-            "Rewrite the text to sound naturally human, casual, and authentic. Eliminate all robotic AI clichés, unnecessary filler phrases, and repetitive structures. Output ONLY the final humanized text without quotes, introductions, or filler.",
-            isAi = true,
-            isBuiltInAi = true
-        )
-
-        // 1. Built-in AiCommand enum triggers
-        for (cmd in AiCommand.entries) {
-            builder.register(cmd.trigger, cmd.instruction, isAi = true, isBuiltInAi = true)
-        }
-
-        // 2. Direct load from Rephraz_commands.json asset
-        try {
-            val jsonString: String = assets.open("Rephraz_commands.json").bufferedReader().use { it.readText() }
-            val jsonArray = JSONArray(jsonString)
-            for (i in 0 until jsonArray.length()) {
-                val obj = jsonArray.getJSONObject(i)
-                val trigger = obj.getString("trigger").trim()
-                val prompt = obj.getString("prompt").trim()
-                val isAi = obj.optString("type", "AI").equals("AI", ignoreCase = true)
-                builder.register(trigger, prompt, isAi = isAi, isBuiltInAi = isAi)
-            }
-        } catch (e: Exception) {
-            Log.w(TAG, "Could not load Rephraz_commands.json asset", e)
-        }
-
-        return builder
     }
 
     private fun loadBlacklist() {

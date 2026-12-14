@@ -308,6 +308,7 @@ class Items7And9And10UiInstrumentationTest {
             )
 
             ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                scrollUntilTextVisible(device, "History")
                 val historyRow = device.wait(Until.findObject(By.text("History")), UI_TIMEOUT_MS)
                 assertNotNull(historyRow)
                 historyRow.click()

@@ -99,6 +99,15 @@ object TriggerEngine {
         triggers.distinct().sortedByDescending { it.length }
 
     /**
+     * Parsed specification for a local inline replace command: `<prefix>replace old>new`.
+     */
+    data class ReplaceSpec(
+        val matchedTrigger: String,
+        val oldText: String,
+        val newText: String
+    )
+
+    /**
      * Match a dynamic `<activePrefix>translate:<lang>` trigger at the end of [cleanString]
      * regardless of whether the character immediately before `<activePrefix>` is whitespace,
      * a letter, a digit, or punctuation.
@@ -124,10 +133,48 @@ object TriggerEngine {
     }
 
     /**
-     * Find the longest registered trigger in [sortedTriggers] (or a dynamic
-     * `<activePrefix>translate:<lang>` trigger) that matches the exact end of [cleanString]
-     * (case-insensitive), regardless of whether the character before the trigger symbol is
-     * whitespace, a letter, a digit, or punctuation.
+     * Match a local `<activePrefix>replace old>new` command at the end of [cleanString].
+     *
+     * Requires a non-empty `old` segment before `>` and no newline inside the `old>new` payload.
+     * `new` may be empty (deletes every occurrence of `old`).
+     */
+    fun matchDynamicReplaceTrigger(
+        cleanString: String,
+        activePrefix: String = DEFAULT_PREFIX
+    ): ReplaceSpec? {
+        if (cleanString.isEmpty()) return null
+        val prefix = normalizePrefix(activePrefix)
+        val marker = "${prefix}replace "
+        val lower = cleanString.lowercase()
+        val idx = lower.lastIndexOf(marker)
+        if (idx < 0) return null
+        val argPart = cleanString.substring(idx + marker.length)
+        if (argPart.isEmpty() || '\n' in argPart || '\r' in argPart) return null
+        val sepIdx = argPart.indexOf('>')
+        if (sepIdx <= 0) return null
+        val oldText = argPart.substring(0, sepIdx)
+        val newText = argPart.substring(sepIdx + 1)
+        if (oldText.isEmpty()) return null
+        return ReplaceSpec(
+            matchedTrigger = cleanString.substring(idx),
+            oldText = oldText,
+            newText = newText
+        )
+    }
+
+    /**
+     * Parse a previously matched `<activePrefix>replace old>new` trigger into its [ReplaceSpec].
+     */
+    fun parseReplaceTrigger(
+        matchedTrigger: String,
+        activePrefix: String = DEFAULT_PREFIX
+    ): ReplaceSpec? = matchDynamicReplaceTrigger(matchedTrigger, activePrefix)
+
+    /**
+     * Find the longest registered trigger in [sortedTriggers], a dynamic
+     * `<activePrefix>translate:<lang>` trigger, or a dynamic `<activePrefix>replace old>new`
+     * trigger that matches the exact end of [cleanString] (case-insensitive), regardless of
+     * whether the character before the trigger symbol is whitespace, a letter, a digit, or punctuation.
      *
      * Note: [cleanString] is already trimmed of trailing whitespace. For live typing events,
      * prefer [matchTriggerWithDelimiter] or [matchBestCandidate] which require an explicit
@@ -143,20 +190,22 @@ object TriggerEngine {
         val staticMatch = sortedTriggers.firstOrNull { trigger ->
             cleanString.endsWith(trigger, ignoreCase = true)
         }
-        val dynamicMatch = matchDynamicTranslationTrigger(cleanString, activePrefix)
-        return when {
-            staticMatch == null -> dynamicMatch
-            dynamicMatch == null -> staticMatch
-            dynamicMatch.length > staticMatch.length -> dynamicMatch
-            else -> staticMatch
+        val dynamicTranslate = matchDynamicTranslationTrigger(cleanString, activePrefix)
+        val dynamicReplace = matchDynamicReplaceTrigger(cleanString, activePrefix)?.matchedTrigger
+        var best: String? = staticMatch
+        for (candidate in listOf(dynamicTranslate, dynamicReplace)) {
+            if (candidate != null && (best == null || candidate.length > best.length)) {
+                best = candidate
+            }
         }
+        return best
     }
 
     /**
      * Match a registered trigger ONLY when [raw] ends with an explicit trailing delimiter
      * (' ', '\u00A0', '\n', '\t') and the text immediately preceding trailing whitespace
-     * ends with an exact registered trigger (or dynamic `<activePrefix>translate:<lang>`),
-     * with or without a separating space before the trigger symbol.
+     * ends with an exact registered trigger (or dynamic `<activePrefix>translate:<lang>` /
+     * `<activePrefix>replace old>new`), with or without a separating space before the trigger symbol.
      *
      * @return Pair of (cleanStringWithoutTrailingWhitespace, matchedTrigger) or null.
      */
@@ -242,10 +291,29 @@ object TriggerEngine {
         matchesLocalCommand(trigger, "redo", activePrefix)
 
     /**
+     * Returns true if [trigger] is the local copy command (`<activePrefix>copy`).
+     */
+    fun isCopyTrigger(trigger: String, activePrefix: String = DEFAULT_PREFIX): Boolean =
+        matchesLocalCommand(trigger, "copy", activePrefix)
+
+    /**
      * Returns true if [trigger] is the local cut command (`<activePrefix>cut`).
      */
     fun isCutTrigger(trigger: String, activePrefix: String = DEFAULT_PREFIX): Boolean =
         matchesLocalCommand(trigger, "cut", activePrefix)
+
+    /**
+     * Returns true if [trigger] is the local paste command (`<activePrefix>paste`).
+     */
+    fun isPasteTrigger(trigger: String, activePrefix: String = DEFAULT_PREFIX): Boolean =
+        matchesLocalCommand(trigger, "paste", activePrefix)
+
+    /**
+     * Returns true if [trigger] is the local replace command (`<activePrefix>replace` or `<activePrefix>replace old>new`).
+     */
+    fun isReplaceTrigger(trigger: String, activePrefix: String = DEFAULT_PREFIX): Boolean =
+        matchesLocalCommand(trigger, "replace", activePrefix) ||
+            parseReplaceTrigger(trigger, activePrefix) != null
 
     /**
      * Returns true if [trigger] is handled locally without an AI API call under [activePrefix].
@@ -253,7 +321,10 @@ object TriggerEngine {
     fun isLocalTrigger(trigger: String, activePrefix: String = DEFAULT_PREFIX): Boolean =
         isUndoTrigger(trigger, activePrefix) ||
             isRedoTrigger(trigger, activePrefix) ||
-            isCutTrigger(trigger, activePrefix)
+            isCopyTrigger(trigger, activePrefix) ||
+            isCutTrigger(trigger, activePrefix) ||
+            isPasteTrigger(trigger, activePrefix) ||
+            isReplaceTrigger(trigger, activePrefix)
 
     /**
      * Strip stray wrapping quotes or double periods from AI prompts.
@@ -281,6 +352,7 @@ object TriggerEngine {
 class CommandRegistry private constructor(
     private val aiInstructions: Map<String, String>,
     private val staticSnippets: Map<String, String>,
+    private val aliasToCanonical: Map<String, String>,
     val sortedTriggers: List<String>,
     val aiTriggerCount: Int,
     val staticTriggerCount: Int,
@@ -293,15 +365,57 @@ class CommandRegistry private constructor(
         val EMPTY = CommandRegistry(
             aiInstructions = emptyMap(),
             staticSnippets = emptyMap(),
+            aliasToCanonical = emptyMap(),
             sortedTriggers = emptyList(),
             aiTriggerCount = 0,
             staticTriggerCount = 0,
             activePrefix = TriggerEngine.DEFAULT_PREFIX
         )
+
+        /**
+         * Build the single-source-of-truth registry from Room DB [snippets] + local built-ins.
+         * No hidden fallback layers: deleted commands are never resurrected, and diagnostics
+         * counts reflect ONLY the visible Room commands and snippets.
+         */
+        fun fromDatabaseSnippets(
+            snippets: List<com.abirhasanakib.rephraz.data.local.entity.SnippetEntity>,
+            activePrefix: String = TriggerEngine.DEFAULT_PREFIX
+        ): CommandRegistry {
+            val builder = Builder(activePrefix)
+            builder.registerLocalTriggers("copy", "cut", "paste", "undo", "redo")
+            for (snippet in snippets) {
+                builder.register(
+                    rawTrigger = snippet.trigger,
+                    bodyOrInstruction = snippet.body,
+                    isAi = snippet.isAi,
+                    fromDatabase = true,
+                    rawAlias = snippet.alias
+                )
+            }
+            return builder.build()
+        }
     }
 
     fun matchBestCandidate(rawCandidates: List<CharSequence?>): Pair<String, String>? =
         TriggerEngine.matchBestCandidate(rawCandidates, sortedTriggers, activePrefix)
+
+    /**
+     * Resolve a matched trigger (including any visible short alias such as `?ans` or dynamic
+     * `?replace old>new`) to its canonical primary trigger for History, usage counts, and pins.
+     */
+    fun canonicalTrigger(matchedTrigger: String): String {
+        val clean = matchedTrigger.trim().lowercase()
+        if (clean.isEmpty()) return matchedTrigger
+        if (TriggerEngine.isReplaceTrigger(clean, activePrefix)) {
+            return "${activePrefix}replace"
+        }
+        val noPrefix = TriggerEngine.stripPrefix(clean, activePrefix)
+        val withActive = "$activePrefix$noPrefix"
+        return aliasToCanonical[clean]
+            ?: aliasToCanonical[withActive]
+            ?: aliasToCanonical[noPrefix]
+            ?: clean
+    }
 
     fun getInstruction(trigger: String): String {
         val clean = trigger.trim().lowercase()
@@ -330,32 +444,32 @@ class CommandRegistry private constructor(
     fun containsTrigger(trigger: String): Boolean {
         val clean = trigger.trim().lowercase()
         if (sortedTriggers.any { it.equals(clean, ignoreCase = true) }) return true
-        return TriggerEngine.matchDynamicTranslationTrigger(clean, activePrefix) != null
+        if (TriggerEngine.matchDynamicTranslationTrigger(clean, activePrefix) != null) return true
+        return TriggerEngine.parseReplaceTrigger(clean, activePrefix) != null
     }
 
     class Builder(activePrefix: String = TriggerEngine.DEFAULT_PREFIX) {
         private val prefix: String = activePrefix.trim().lowercase().ifEmpty { TriggerEngine.DEFAULT_PREFIX }
         private val aiMap = LinkedHashMap<String, String>()
         private val staticMap = LinkedHashMap<String, String>()
+        private val aliasMap = LinkedHashMap<String, String>()
         private val triggerSet = LinkedHashSet<String>()
         private val builtInAiNormalized = HashSet<String>()
         private val aiCanonicalTriggers = HashSet<String>()
         private val staticCanonicalTriggers = HashSet<String>()
 
         /**
-         * Register a command or snippet into this builder under [prefix].
-         *
-         * @param isBuiltInAi Marks this trigger as a built-in AI command.
-         * @param fromDatabase When true, prevents corrupted legacy DB rows (where a built-in AI
-         *   command had `is_ai = 0`) from downgrading an AI command into a static snippet that
-         *   would paste the prompt text into the user's input field.
+         * Register a command or snippet into this builder under [prefix], along with an optional
+         * visible short [rawAlias]. Aliases fire the exact same instruction/body and resolve back
+         * to the canonical [rawTrigger] without inflating [aiTriggerCount] or [staticTriggerCount].
          */
         fun register(
             rawTrigger: String,
             bodyOrInstruction: String,
             isAi: Boolean = true,
             isBuiltInAi: Boolean = false,
-            fromDatabase: Boolean = false
+            fromDatabase: Boolean = false,
+            rawAlias: String? = null
         ): Builder {
             val clean = rawTrigger.trim()
             if (clean.isEmpty()) return this
@@ -367,7 +481,7 @@ class CommandRegistry private constructor(
                 builtInAiNormalized.add(noPrefix)
             }
 
-            // Never allow a local command (<prefix>undo/<prefix>redo/<prefix>cut) to be overwritten as a static snippet
+            // Never allow a local built-in command to be overwritten as a static snippet or AI command
             if (TriggerEngine.isLocalTrigger(withActive, prefix)) {
                 triggerSet.addAll(TriggerEngine.prefixedForms(clean, prefix))
                 return this
@@ -405,6 +519,24 @@ class CommandRegistry private constructor(
             }
 
             triggerSet.addAll(TriggerEngine.prefixedForms(clean, prefix))
+
+            val cleanAlias = rawAlias?.trim()?.takeIf { it.isNotEmpty() }
+            if (cleanAlias != null) {
+                val aliasNoPrefix = TriggerEngine.stripPrefix(cleanAlias, prefix)
+                val aliasWithActive = "$prefix$aliasNoPrefix"
+                if (aliasNoPrefix.isNotEmpty() &&
+                    aliasNoPrefix != noPrefix &&
+                    !TriggerEngine.isLocalTrigger(aliasWithActive, prefix)
+                ) {
+                    targetMap[aliasWithActive] = value
+                    targetMap[aliasNoPrefix] = value
+                    otherMap.remove(aliasWithActive)
+                    otherMap.remove(aliasNoPrefix)
+                    aliasMap[aliasWithActive] = withActive
+                    aliasMap[aliasNoPrefix] = withActive
+                    triggerSet.addAll(TriggerEngine.prefixedForms(cleanAlias, prefix))
+                }
+            }
             return this
         }
 
@@ -418,6 +550,7 @@ class CommandRegistry private constructor(
         fun build(): CommandRegistry = CommandRegistry(
             aiInstructions = aiMap.toMap(),
             staticSnippets = staticMap.toMap(),
+            aliasToCanonical = aliasMap.toMap(),
             sortedTriggers = TriggerEngine.sortTriggers(triggerSet),
             aiTriggerCount = aiCanonicalTriggers.size,
             staticTriggerCount = staticCanonicalTriggers.size,

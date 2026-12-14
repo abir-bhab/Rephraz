@@ -13,96 +13,66 @@ import kotlinx.coroutines.flow.Flow
 
 /**
  * Data Access Object for the snippets table.
- *
- * Provides both suspend functions (for one-shot operations from the service/viewmodel)
- * and Flow-returning queries (for reactive Compose UI updates).
  */
 @Dao
 interface SnippetDao {
 
-    /**
-     * Observe all snippets ordered by creation time (newest first).
-     * Used by the Snippet Manager UI for reactive list updates.
-     */
-    @Query("SELECT * FROM snippets ORDER BY created_at DESC")
+    @Query("SELECT * FROM snippets ORDER BY created_at DESC, id ASC")
     fun observeAll(): Flow<List<SnippetEntity>>
 
-    /**
-     * One-shot fetch of all snippets. Used during service initialization
-     * to pre-populate the in-memory trigger lookup map.
-     */
-    @Query("SELECT * FROM snippets")
+    @Query("SELECT * FROM snippets ORDER BY created_at DESC, id ASC")
     suspend fun getAll(): List<SnippetEntity>
 
-    /**
-     * Look up a snippet by its exact trigger string.
-     * Called from the AccessibilityService hot path on every regex match.
-     * Returns null if no snippet is registered for this trigger.
-     */
     @Query("SELECT * FROM snippets WHERE trigger = :trigger LIMIT 1")
     suspend fun findByTrigger(trigger: String): SnippetEntity?
 
-    /**
-     * Look up a snippet matching any form of the trigger (case-insensitive, with/without prefix).
-     */
-    @Query("SELECT * FROM snippets WHERE LOWER(trigger) = LOWER(:t1) OR LOWER(trigger) = LOWER(:t2) OR LOWER(trigger) = LOWER(:t3) OR LOWER(trigger) = LOWER(:t4) LIMIT 1")
+    @Query("SELECT * FROM snippets WHERE trigger = :trigger OR alias = :trigger LIMIT 1")
+    suspend fun findByTriggerOrAlias(trigger: String): SnippetEntity?
+
+    @Query(
+        "SELECT * FROM snippets WHERE " +
+            "LOWER(trigger) = LOWER(:t1) OR LOWER(trigger) = LOWER(:t2) OR " +
+            "LOWER(trigger) = LOWER(:t3) OR LOWER(trigger) = LOWER(:t4) OR " +
+            "LOWER(alias) = LOWER(:t1) OR LOWER(alias) = LOWER(:t2) OR " +
+            "LOWER(alias) = LOWER(:t3) OR LOWER(alias) = LOWER(:t4) " +
+            "LIMIT 1"
+    )
     suspend fun findMatchingTrigger(t1: String, t2: String, t3: String, t4: String): SnippetEntity?
 
-    /**
-     * Check if a trigger already exists. Used for validation before insert
-     * to provide user-friendly duplicate warnings in the UI.
-     */
-    @Query("SELECT COUNT(*) FROM snippets WHERE trigger = :trigger")
+    @Query("SELECT COUNT(*) FROM snippets WHERE trigger = :trigger OR alias = :trigger")
     suspend fun triggerExists(trigger: String): Boolean
 
-    /**
-     * Total number of snippets/commands stored in database.
-     */
     @Query("SELECT COUNT(*) FROM snippets")
     suspend fun count(): Int
 
-    /**
-     * Insert a new snippet. ABORT on conflict to let the UI handle
-     * duplicate trigger errors gracefully rather than silently overwriting.
-     */
     @Insert(onConflict = OnConflictStrategy.ABORT)
     suspend fun insert(snippet: SnippetEntity): Long
 
-    /**
-     * Bulk insert snippets/commands. IGNORE on conflict to preserve user customizations.
-     */
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insertAll(snippets: List<SnippetEntity>)
 
-    /**
-     * Update an existing snippet (e.g., editing the body or label).
-     */
     @Update
     suspend fun update(snippet: SnippetEntity)
 
-    /**
-     * Delete a snippet by entity reference.
-     */
     @Delete
     suspend fun delete(snippet: SnippetEntity)
 
-    /**
-     * Delete a snippet by its ID. Useful when only the ID is available
-     * (e.g., from a swipe-to-delete gesture in the UI).
-     */
     @Query("DELETE FROM snippets WHERE id = :id")
     suspend fun deleteById(id: Long)
 
-    /**
-     * Search snippets by trigger or label substring.
-     * Powers the search bar in the Snippet Manager.
-     */
-    @Query("SELECT * FROM snippets WHERE trigger LIKE '%' || :query || '%' OR label LIKE '%' || :query || '%' ORDER BY created_at DESC")
+    @Query(
+        "SELECT * FROM snippets WHERE " +
+            "trigger LIKE '%' || :query || '%' OR " +
+            "alias LIKE '%' || :query || '%' OR " +
+            "label LIKE '%' || :query || '%' " +
+            "ORDER BY created_at DESC"
+    )
     fun search(query: String): Flow<List<SnippetEntity>>
 
     /**
-     * Atomically migrate all stored triggers starting with [oldPrefix] to start with [newPrefix] (Item 10).
-     * Skips any row whose migrated trigger would collide with an already-existing trigger (case-insensitive).
+     * Atomically migrate all stored triggers AND aliases starting with [oldPrefix] to [newPrefix].
+     * Avoids collisions across both `trigger` and `alias` columns (case-insensitive) and ensures
+     * blank aliases are always stored as NULL.
      *
      * @return number of rows migrated.
      */
@@ -115,20 +85,41 @@ interface SnippetDao {
         val all = getAll()
         if (all.isEmpty()) return 0
 
-        val occupied = all.map { it.trigger.trim().lowercase() }.toMutableSet()
+        val occupiedTriggers = all.map { it.trigger.trim().lowercase() }.toMutableSet()
+        val occupiedAliases = all.mapNotNull { SnippetEntity.sanitizeAlias(it.alias)?.lowercase() }.toMutableSet()
         var migrated = 0
-        for (entity in all) {
-            val current = entity.trigger.trim()
-            if (!current.startsWith(cleanOld) || current.length <= cleanOld.length) continue
-            val suffix = current.substring(cleanOld.length)
-            val candidate = "$cleanNew$suffix"
-            val candidateKey = candidate.lowercase()
-            if (candidateKey in occupied) continue
 
-            update(entity.copy(trigger = candidate))
-            occupied.remove(current.lowercase())
-            occupied.add(candidateKey)
-            migrated++
+        for (entity in all) {
+            val currentTrigger = entity.trigger.trim()
+            var nextTrigger = currentTrigger
+            if (currentTrigger.startsWith(cleanOld) && currentTrigger.length > cleanOld.length) {
+                val suffix = currentTrigger.substring(cleanOld.length)
+                val candidate = "$cleanNew$suffix"
+                val candidateKey = candidate.lowercase()
+                if (candidateKey !in occupiedTriggers && candidateKey !in occupiedAliases) {
+                    occupiedTriggers.remove(currentTrigger.lowercase())
+                    occupiedTriggers.add(candidateKey)
+                    nextTrigger = candidate
+                }
+            }
+
+            val currentAlias = SnippetEntity.sanitizeAlias(entity.alias)
+            var nextAlias = currentAlias
+            if (currentAlias != null && currentAlias.startsWith(cleanOld) && currentAlias.length > cleanOld.length) {
+                val suffix = currentAlias.substring(cleanOld.length)
+                val candidate = "$cleanNew$suffix"
+                val candidateKey = candidate.lowercase()
+                if (candidateKey !in occupiedAliases && candidateKey !in occupiedTriggers) {
+                    occupiedAliases.remove(currentAlias.lowercase())
+                    occupiedAliases.add(candidateKey)
+                    nextAlias = candidate
+                }
+            }
+
+            if (nextTrigger != entity.trigger || nextAlias != entity.alias) {
+                update(entity.copy(trigger = nextTrigger, alias = nextAlias))
+                migrated++
+            }
         }
         return migrated
     }
