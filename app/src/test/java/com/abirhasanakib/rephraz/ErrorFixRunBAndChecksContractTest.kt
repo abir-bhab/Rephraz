@@ -606,9 +606,13 @@ class ErrorFixRunBAndChecksContractTest {
 
     @Test
     fun item19_appDatabase_hasExportedSchemaV1_andNoDestructiveFallback() {
-        assertEquals("AppDatabase must register explicit MIGRATION_1_2", 1, AppDatabase.MIGRATIONS.size)
+        assertEquals("AppDatabase must register explicit 1->2, 2->3, and 1->3 migrations", 3, AppDatabase.MIGRATIONS.size)
         assertEquals(1, AppDatabase.MIGRATION_1_2.startVersion)
         assertEquals(2, AppDatabase.MIGRATION_1_2.endVersion)
+        assertEquals(2, AppDatabase.MIGRATION_2_3.startVersion)
+        assertEquals(3, AppDatabase.MIGRATION_2_3.endVersion)
+        assertEquals(1, AppDatabase.MIGRATION_1_3.startVersion)
+        assertEquals(3, AppDatabase.MIGRATION_1_3.endVersion)
 
         val schemaV1File = listOf(
             File("schemas/com.abirhasanakib.rephraz.data.local.AppDatabase/1.json"),
@@ -620,9 +624,14 @@ class ErrorFixRunBAndChecksContractTest {
             File("app/schemas/com.abirhasanakib.rephraz.data.local.AppDatabase/2.json")
         ).firstOrNull { it.exists() }
         assertNotNull("Room schema export 2.json must exist under app/schemas/", schemaV2File)
-        val schemaJson = JSONObject(schemaV2File!!.readText())
+        val schemaV3File = listOf(
+            File("schemas/com.abirhasanakib.rephraz.data.local.AppDatabase/3.json"),
+            File("app/schemas/com.abirhasanakib.rephraz.data.local.AppDatabase/3.json")
+        ).firstOrNull { it.exists() }
+        assertNotNull("Room schema export 3.json must exist under app/schemas/", schemaV3File)
+        val schemaJson = JSONObject(schemaV3File!!.readText())
         val dbObj = schemaJson.getJSONObject("database")
-        assertEquals("Current database schema version must be 2", 2, dbObj.getInt("version"))
+        assertEquals("Current database schema version must be 3", 3, dbObj.getInt("version"))
         val entities = dbObj.getJSONArray("entities")
         val tableNames = (0 until entities.length()).map { entities.getJSONObject(it).getString("tableName") }.toSet()
         assertEquals(setOf("snippets", "blacklist"), tableNames)

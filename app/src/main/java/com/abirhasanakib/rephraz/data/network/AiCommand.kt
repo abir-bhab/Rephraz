@@ -2,16 +2,17 @@
 package com.abirhasanakib.rephraz.data.network
 
 /**
- * Defines the 32 standard bundled AI commands (with the 12 visible short aliases) and dynamic
- * `<prefix>translate:<lang>` resolution.
+ * Defines the 32 standard bundled AI commands (one trigger per command, no aliases anywhere)
+ * matching `assets/Rephraz_commands.json` and dynamic `<prefix>translate:<lang>` resolution.
  *
- * Old hidden legacy triggers (?imp, ?hum, ?op, ?bl, ?slgn, ?ft, ?red, etc.) are completely
- * removed so ONLY visible commands, their visible aliases, snippets, and built-ins can fire.
+ * Full forms of the 12 short commands (?answer, ?shorten, ?friendly, ?english, ?bangla,
+ * ?explain, ?factcheck, ?keypoints, ?brainstorm, ?comment, ?playful, ?optimize) and old
+ * hidden legacy triggers (?imp, ?hum, ?op, ?bl, ?slgn, ?ft, ?red, etc.) are completely
+ * removed so ONLY visible commands, snippets, and built-ins can fire.
  */
 enum class AiCommand(
     val trigger: String,
-    val instruction: String,
-    val alias: String? = null
+    val instruction: String
 ) {
     FIX(
         trigger = "?fix",
@@ -34,13 +35,11 @@ enum class AiCommand(
         instruction = "Act as the user and generate a single, highly natural, context-appropriate reply to the provided message text. Keep it concise, engaging, and ready to send. Output ONLY the final reply text without quotes or conversational filler."
     ),
     ANSWER(
-        trigger = "?answer",
-        alias = "?ans",
+        trigger = "?ans",
         instruction = "Provide a clear, accurate, and concise answer to the provided question. Do not repeat the question. Keep the response natural and direct. Output ONLY the final answer text without any quotes, introductions, or conversational filler."
     ),
     SHORTEN(
-        trigger = "?shorten",
-        alias = "?short",
+        trigger = "?short",
         instruction = "Rewrite to be more concise while preserving all important information, tone, intent, and key details. Do not omit essential context. Output ONLY the final text. Do not include explanations, notes, introductions, markdown, quotation marks, or code fences unless explicitly requested."
     ),
     FORMAL(
@@ -48,8 +47,7 @@ enum class AiCommand(
         instruction = "Rewrite the text in a formal, professional tone while preserving the original meaning. Use polite, complete sentences and avoid slang, contractions, and casual expressions. Output ONLY the final text. Do not include explanations, notes, introductions, markdown, quotation marks, or code fences unless explicitly requested."
     ),
     FRIENDLY(
-        trigger = "?friendly",
-        alias = "?frnd",
+        trigger = "?frnd",
         instruction = "Rewrite the text in a warm, friendly tone while preserving the original intent. Make it sound kind and approachable, without changing any facts or adding new content. Output ONLY the final text. Do not include explanations, notes, introductions, markdown, quotation marks, or code fences unless explicitly requested."
     ),
     HUMAN(
@@ -57,13 +55,11 @@ enum class AiCommand(
         instruction = "Rewrite the text to sound naturally human, casual, and authentic. Eliminate all robotic AI clichés, unnecessary filler phrases, and repetitive structures. Use natural contractions, vary sentence lengths, and use simple punctuation like commas or periods instead of em-dashes or semicolons. Maintain all core facts, names, and numbers. Output ONLY the final humanized text without quotes, introductions, or filler."
     ),
     ENGLISH(
-        trigger = "?english",
-        alias = "?en",
+        trigger = "?en",
         instruction = "Translate the provided text from any source language into high-quality, fluent, natural English. Accurately preserve the original meaning, facts, proper names, numbers, tone, and context. Adapt cultural nuances or idioms into natural English phrasing rather than stiff literal translations, without omitting or inventing details. Preserve any formatting or emojis. Output ONLY the final translated English text without any quotes, introductions, or conversational filler."
     ),
     BANGLA(
-        trigger = "?bangla",
-        alias = "?bn",
+        trigger = "?bn",
         instruction = "Translate the provided text from any source language into clear, natural, grammatically correct Bangla written in Bangla script. Preserve all original meaning, facts, proper names, numbers, tone, and context accurately without omitting or inventing details. Output ONLY the Bangla translation without any quotes, source text, or explanations."
     ),
     BANGLISH(
@@ -79,8 +75,7 @@ enum class AiCommand(
         instruction = "Summarize the text while preserving its key ideas. Keep only the main points and essential supporting facts, in the original order, without adding opinions or outside information. Output ONLY the final text. Do not include explanations, notes, introductions, markdown, quotation marks, or code fences unless explicitly requested."
     ),
     EXPLAIN(
-        trigger = "?explain",
-        alias = "?why",
+        trigger = "?why",
         instruction = "Explain the content or code step by step in clear, plain language. Cover what each part does and why it matters, in order, without skipping steps or adding outside information. Output ONLY the final text. Do not include explanations, notes, introductions, markdown, quotation marks, or code fences unless explicitly requested."
     ),
     ELI5(
@@ -88,18 +83,15 @@ enum class AiCommand(
         instruction = "Explain the content in very simple words and short sentences, as if the reader has no prior knowledge of the topic. Use an everyday comparison or example where it helps understanding, and keep every fact accurate. Output ONLY the final text. Do not include explanations, notes, introductions, markdown, quotation marks, or code fences unless explicitly requested."
     ),
     FACTCHECK(
-        trigger = "?factcheck",
-        alias = "?fact",
+        trigger = "?fact",
         instruction = "Identify the factual claims in the text that may require verification, without assuming they are false. List each questionable claim briefly and note what would need checking — do not rewrite the text itself. Output ONLY the final text. Do not include explanations, notes, introductions, markdown, quotation marks, or code fences unless explicitly requested."
     ),
     KEYPOINTS(
-        trigger = "?keypoints",
-        alias = "?key",
+        trigger = "?key",
         instruction = "Extract the main points of the text as concise bullet points. Cover every key idea once, in the original order, without adding opinions, explanations, or outside information. Output ONLY the final text. Do not include explanations, notes, introductions, markdown, quotation marks, or code fences unless explicitly requested."
     ),
     BRAINSTORM(
-        trigger = "?brainstorm",
-        alias = "?idea",
+        trigger = "?idea",
         instruction = "Generate multiple creative ideas on the topic in the text, each with a brief explanation. Offer varied, genuinely different options, favouring fresh angles over safe, obvious ones. Output ONLY the final text. Do not include explanations, notes, introductions, markdown, quotation marks, or code fences unless explicitly requested."
     ),
     EXPAND(
@@ -123,13 +115,11 @@ enum class AiCommand(
         instruction = "Rewrite the text in a neutral, objective tone. Remove emotional, biased, or one-sided wording and present the facts plainly, keeping the meaning and information unchanged. Output ONLY the final text. Do not include explanations, notes, introductions, markdown, quotation marks, or code fences unless explicitly requested."
     ),
     COMMENT(
-        trigger = "?comment",
-        alias = "?cmt",
+        trigger = "?cmt",
         instruction = "Add clear comments to the code without changing its behaviour. Comment what each part does and why, in the code's existing style — do not rename, restructure, or improve any code. Output ONLY the final text. Do not include explanations, notes, introductions, markdown, quotation marks, or code fences unless explicitly requested."
     ),
     PLAYFUL(
-        trigger = "?playful",
-        alias = "?play",
+        trigger = "?play",
         instruction = "Rewrite the text in a natural ,contextual reply to the provided message. Make the tone humorous, witty. Keep it lighthearted, confident, and engaging without being overly aggressive. Output ONLY the final reply text without any quotes, introductions, or conversational filler."
     ),
     ROAST(
@@ -145,8 +135,7 @@ enum class AiCommand(
         instruction = "Convert the content into clear bullet points, one idea per bullet. Keep the original wording and order as much as possible — do not add new points, drop information, or merge separate ideas. Output ONLY the final text. Do not include explanations, notes, introductions, markdown, quotation marks, or code fences unless explicitly requested."
     ),
     OPTIMIZE(
-        trigger = "?optimize",
-        alias = "?opt",
+        trigger = "?opt",
         instruction = "Rewrite the provided text into a clear, concise, and highly effective AI prompt. Improve directness and precision without adding unnecessary length, complex frameworks, or extra fluff. Ensure the original intent is preserved but optimized for the best possible AI response. Output ONLY the final text without quotes, introductions, or conversational filler."
     ),
     DEBUG(
@@ -213,22 +202,18 @@ enum class AiCommand(
 
         private val triggerMap: Map<String, AiCommand> by lazy {
             val map = mutableMapOf<String, AiCommand>()
-            fun addKey(raw: String, entry: AiCommand) {
-                val lower = raw.lowercase()
+            for (entry in entries) {
+                val lower = entry.trigger.lowercase()
                 map[lower] = entry
                 val noPrefix = lower.trimStart('?', '/')
                 map[noPrefix] = entry
                 map["/$noPrefix"] = entry
             }
-            for (entry in entries) {
-                addKey(entry.trigger, entry)
-                entry.alias?.let { addKey(it, entry) }
-            }
             map
         }
 
         /**
-         * Look up an [AiCommand] by its canonical trigger or visible short alias.
+         * Look up an [AiCommand] by its single trigger.
          * Case-insensitive, supports triggers with or without any symbol prefix.
          */
         fun fromTrigger(trigger: String): AiCommand? {

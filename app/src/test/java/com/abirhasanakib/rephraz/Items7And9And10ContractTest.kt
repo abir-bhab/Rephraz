@@ -106,20 +106,13 @@ class Items7And9And10ContractTest {
         override suspend fun getAll(): List<SnippetEntity> = items.toList()
         override suspend fun findByTrigger(trigger: String): SnippetEntity? =
             items.find { it.trigger == trigger }
-        override suspend fun findByTriggerOrAlias(trigger: String): SnippetEntity? =
-            items.find { it.trigger == trigger || it.alias == trigger }
         override suspend fun findMatchingTrigger(t1: String, t2: String, t3: String, t4: String): SnippetEntity? =
             items.find {
                 it.trigger.equals(t1, true) || it.trigger.equals(t2, true) ||
-                    it.trigger.equals(t3, true) || it.trigger.equals(t4, true) ||
-                    it.alias.orEmpty().equals(t1, true) || it.alias.orEmpty().equals(t2, true) ||
-                    it.alias.orEmpty().equals(t3, true) || it.alias.orEmpty().equals(t4, true)
+                    it.trigger.equals(t3, true) || it.trigger.equals(t4, true)
             }
         override suspend fun triggerExists(trigger: String): Boolean =
-            items.any {
-                it.trigger.equals(trigger, ignoreCase = true) ||
-                    it.alias.orEmpty().equals(trigger, ignoreCase = true)
-            }
+            items.any { it.trigger.equals(trigger, ignoreCase = true) }
         override suspend fun count(): Int = items.size
         override suspend fun insert(snippet: SnippetEntity): Long {
             val id = if (snippet.id == 0L) nextId++ else snippet.id

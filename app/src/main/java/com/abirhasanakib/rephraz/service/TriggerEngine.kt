@@ -352,7 +352,6 @@ object TriggerEngine {
 class CommandRegistry private constructor(
     private val aiInstructions: Map<String, String>,
     private val staticSnippets: Map<String, String>,
-    private val aliasToCanonical: Map<String, String>,
     val sortedTriggers: List<String>,
     val aiTriggerCount: Int,
     val staticTriggerCount: Int,
@@ -365,7 +364,6 @@ class CommandRegistry private constructor(
         val EMPTY = CommandRegistry(
             aiInstructions = emptyMap(),
             staticSnippets = emptyMap(),
-            aliasToCanonical = emptyMap(),
             sortedTriggers = emptyList(),
             aiTriggerCount = 0,
             staticTriggerCount = 0,
@@ -374,8 +372,8 @@ class CommandRegistry private constructor(
 
         /**
          * Build the single-source-of-truth registry from Room DB [snippets] + local built-ins.
-         * No hidden fallback layers: deleted commands are never resurrected, and diagnostics
-         * counts reflect ONLY the visible Room commands and snippets.
+         * No hidden fallback layers and no aliases: deleted commands are never resurrected, and
+         * diagnostics counts reflect ONLY the visible Room commands and snippets.
          */
         fun fromDatabaseSnippets(
             snippets: List<com.abirhasanakib.rephraz.data.local.entity.SnippetEntity>,
@@ -388,8 +386,7 @@ class CommandRegistry private constructor(
                     rawTrigger = snippet.trigger,
                     bodyOrInstruction = snippet.body,
                     isAi = snippet.isAi,
-                    fromDatabase = true,
-                    rawAlias = snippet.alias
+                    fromDatabase = true
                 )
             }
             return builder.build()
@@ -400,8 +397,8 @@ class CommandRegistry private constructor(
         TriggerEngine.matchBestCandidate(rawCandidates, sortedTriggers, activePrefix)
 
     /**
-     * Resolve a matched trigger (including any visible short alias such as `?ans` or dynamic
-     * `?replace old>new`) to its canonical primary trigger for History, usage counts, and pins.
+     * Resolve a matched trigger (such as dynamic `?replace old>new`) to its canonical trigger
+     * for History, usage counts, and per-command model pins.
      */
     fun canonicalTrigger(matchedTrigger: String): String {
         val clean = matchedTrigger.trim().lowercase()
@@ -409,12 +406,7 @@ class CommandRegistry private constructor(
         if (TriggerEngine.isReplaceTrigger(clean, activePrefix)) {
             return "${activePrefix}replace"
         }
-        val noPrefix = TriggerEngine.stripPrefix(clean, activePrefix)
-        val withActive = "$activePrefix$noPrefix"
-        return aliasToCanonical[clean]
-            ?: aliasToCanonical[withActive]
-            ?: aliasToCanonical[noPrefix]
-            ?: clean
+        return clean
     }
 
     fun getInstruction(trigger: String): String {
@@ -452,24 +444,20 @@ class CommandRegistry private constructor(
         private val prefix: String = activePrefix.trim().lowercase().ifEmpty { TriggerEngine.DEFAULT_PREFIX }
         private val aiMap = LinkedHashMap<String, String>()
         private val staticMap = LinkedHashMap<String, String>()
-        private val aliasMap = LinkedHashMap<String, String>()
         private val triggerSet = LinkedHashSet<String>()
         private val builtInAiNormalized = HashSet<String>()
         private val aiCanonicalTriggers = HashSet<String>()
         private val staticCanonicalTriggers = HashSet<String>()
 
         /**
-         * Register a command or snippet into this builder under [prefix], along with an optional
-         * visible short [rawAlias]. Aliases fire the exact same instruction/body and resolve back
-         * to the canonical [rawTrigger] without inflating [aiTriggerCount] or [staticTriggerCount].
+         * Register a command or snippet into this builder under [prefix] (one trigger per command).
          */
         fun register(
             rawTrigger: String,
             bodyOrInstruction: String,
             isAi: Boolean = true,
             isBuiltInAi: Boolean = false,
-            fromDatabase: Boolean = false,
-            rawAlias: String? = null
+            fromDatabase: Boolean = false
         ): Builder {
             val clean = rawTrigger.trim()
             if (clean.isEmpty()) return this
@@ -519,24 +507,6 @@ class CommandRegistry private constructor(
             }
 
             triggerSet.addAll(TriggerEngine.prefixedForms(clean, prefix))
-
-            val cleanAlias = rawAlias?.trim()?.takeIf { it.isNotEmpty() }
-            if (cleanAlias != null) {
-                val aliasNoPrefix = TriggerEngine.stripPrefix(cleanAlias, prefix)
-                val aliasWithActive = "$prefix$aliasNoPrefix"
-                if (aliasNoPrefix.isNotEmpty() &&
-                    aliasNoPrefix != noPrefix &&
-                    !TriggerEngine.isLocalTrigger(aliasWithActive, prefix)
-                ) {
-                    targetMap[aliasWithActive] = value
-                    targetMap[aliasNoPrefix] = value
-                    otherMap.remove(aliasWithActive)
-                    otherMap.remove(aliasNoPrefix)
-                    aliasMap[aliasWithActive] = withActive
-                    aliasMap[aliasNoPrefix] = withActive
-                    triggerSet.addAll(TriggerEngine.prefixedForms(cleanAlias, prefix))
-                }
-            }
             return this
         }
 
@@ -550,7 +520,6 @@ class CommandRegistry private constructor(
         fun build(): CommandRegistry = CommandRegistry(
             aiInstructions = aiMap.toMap(),
             staticSnippets = staticMap.toMap(),
-            aliasToCanonical = aliasMap.toMap(),
             sortedTriggers = TriggerEngine.sortTriggers(triggerSet),
             aiTriggerCount = aiCanonicalTriggers.size,
             staticTriggerCount = staticCanonicalTriggers.size,
@@ -689,7 +658,7 @@ object ServiceDiagnostics {
         }
     }
 
-    private const val MAX_MILESTONES = 120
+    private const val MAX_MILESTONES = 250
     private const val MAX_TRACES = 12
     private val milestones: java.util.ArrayDeque<String> = java.util.ArrayDeque()
     private val traces: java.util.ArrayDeque<String> = java.util.ArrayDeque()

@@ -541,6 +541,58 @@ class EngineStateRepository private constructor(
     }
 
     /**
+     * Re-key persisted usage counters (daily buckets & cumulative per-command counts) when built-in
+     * triggers are migrated in place (e.g., `?answer` -> `?ans`). History entries are intentionally
+     * left untouched.
+     */
+    fun rekeyCommandTriggers(renames: Map<String, String>) {
+        if (renames.isEmpty()) return
+        val normalizedMap = LinkedHashMap<String, String>()
+        for ((oldRaw, newRaw) in renames) {
+            val oldKey = normalizeTriggerKey(oldRaw)
+            val newKey = normalizeTriggerKey(newRaw)
+            if (oldKey.isNotEmpty() && newKey.isNotEmpty() && oldKey != newKey) {
+                normalizedMap[oldKey] = newKey
+            }
+        }
+        if (normalizedMap.isEmpty()) return
+
+        fun rewrite(key: String): String {
+            val norm = normalizeTriggerKey(key)
+            return normalizedMap[norm] ?: norm
+        }
+
+        synchronized(lock) {
+            var changed = false
+
+            for ((_, bucket) in dailyCommandBuckets) {
+                val updated = mutableMapOf<String, Int>()
+                for ((trigger, count) in bucket) {
+                    val rewritten = rewrite(trigger)
+                    if (rewritten != trigger) changed = true
+                    updated[rewritten] = (updated[rewritten] ?: 0) + count
+                }
+                bucket.clear()
+                bucket.putAll(updated)
+            }
+
+            val updatedTotals = mutableMapOf<String, Int>()
+            for ((trigger, count) in cumulativeCommandCounts) {
+                val rewritten = rewrite(trigger)
+                if (rewritten != trigger) changed = true
+                updatedTotals[rewritten] = (updatedTotals[rewritten] ?: 0) + count
+            }
+            cumulativeCommandCounts.clear()
+            cumulativeCommandCounts.putAll(updatedTotals)
+
+            if (changed) {
+                saveReplacementStateLocked()
+                _state.value = buildSnapshotLocked()
+            }
+        }
+    }
+
+    /**
      * Record synthetic daily usage counts for deterministic instrumentation screenshot testing.
      */
     fun seedUsageForTesting(

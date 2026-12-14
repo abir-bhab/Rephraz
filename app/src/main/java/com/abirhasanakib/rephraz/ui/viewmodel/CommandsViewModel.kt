@@ -77,15 +77,9 @@ class CommandsViewModel(private val container: AppContainer) : ViewModel() {
         val CORE_BUILT_IN_COMMANDS = builtInCommandsFor(ModelPreferences.DEFAULT_TRIGGER_PREFIX)
 
         fun displayNameForCommand(command: SnippetEntity, activePrefix: String): String {
-            val bare = stripPrefix(command.trigger, activePrefix).lowercase()
-            if (bare == "fix" && (command.label.isBlank() || command.label.equals("Fix", ignoreCase = true))) {
-                return "Fix Grammar"
-            }
-            if (bare == "simple" && (command.label.isBlank() || command.label.equals("Simple", ignoreCase = true))) {
-                return "Simplify"
-            }
             val cleanedLabel = command.label.trim()
             if (cleanedLabel.isNotEmpty()) return cleanedLabel
+            val bare = stripPrefix(command.trigger, activePrefix).lowercase()
             return bare.replaceFirstChar { if (it.isLowerCase()) it.titlecase() else it.toString() }
         }
 
@@ -104,7 +98,6 @@ class CommandsViewModel(private val container: AppContainer) : ViewModel() {
         val body: String = "",
         val editingId: Long? = null,
         val editingOriginalTrigger: String? = null,
-        val editingOriginalAlias: String? = null,
         val isAddExpanded: Boolean = false,
         val isEditDialogOpen: Boolean = false,
         val triggerError: String? = null,
@@ -232,7 +225,7 @@ class CommandsViewModel(private val container: AppContainer) : ViewModel() {
         builtInCommandsFor(container.modelPreferences.getTriggerPrefix())
     )
 
-    // Includes ?fix and all other AI commands in Room DB; searches trigger, visible alias, name, and prompt body (Item 8)
+    // Includes ?fix and all other AI commands in Room DB; searches trigger, name, and prompt body
     val filteredAiCommands: StateFlow<List<SnippetEntity>> = combine(
         allItems,
         _searchQuery,
@@ -244,12 +237,18 @@ class CommandsViewModel(private val container: AppContainer) : ViewModel() {
             if (q.isEmpty()) return@filter true
             val displayName = displayNameForCommand(item, prefix)
             item.trigger.contains(q, ignoreCase = true) ||
-                item.alias.orEmpty().contains(q, ignoreCase = true) ||
                 item.label.contains(q, ignoreCase = true) ||
                 displayName.contains(q, ignoreCase = true) ||
                 item.body.contains(q, ignoreCase = true)
         }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val migrationCollisions: StateFlow<List<DatabaseSeeder.TriggerRenameCollision>> =
+        DatabaseSeeder.pendingCollisions
+
+    fun dismissMigrationCollisions() {
+        DatabaseSeeder.dismissCollisions()
+    }
 
     val allAiCommandsForPlayground: StateFlow<List<SnippetEntity>> = combine(
         allItems,
@@ -265,7 +264,7 @@ class CommandsViewModel(private val container: AppContainer) : ViewModel() {
                     id = -1L,
                     trigger = fixTrigger,
                     body = AiCommand.FIX.instruction,
-                    label = "Fix Grammar",
+                    label = "Fix",
                     isAi = true
                 )
             ) + aiFromDb
@@ -352,7 +351,6 @@ class CommandsViewModel(private val container: AppContainer) : ViewModel() {
             body = command.body,
             editingId = command.id,
             editingOriginalTrigger = command.trigger,
-            editingOriginalAlias = command.alias,
             isAddExpanded = false,
             isEditDialogOpen = true
         )
@@ -379,8 +377,7 @@ class CommandsViewModel(private val container: AppContainer) : ViewModel() {
         activePrefix: String,
         roomItems: List<SnippetEntity>,
         editingId: Long?,
-        editingOriginalTrigger: String?,
-        editingOriginalAlias: String? = null
+        editingOriginalTrigger: String?
     ): Pair<String?, String?> {
         val candidate = normalizeTriggerWithActivePrefix(rawInput, activePrefix)
         if (candidate.isEmpty()) return null to null
@@ -389,8 +386,7 @@ class CommandsViewModel(private val container: AppContainer) : ViewModel() {
             roomItems = roomItems,
             excludeId = editingId,
             excludeOriginalTrigger = editingOriginalTrigger,
-            includeBuiltInPresets = false,
-            excludeOriginalAlias = editingOriginalAlias
+            includeBuiltInPresets = false
         )
         return when (val check = TriggerSimilarityChecker.check(candidate, activePrefix, existingTriggers)) {
             is TriggerSimilarityChecker.CheckResult.ExactDuplicate -> check.message to null
@@ -407,8 +403,7 @@ class CommandsViewModel(private val container: AppContainer) : ViewModel() {
             activePrefix = activePrefix,
             roomItems = allItems.value,
             editingId = current.editingId,
-            editingOriginalTrigger = current.editingOriginalTrigger,
-            editingOriginalAlias = current.editingOriginalAlias
+            editingOriginalTrigger = current.editingOriginalTrigger
         )
         _commandForm.value = current.copy(
             trigger = value,
@@ -455,8 +450,7 @@ class CommandsViewModel(private val container: AppContainer) : ViewModel() {
                     activePrefix = activePrefix,
                     roomItems = allExisting,
                     editingId = current.editingId,
-                    editingOriginalTrigger = current.editingOriginalTrigger,
-                    editingOriginalAlias = current.editingOriginalAlias
+                    editingOriginalTrigger = current.editingOriginalTrigger
                 )
                 if (dupError != null) {
                     _commandForm.value = _commandForm.value.copy(
@@ -474,13 +468,10 @@ class CommandsViewModel(private val container: AppContainer) : ViewModel() {
 
                 if (current.isEditing && current.editingId != null) {
                     val existing = allExisting.find { it.id == current.editingId }
-                    val preservedAlias = SnippetEntity.sanitizeAlias(existing?.alias)
-                        ?.takeUnless { it.equals(trigger, ignoreCase = true) }
                     repository.update(
                         SnippetEntity(
                             id = current.editingId,
                             trigger = trigger,
-                            alias = preservedAlias,
                             body = body,
                             label = finalLabel,
                             isAi = true,
@@ -494,7 +485,6 @@ class CommandsViewModel(private val container: AppContainer) : ViewModel() {
                     repository.insert(
                         SnippetEntity(
                             trigger = trigger,
-                            alias = null,
                             body = body,
                             label = finalLabel,
                             isAi = true

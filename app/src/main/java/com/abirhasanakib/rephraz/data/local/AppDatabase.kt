@@ -20,7 +20,7 @@ import kotlinx.coroutines.launch
  * Room database for Rephraz.
  *
  * Contains two tables:
- * - snippets: User-defined trigger (+ optional short alias) → replacement text / AI prompt mappings
+ * - snippets: User-defined trigger → replacement text / AI prompt mappings (one trigger per command)
  * - blacklist: Package names where the service should be disabled
  *
  * Migration safety (Item 19):
@@ -34,7 +34,7 @@ import kotlinx.coroutines.launch
         SnippetEntity::class,
         BlacklistEntity::class
     ],
-    version = 2,
+    version = 3,
     exportSchema = true
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -47,8 +47,7 @@ abstract class AppDatabase : RoomDatabase() {
         internal const val DATABASE_NAME = "rephraz.db"
 
         /**
-         * Explicit v1 -> v2 migration adding nullable `alias` column and exact Room unique index
-         * `index_snippets_alias` on `snippets(alias)`. Preserves all existing rows untouched.
+         * Historical v1 -> v2 migration that added nullable `alias` column and `index_snippets_alias`.
          */
         val MIGRATION_1_2: Migration = object : Migration(1, 2) {
             override fun migrate(db: SupportSQLiteDatabase) {
@@ -60,9 +59,49 @@ abstract class AppDatabase : RoomDatabase() {
         }
 
         /**
+         * Explicit v2 -> v3 migration dropping the `alias` column and `index_snippets_alias`
+         * via SQLite table rebuild (compatible across all Android SQLite versions) while preserving
+         * every row's `id`, `trigger`, `body`, `label`, `is_ai`, and `created_at` untouched.
+         */
+        val MIGRATION_2_3: Migration = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `snippets_new` (" +
+                        "`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                        "`trigger` TEXT NOT NULL, " +
+                        "`body` TEXT NOT NULL, " +
+                        "`label` TEXT NOT NULL DEFAULT '', " +
+                        "`is_ai` INTEGER NOT NULL DEFAULT 0, " +
+                        "`created_at` INTEGER NOT NULL)"
+                )
+                db.execSQL(
+                    "INSERT INTO `snippets_new` (`id`, `trigger`, `body`, `label`, `is_ai`, `created_at`) " +
+                        "SELECT `id`, `trigger`, `body`, `label`, `is_ai`, `created_at` FROM `snippets`"
+                )
+                db.execSQL("DROP TABLE `snippets`")
+                db.execSQL("ALTER TABLE `snippets_new` RENAME TO `snippets`")
+                db.execSQL(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS `index_snippets_trigger` ON `snippets` (`trigger`)"
+                )
+            }
+        }
+
+        /**
+         * Direct v1 -> v3 migration (v1 and v3 share the exact same schema without `alias`).
+         * Preserves all existing rows untouched without rebuilding the table.
+         */
+        val MIGRATION_1_3: Migration = object : Migration(1, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS `index_snippets_trigger` ON `snippets` (`trigger`)"
+                )
+            }
+        }
+
+        /**
          * Explicit Room schema migrations registered with [AppDatabase].
          */
-        val MIGRATIONS: Array<Migration> = arrayOf(MIGRATION_1_2)
+        val MIGRATIONS: Array<Migration> = arrayOf(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_1_3)
 
         @Volatile
         private var INSTANCE: AppDatabase? = null

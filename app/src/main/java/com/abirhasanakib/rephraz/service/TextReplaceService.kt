@@ -898,7 +898,11 @@ class TextReplaceService : AccessibilityService() {
                 DatabaseSeeder.seedCommandsIfNeeded(
                     context = applicationContext,
                     snippetDao = container.database.snippetDao(),
-                    activePrefix = activePrefix
+                    activePrefix = activePrefix,
+                    onTriggerRenamesApplied = { renames ->
+                        container.engineStateRepository.rekeyCommandTriggers(renames)
+                        container.modelPreferences.rekeyCommandOverrides(renames)
+                    }
                 )
                 val snippets: List<SnippetEntity> = container.snippetRepository.getAllSnippets()
 

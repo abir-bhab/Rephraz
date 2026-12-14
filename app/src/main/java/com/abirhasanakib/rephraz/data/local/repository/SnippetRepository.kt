@@ -8,7 +8,6 @@ import kotlinx.coroutines.flow.Flow
 
 /**
  * Repository layer for snippet & AI command operations.
- * Guarantees blank aliases are always persisted as NULL (never empty string).
  */
 class SnippetRepository(private val snippetDao: SnippetDao) {
 
@@ -20,9 +19,6 @@ class SnippetRepository(private val snippetDao: SnippetDao) {
 
     suspend fun findByTrigger(trigger: String): SnippetEntity? =
         snippetDao.findByTrigger(trigger)
-
-    suspend fun findByTriggerOrAlias(trigger: String): SnippetEntity? =
-        snippetDao.findByTriggerOrAlias(trigger)
 
     suspend fun findMatchingTrigger(
         rawTrigger: String,
@@ -38,7 +34,7 @@ class SnippetRepository(private val snippetDao: SnippetDao) {
         val withActive = "$sanitizedPrefix$noPrefix"
         val withAlt = if (sanitizedPrefix == "?") "/$noPrefix" else "?$noPrefix"
         return snippetDao.findMatchingTrigger(clean, withActive, withAlt, noPrefix)
-            ?: snippetDao.findByTriggerOrAlias(clean)
+            ?: snippetDao.findByTrigger(clean)
     }
 
     suspend fun migrateTriggerPrefix(oldPrefix: String, newPrefix: String): Int =
@@ -50,15 +46,13 @@ class SnippetRepository(private val snippetDao: SnippetDao) {
     suspend fun count(): Int = snippetDao.count()
 
     suspend fun insert(snippet: SnippetEntity): Long =
-        snippetDao.insert(snippet.copy(alias = SnippetEntity.sanitizeAlias(snippet.alias)))
+        snippetDao.insert(snippet)
 
     suspend fun insertAll(snippets: List<SnippetEntity>) =
-        snippetDao.insertAll(
-            snippets.map { it.copy(alias = SnippetEntity.sanitizeAlias(it.alias)) }
-        )
+        snippetDao.insertAll(snippets)
 
     suspend fun update(snippet: SnippetEntity) =
-        snippetDao.update(snippet.copy(alias = SnippetEntity.sanitizeAlias(snippet.alias)))
+        snippetDao.update(snippet)
 
     suspend fun delete(snippet: SnippetEntity) =
         snippetDao.delete(snippet)

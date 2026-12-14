@@ -204,20 +204,17 @@ class AiEngineRoutingAndFallbackTest {
 
         val allTriggers = linkedSetOf<String>()
         for (cmd in AiCommand.entries) {
-            builder.register(cmd.trigger, cmd.instruction, isAi = true, isBuiltInAi = true, rawAlias = cmd.alias)
+            builder.register(cmd.trigger, cmd.instruction, isAi = true, isBuiltInAi = true)
             allTriggers.add(cmd.trigger.lowercase())
-            cmd.alias?.let { allTriggers.add(it.lowercase()) }
         }
         for (i in 0 until jsonArray.length()) {
             val obj = jsonArray.getJSONObject(i)
             val trigger = obj.getString("trigger").trim()
-            val alias = obj.optString("alias", "").trim().takeIf { it.isNotEmpty() }
             val prompt = obj.getString("prompt").trim()
             val isAi = obj.optString("type", "AI").equals("AI", ignoreCase = true)
-            builder.register(trigger, prompt, isAi = isAi, isBuiltInAi = isAi, rawAlias = alias)
+            builder.register(trigger, prompt, isAi = isAi, isBuiltInAi = isAi)
             if (isAi) {
                 allTriggers.add(trigger.lowercase())
-                alias?.let { allTriggers.add(it.lowercase()) }
             }
         }
 
@@ -276,7 +273,7 @@ class AiEngineRoutingAndFallbackTest {
             )
         }
 
-        assertEquals("Expected exact 44 triggers (32 visible commands + 12 visible aliases)", 44, allTriggers.size)
+        assertEquals("Expected exact 32 single triggers (no aliases)", 32, allTriggers.size)
         assertEquals(allTriggers.size, quotaTracker.getModelQuota("gemini-3.5-flash-lite").todayCount)
         assertEquals(allTriggers.size, quotaTracker.getModelQuota("gemini-3.5-flash-lite").successCount)
         assertEquals(0, quotaTracker.getModelQuota("gemini-3.5-flash-lite").failedCount)

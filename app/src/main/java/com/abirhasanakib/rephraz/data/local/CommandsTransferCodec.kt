@@ -95,13 +95,9 @@ object CommandsTransferCodec {
             val trigger = cmd.trigger.trim()
             val body = cmd.body.trim()
             if (trigger.isEmpty() || body.isEmpty()) continue
-            val cleanAlias = SnippetEntity.sanitizeAlias(cmd.alias)
             items.put(
                 JSONObject().apply {
                     put("trigger", trigger)
-                    if (cleanAlias != null) {
-                        put("alias", cleanAlias)
-                    }
                     put("body", body)
                     put("label", cmd.label.trim())
                     put("isAi", cmd.isAi)
@@ -169,20 +165,7 @@ object CommandsTransferCodec {
             val normalizedTrigger = normalizeImportedTrigger(parsedTrigger, effectivePrefix)
                 ?: return ParseResult.Invalid(INVALID_FILE_ERROR)
 
-            val normalizedAlias: String? = if (obj.has("alias") && !obj.isNull("alias")) {
-                val rawAliasVal = obj.opt("alias") as? String
-                    ?: return ParseResult.Invalid(INVALID_FILE_ERROR)
-                val cleanAlias = SnippetEntity.sanitizeAlias(rawAliasVal)
-                if (cleanAlias == null) {
-                    null
-                } else {
-                    val adapted = normalizeImportedTrigger(cleanAlias, effectivePrefix)
-                        ?: return ParseResult.Invalid(INVALID_FILE_ERROR)
-                    if (adapted.equals(normalizedTrigger, ignoreCase = true)) null else adapted
-                }
-            } else {
-                null
-            }
+            // Any "alias" field in older export files is intentionally ignored (trigger only).
 
             val rawBody = obj.opt("body") as? String
                 ?: return ParseResult.Invalid(INVALID_FILE_ERROR)
@@ -203,7 +186,6 @@ object CommandsTransferCodec {
             val normalizedKey = normalizedTrigger.lowercase()
             deduped[normalizedKey] = SnippetEntity(
                 trigger = normalizedTrigger,
-                alias = normalizedAlias,
                 body = body,
                 label = rawLabel.trim(),
                 isAi = isAi
@@ -248,12 +230,6 @@ object CommandsTransferCodec {
             if (body.isNotEmpty()) {
                 knownTriggers.add("$effectivePrefix$body")
             }
-            SnippetEntity.sanitizeAlias(existing.alias)?.let { existingAlias ->
-                val aliasBody = TriggerEngine.stripPrefix(existingAlias, effectivePrefix)
-                if (aliasBody.isNotEmpty()) {
-                    knownTriggers.add("$effectivePrefix$aliasBody")
-                }
-            }
         }
 
         var added = 0
@@ -261,18 +237,9 @@ object CommandsTransferCodec {
         val similarWarnings = mutableListOf<ImportSimilarityWarning>()
 
         for (item in incoming) {
-            val safeAlias = SnippetEntity.sanitizeAlias(item.alias)?.takeIf { aliasStr ->
-                TriggerSimilarityChecker.check(
-                    rawTrigger = aliasStr,
-                    activePrefix = effectivePrefix,
-                    existingTriggers = knownTriggers
-                ) !is TriggerSimilarityChecker.CheckResult.ExactDuplicate
-            }
-            val cleanItem = item.copy(alias = safeAlias)
-
             when (
                 val check = TriggerSimilarityChecker.check(
-                    rawTrigger = cleanItem.trigger,
+                    rawTrigger = item.trigger,
                     activePrefix = effectivePrefix,
                     existingTriggers = knownTriggers
                 )
@@ -281,22 +248,20 @@ object CommandsTransferCodec {
                     skippedDuplicates.add(check.existingTrigger)
                 }
                 is TriggerSimilarityChecker.CheckResult.Similar -> {
-                    onInsert(cleanItem)
+                    onInsert(item)
                     added++
-                    knownTriggers.add(cleanItem.trigger)
-                    cleanItem.alias?.let { knownTriggers.add(it) }
+                    knownTriggers.add(item.trigger)
                     similarWarnings.add(
                         ImportSimilarityWarning(
-                            importedTrigger = cleanItem.trigger,
+                            importedTrigger = item.trigger,
                             similarToTrigger = check.closestTrigger
                         )
                     )
                 }
                 is TriggerSimilarityChecker.CheckResult.None -> {
-                    onInsert(cleanItem)
+                    onInsert(item)
                     added++
-                    knownTriggers.add(cleanItem.trigger)
-                    cleanItem.alias?.let { knownTriggers.add(it) }
+                    knownTriggers.add(item.trigger)
                 }
             }
         }
