@@ -187,8 +187,8 @@ class ErrorFixRunAContractTest {
             val registry = CommandRegistry.Builder(activePrefix = symbol)
                 .registerLocalTriggers("undo", "redo", "cut")
                 .register("?fix", AiCommand.FIX.instruction, isAi = true, isBuiltInAi = true)
-                .register("?imp", AiCommand.IMP.instruction, isAi = true, isBuiltInAi = true)
-                .register("?bn", AiCommand.BN.instruction, isAi = true, isBuiltInAi = true)
+                .register("?imp", AiCommand.IMPROVE.instruction, isAi = true, isBuiltInAi = true)
+                .register("?bn", AiCommand.BANGLA.instruction, isAi = true, isBuiltInAi = true)
                 .register("?translate", AiCommand.TRANSLATE.instruction, isAi = true, isBuiltInAi = true)
                 .register("?mycustom", "Rewrite like a pirate.", isAi = true, fromDatabase = true)
                 .register("?sig", "Best regards, Abir", isAi = false, fromDatabase = true)
@@ -280,7 +280,7 @@ class ErrorFixRunAContractTest {
         val registry = CommandRegistry.Builder(activePrefix = "?")
             .registerLocalTriggers("undo", "redo", "cut")
             .register("?fix", AiCommand.FIX.instruction, isAi = true, isBuiltInAi = true)
-            .register("?imp", AiCommand.IMP.instruction, isAi = true, isBuiltInAi = true)
+            .register("?imp", AiCommand.IMPROVE.instruction, isAi = true, isBuiltInAi = true)
             .register("?improve", "Improve the writing.", isAi = true, fromDatabase = true)
             .build()
 
@@ -517,7 +517,7 @@ class ErrorFixRunAContractTest {
         val req1TimeMs: Long
         val req2TimeMs: Long
         val startMs = System.currentTimeMillis()
-        val result = client.transform("make this better", AiCommand.IMP)
+        val result = client.transform("make this better", AiCommand.IMPROVE)
         val totalElapsedMs = System.currentTimeMillis() - startMs
 
         assertTrue("Expected Success after waiting stated 2s delay, got $result", result is AiResult.Success)
@@ -760,7 +760,7 @@ class ErrorFixRunAContractTest {
         server.enqueue(groqSuccessResponse("Improved short text."))
 
         val startMs = System.currentTimeMillis()
-        val res1 = client.transform("make this better please", AiCommand.IMP)
+        val res1 = client.transform("make this better please", AiCommand.IMPROVE)
         val elapsedMs = System.currentTimeMillis() - startMs
 
         assertTrue("Expected Success after shrunk retry, got $res1", res1 is AiResult.Success)
@@ -870,7 +870,7 @@ class ErrorFixRunAContractTest {
         server.enqueue(groqSuccessResponse("Third attempt must never happen"))
 
         val startMs = System.currentTimeMillis()
-        val res = client.transform("very long text", AiCommand.IMP)
+        val res = client.transform("very long text", AiCommand.IMPROVE)
         val elapsedMs = System.currentTimeMillis() - startMs
 
         assertTrue("Expected Error when reduced retry is also rejected, got $res", res is AiResult.Error)
@@ -912,7 +912,7 @@ class ErrorFixRunAContractTest {
                     .setResponseCode(429)
                     .setBody("""{"error":{"message":"Request too large for model, please reduce max_tokens."}}""")
             )
-            val unparseableRes = client2.transform("hello", AiCommand.IMP)
+            val unparseableRes = client2.transform("hello", AiCommand.IMPROVE)
             assertTrue(unparseableRes is AiResult.Error)
             val unparseableErr = unparseableRes as AiResult.Error
             assertEquals(AiErrorKind.REQUEST_TOO_LARGE, unparseableErr.kind)

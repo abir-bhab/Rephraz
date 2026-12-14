@@ -121,14 +121,7 @@ class TextReplaceFlowStressTest {
 
     private fun loadFullProductionRegistry(): CommandRegistry {
         val builder = CommandRegistry.Builder()
-            .registerLocalTriggers("?undo", "/undo", "?redo", "/redo", "?cut", "/cut")
-            .register("?short", AiCommand.SHORTEN.instruction, isAi = true, isBuiltInAi = true)
-            .register("?op", AiCommand.OPT.instruction, isAi = true, isBuiltInAi = true)
-            .register("?hum", AiCommand.HUMAN.instruction, isAi = true, isBuiltInAi = true)
-
-        for (cmd in AiCommand.entries) {
-            builder.register(cmd.trigger, cmd.instruction, isAi = true, isBuiltInAi = true)
-        }
+            .registerLocalTriggers("?copy", "?cut", "?paste", "?undo", "?redo")
 
         val jsonFile = listOf(
             File("src/main/assets/Rephraz_commands.json"),
@@ -140,9 +133,10 @@ class TextReplaceFlowStressTest {
         for (i in 0 until arr.length()) {
             val obj = arr.getJSONObject(i)
             val trigger = obj.getString("trigger").trim()
+            val alias = obj.optString("alias", "").trim().takeIf { it.isNotEmpty() }
             val prompt = obj.getString("prompt").trim()
             val isAi = obj.optString("type", "AI").equals("AI", ignoreCase = true)
-            builder.register(trigger, prompt, isAi = isAi, isBuiltInAi = isAi)
+            builder.register(trigger, prompt, isAi = isAi, isBuiltInAi = isAi, rawAlias = alias)
         }
         return builder.build()
     }
@@ -170,11 +164,11 @@ class TextReplaceFlowStressTest {
 
         val port = FakeTextFieldPort()
         val triggers = listOf(
-            "?fix", "?human", "?slang", "?imp", "?slgn",
+            "?fix", "?human", "?slang", "?improve", "?ans",
             "?formal", "?casual", "?shorten", "?short", "?rewrite",
-            "?opt", "?op", "?hum", "?red", "?friendly",
-            "?expand", "?simple", "?fluent", "?summary", "?explain",
-            "?grammar", "?bullet", "?confident", "?neutral", "?fix"
+            "?opt", "?optimize", "?cmt", "?frnd", "?friendly",
+            "?expand", "?simple", "?en", "?bn", "?explain",
+            "?why", "?fact", "?key", "?play", "?fix"
         )
 
         triggers.forEachIndexed { i, trigger ->
@@ -253,7 +247,7 @@ class TextReplaceFlowStressTest {
 
         // 3. Different text immediately clears cooldown and succeeds!
         nowMs += 100L
-        port.type("second try ?imp ")
+        port.type("second try ?improve ")
         assertTrue(coordinator.onTextCandidates(listOf(port.text), port))
         advanceUntilIdle()
         assertEquals("Recovered #3: second try", port.text)
@@ -310,9 +304,9 @@ class TextReplaceFlowStressTest {
             AiResult.Success("AI$idx($text)")
         }
         val registry = CommandRegistry.Builder()
-            .registerLocalTriggers("?undo", "?redo", "?cut")
+            .registerLocalTriggers("?copy", "?cut", "?paste", "?undo", "?redo")
             .register("?fix", AiCommand.FIX.instruction, isAi = true, isBuiltInAi = true)
-            .register("?imp", AiCommand.IMP.instruction, isAi = true, isBuiltInAi = true)
+            .register("?improve", AiCommand.IMPROVE.instruction, isAi = true, isBuiltInAi = true)
             .register("?sig", "Best regards, Abir", isAi = false, fromDatabase = true)
             .build()
 
@@ -331,9 +325,9 @@ class TextReplaceFlowStressTest {
         advanceUntilIdle()
         assertEquals("AI1(hello wrld)", port.text)
 
-        // Step 2: ?imp
+        // Step 2: ?improve
         nowMs += 500L
-        port.type("${port.text} ?imp ")
+        port.type("${port.text} ?improve ")
         assertTrue(coordinator.onTextCandidates(listOf(port.text), port))
         advanceUntilIdle()
         assertEquals("AI2(AI1(hello wrld))", port.text)
@@ -846,7 +840,7 @@ class TextReplaceFlowStressTest {
         runCurrent()
         assertTrue(coordinator.isReplacing)
 
-        port.type("second request ?imp ")
+        port.type("second request ?improve ")
         assertFalse(coordinator.onTextCandidates(listOf(port.text), port))
         assertEquals(1, port.toasts.count { it == UserMessages.STILL_PROCESSING })
         advanceUntilIdle()

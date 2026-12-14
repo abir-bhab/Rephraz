@@ -491,6 +491,56 @@ class EngineStateRepository private constructor(
     }
 
     /**
+     * Rewrite persisted trigger keys across history, daily buckets, and cumulative command counts
+     * when the user changes their trigger symbol so usage badges and stats remain aligned.
+     */
+    fun migrateTriggerPrefix(oldPrefix: String, newPrefix: String) {
+        val oldP = oldPrefix.trim().lowercase()
+        val newP = newPrefix.trim().lowercase()
+        if (oldP.isEmpty() || newP.isEmpty() || oldP == newP) return
+
+        fun rewrite(key: String): String {
+            val lower = key.trim().lowercase()
+            return if (lower.startsWith(oldP) && lower.length > oldP.length) {
+                newP + lower.substring(oldP.length)
+            } else {
+                lower
+            }
+        }
+
+        synchronized(lock) {
+            val migratedHistory = history.map { entry ->
+                entry.copy(trigger = rewrite(entry.trigger))
+            }
+            history.clear()
+            migratedHistory.forEach { history.addLast(it) }
+
+            lastReplacement = lastReplacement?.let { it.copy(trigger = rewrite(it.trigger)) }
+
+            for ((_, bucket) in dailyCommandBuckets) {
+                val updated = mutableMapOf<String, Int>()
+                for ((trigger, count) in bucket) {
+                    val rewritten = rewrite(trigger)
+                    updated[rewritten] = (updated[rewritten] ?: 0) + count
+                }
+                bucket.clear()
+                bucket.putAll(updated)
+            }
+
+            val updatedTotals = mutableMapOf<String, Int>()
+            for ((trigger, count) in cumulativeCommandCounts) {
+                val rewritten = rewrite(trigger)
+                updatedTotals[rewritten] = (updatedTotals[rewritten] ?: 0) + count
+            }
+            cumulativeCommandCounts.clear()
+            cumulativeCommandCounts.putAll(updatedTotals)
+
+            saveReplacementStateLocked()
+            _state.value = buildSnapshotLocked()
+        }
+    }
+
+    /**
      * Record synthetic daily usage counts for deterministic instrumentation screenshot testing.
      */
     fun seedUsageForTesting(

@@ -21,8 +21,10 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -70,13 +72,16 @@ import com.abirhasanakib.rephraz.ui.theme.SourceCodeProFontFamily
 import com.abirhasanakib.rephraz.ui.viewmodel.OnboardingViewModel
 
 /**
- * 3-step Calm Dark Onboarding flow matching final Screens 23-26:
- * - Step 1 (Screen 23): See It Work (WhatsApp in-place demo)
- * - Step 2 (Screen 24): Turn on Rephraz (Allow restricted settings + Turn on)
- * - Step 2 Escape (Screen 25): Only the vertically centered Turn on Rephraz box
- * - Step 3 (Screen 26): You're ready
+ * 3-step Calm Dark Onboarding flow:
+ * - Step 1: See It Work (WhatsApp in-place demo)
+ * - Step 2: Turn on Rephraz (Allow restricted settings + Turn on)
+ * - Step 2 Escape: Full Step 2 screen with only the "Allow restricted settings" box removed
+ * - Step 3: You're ready
  *
- * Rules: content vertically centred as one group, no API key entry in onboarding, no amber.
+ * Layout rule (Items 20-21):
+ * - Step dots and "Skip for now" pinned at the very top of the screen
+ * - Primary Continue / Continue setup / Finish button pinned at the very bottom
+ * - Content group vertically centered between them across all onboarding steps
  */
 @Composable
 fun OnboardingScreen(
@@ -112,136 +117,145 @@ fun OnboardingScreen(
         }
     }
 
-    Box(
+    val dotIndex = when (currentStep) {
+        OnboardingViewModel.STEP_SEE_IT_WORK -> 0
+        OnboardingViewModel.STEP_TURN_ON -> 1
+        else -> 2
+    }
+    val showSkip = currentStep != OnboardingViewModel.STEP_READY
+    val bottomCtaLabel = when (currentStep) {
+        OnboardingViewModel.STEP_SEE_IT_WORK -> "Continue"
+        OnboardingViewModel.STEP_TURN_ON -> "Continue setup"
+        else -> "Finish"
+    }
+
+    Column(
         modifier = Modifier
             .fillMaxSize()
             .background(RephrazColors.Surface)
-            .padding(horizontal = RephrazSpacing.PageMargin, vertical = RephrazSpacing.GutterXl),
-        contentAlignment = Alignment.Center
+            .statusBarsPadding()
+            .navigationBarsPadding()
+            .padding(horizontal = RephrazSpacing.PageMargin, vertical = RephrazSpacing.GutterLg)
     ) {
-        AnimatedContent(
-            targetState = Pair(currentStep, isEscapeMode),
-            transitionSpec = {
-                (fadeIn(
-                    animationSpec = tween(
-                        durationMillis = RephrazMotion.SurfaceEnterMs,
-                        easing = RephrazMotion.EnterEasing
-                    )
-                ) + slideInVertically(
-                    animationSpec = tween(
-                        durationMillis = RephrazMotion.SurfaceEnterMs,
-                        easing = RephrazMotion.EnterEasing
-                    ),
-                    initialOffsetY = { 16 }
-                )) togetherWith fadeOut(
-                    animationSpec = tween(
-                        durationMillis = RephrazMotion.SurfaceExitMs,
-                        easing = RephrazMotion.ExitEasing
-                    )
+        // Pinned very top: Step dots + Skip for now
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            OnboardingProgressDots(totalSteps = 3, currentStep = dotIndex)
+            if (showSkip) {
+                Text(
+                    text = "Skip for now",
+                    style = RephrazTextStyles.LabelMd,
+                    color = RephrazColors.OnSurfaceMuted,
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .clickable {
+                            viewModel.skipOnboarding()
+                            onFinished()
+                        }
+                        .padding(horizontal = RephrazSpacing.GutterXs, vertical = 4.dp)
                 )
-            },
-            label = "onboardingStepContent"
-        ) { (step, escape) ->
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterLg)
-            ) {
-                when {
-                    step == OnboardingViewModel.STEP_SEE_IT_WORK -> {
-                        Step1SeeItWorkContent(
-                            triggerPrefix = triggerPrefix,
-                            onSkip = {
-                                viewModel.skipOnboarding()
-                                onFinished()
-                            },
-                            onContinue = { viewModel.nextStep() }
-                        )
-                    }
+            }
+        }
 
-                    step == OnboardingViewModel.STEP_TURN_ON && escape -> {
-                        // Screen 25: ONLY the Turn on Rephraz box centered on screen
-                        Step2EscapeOnlyCard(
-                            isEnabled = setupState.isAccessibilityRunning,
-                            onOpenAccessibilitySettings = {
-                                openSystemIntentSafely(
-                                    context = context,
-                                    intent = SettingsIntents.createAccessibilitySettingsIntent(context.packageName)
-                                )
-                            }
+        // Vertically centered content group between top bar and bottom CTA
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth(),
+            contentAlignment = Alignment.Center
+        ) {
+            AnimatedContent(
+                targetState = Pair(currentStep, isEscapeMode),
+                transitionSpec = {
+                    (fadeIn(
+                        animationSpec = tween(
+                            durationMillis = RephrazMotion.SurfaceEnterMs,
+                            easing = RephrazMotion.EnterEasing
                         )
-                    }
+                    ) + slideInVertically(
+                        animationSpec = tween(
+                            durationMillis = RephrazMotion.SurfaceEnterMs,
+                            easing = RephrazMotion.EnterEasing
+                        ),
+                        initialOffsetY = { 16 }
+                    )) togetherWith fadeOut(
+                        animationSpec = tween(
+                            durationMillis = RephrazMotion.SurfaceExitMs,
+                            easing = RephrazMotion.ExitEasing
+                        )
+                    )
+                },
+                label = "onboardingStepContent"
+            ) { (step, escape) ->
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
+                        .padding(vertical = RephrazSpacing.GutterMd),
+                    verticalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterLg)
+                ) {
+                    when (step) {
+                        OnboardingViewModel.STEP_SEE_IT_WORK -> {
+                            Step1SeeItWorkBody(triggerPrefix = triggerPrefix)
+                        }
 
-                    step == OnboardingViewModel.STEP_TURN_ON -> {
-                        Step2TurnOnContent(
-                            setupState = setupState,
-                            triggerPrefix = triggerPrefix,
-                            onSkip = {
-                                viewModel.skipOnboarding()
-                                onFinished()
-                            },
-                            onOpenAppSettings = {
-                                viewModel.markRestrictedSettingsOpened()
-                                openSystemIntentSafely(
-                                    context = context,
-                                    intent = SettingsIntents.createRestrictedSettingsIntent(context.packageName)
-                                )
-                            },
-                            onTapEscape = {
-                                viewModel.enterEscapeMode()
-                            },
-                            onOpenAccessibilitySettings = {
-                                openSystemIntentSafely(
-                                    context = context,
-                                    intent = SettingsIntents.createAccessibilitySettingsIntent(context.packageName)
-                                )
-                            },
-                            onContinueSetup = {
-                                viewModel.nextStep()
-                            }
-                        )
-                    }
+                        OnboardingViewModel.STEP_TURN_ON -> {
+                            Step2TurnOnBody(
+                                setupState = setupState,
+                                triggerPrefix = triggerPrefix,
+                                hideRestrictedSettingsCard = escape,
+                                onOpenAppSettings = {
+                                    viewModel.markRestrictedSettingsOpened()
+                                    openSystemIntentSafely(
+                                        context = context,
+                                        intent = SettingsIntents.createRestrictedSettingsIntent(context.packageName)
+                                    )
+                                },
+                                onTapEscape = {
+                                    viewModel.enterEscapeMode()
+                                },
+                                onOpenAccessibilitySettings = {
+                                    openSystemIntentSafely(
+                                        context = context,
+                                        intent = SettingsIntents.createAccessibilitySettingsIntent(context.packageName)
+                                    )
+                                }
+                            )
+                        }
 
-                    else -> {
-                        Step3ReadyContent(
-                            triggerPrefix = triggerPrefix,
-                            onFinish = {
-                                viewModel.completeOnboarding()
-                                onFinished()
-                            }
-                        )
+                        else -> {
+                            Step3ReadyBody(triggerPrefix = triggerPrefix)
+                        }
                     }
                 }
             }
         }
+
+        // Pinned very bottom: Primary CTA
+        RephrazPrimaryButton(
+            text = bottomCtaLabel,
+            onClick = {
+                when (currentStep) {
+                    OnboardingViewModel.STEP_SEE_IT_WORK -> viewModel.nextStep()
+                    OnboardingViewModel.STEP_TURN_ON -> viewModel.nextStep()
+                    else -> {
+                        viewModel.completeOnboarding()
+                        onFinished()
+                    }
+                }
+            },
+            modifier = Modifier.fillMaxWidth()
+        )
     }
 }
 
 @Composable
-private fun Step1SeeItWorkContent(
-    triggerPrefix: String,
-    onSkip: () -> Unit,
-    onContinue: () -> Unit
+private fun Step1SeeItWorkBody(
+    triggerPrefix: String
 ) {
-    // Top bar inside centered group: Progress dots + Skip for now
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween
-    ) {
-        OnboardingProgressDots(totalSteps = 3, currentStep = 0)
-        Text(
-            text = "Skip for now",
-            style = RephrazTextStyles.LabelMd,
-            color = RephrazColors.OnSurfaceMuted,
-            modifier = Modifier
-                .clip(CircleShape)
-                .clickable(onClick = onSkip)
-                .padding(horizontal = RephrazSpacing.GutterXs, vertical = 2.dp)
-        )
-    }
-
     Column(verticalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterXs)) {
         Text(
             text = "Step 1 of 3",
@@ -370,44 +384,20 @@ private fun Step1SeeItWorkContent(
             }
         }
     }
-
-    RephrazPrimaryButton(
-        text = "Continue",
-        onClick = onContinue,
-        modifier = Modifier.fillMaxWidth()
-    )
 }
 
 @Composable
-private fun Step2TurnOnContent(
+private fun Step2TurnOnBody(
     setupState: SetupState,
     triggerPrefix: String,
-    onSkip: () -> Unit,
+    hideRestrictedSettingsCard: Boolean,
     onOpenAppSettings: () -> Unit,
     onTapEscape: () -> Unit,
-    onOpenAccessibilitySettings: () -> Unit,
-    onContinueSetup: () -> Unit
+    onOpenAccessibilitySettings: () -> Unit
 ) {
     val restrictedStep = setupState.steps.find { it.id == SetupStepId.ALLOW_RESTRICTED_SETTINGS }
-    val step1Done = restrictedStep?.isCompleted == true
+    val step1Done = hideRestrictedSettingsCard || restrictedStep?.isCompleted == true
     val isRunning = setupState.isAccessibilityRunning
-
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween
-    ) {
-        OnboardingProgressDots(totalSteps = 3, currentStep = 1)
-        Text(
-            text = "Skip for now",
-            style = RephrazTextStyles.LabelMd,
-            color = RephrazColors.OnSurfaceMuted,
-            modifier = Modifier
-                .clip(CircleShape)
-                .clickable(onClick = onSkip)
-                .padding(horizontal = RephrazSpacing.GutterXs, vertical = 2.dp)
-        )
-    }
 
     Column(verticalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterXs)) {
         Text(
@@ -440,76 +430,78 @@ private fun Step2TurnOnContent(
     }
 
     Column(verticalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterMd)) {
-        // Card 1: Allow restricted settings
-        RephrazCard(
-            contentPadding = PaddingValues(RephrazSpacing.GutterLg),
-            verticalSpacing = RephrazSpacing.GutterMd
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.Top,
-                horizontalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterMd)
+        if (!hideRestrictedSettingsCard) {
+            // Card 1: Allow restricted settings
+            RephrazCard(
+                contentPadding = PaddingValues(RephrazSpacing.GutterLg),
+                verticalSpacing = RephrazSpacing.GutterMd
             ) {
-                OnboardingStepCircle(number = 1, isActive = true, isCompleted = step1Done)
-                Column(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterXs)
-                ) {
-                    Text(
-                        text = "Allow restricted settings",
-                        style = RephrazTextStyles.TitleSm,
-                        color = RephrazColors.OnSurface
-                    )
-                    Text(
-                        text = "In App info, tap the top right menu and allow restricted settings.",
-                        style = RephrazTextStyles.BodySm,
-                        color = RephrazColors.OnSurfaceMuted
-                    )
-                }
-            }
-
-            Column(
-                modifier = Modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterSm),
-                horizontalAlignment = Alignment.CenterHorizontally
-            ) {
-                Surface(
-                    onClick = onOpenAppSettings,
+                Row(
                     modifier = Modifier.fillMaxWidth(),
-                    shape = CircleShape,
-                    color = RephrazColors.MintContainer,
-                    contentColor = RephrazColors.Mint,
-                    border = BorderStroke(1.dp, RephrazColors.Mint.copy(alpha = 0.5f)),
-                    shadowElevation = 0.dp,
-                    tonalElevation = 0.dp
+                    verticalAlignment = Alignment.Top,
+                    horizontalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterMd)
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 10.dp),
-                        contentAlignment = Alignment.Center
+                    OnboardingStepCircle(number = 1, isActive = true, isCompleted = step1Done)
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterXs)
                     ) {
                         Text(
-                            text = if (step1Done) "Done" else "Open App Settings",
-                            style = RephrazTextStyles.LabelMd,
-                            color = RephrazColors.Mint
+                            text = "Allow restricted settings",
+                            style = RephrazTextStyles.TitleSm,
+                            color = RephrazColors.OnSurface
+                        )
+                        Text(
+                            text = "In App info, tap the top right menu and allow restricted settings.",
+                            style = RephrazTextStyles.BodySm,
+                            color = RephrazColors.OnSurfaceMuted
                         )
                     }
                 }
 
-                Text(
-                    text = "This option isn't on my phone.",
-                    style = RephrazTextStyles.BodySm.copy(textDecoration = TextDecoration.Underline),
-                    color = RephrazColors.OnSurfaceMuted,
-                    textAlign = TextAlign.Center,
-                    modifier = Modifier
-                        .clickable(onClick = onTapEscape)
-                        .padding(vertical = 2.dp)
-                )
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterSm),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Surface(
+                        onClick = onOpenAppSettings,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = CircleShape,
+                        color = RephrazColors.MintContainer,
+                        contentColor = RephrazColors.Mint,
+                        border = BorderStroke(1.dp, RephrazColors.Mint.copy(alpha = 0.5f)),
+                        shadowElevation = 0.dp,
+                        tonalElevation = 0.dp
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 10.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = if (step1Done) "Done" else "Open App Settings",
+                                style = RephrazTextStyles.LabelMd,
+                                color = RephrazColors.Mint
+                            )
+                        }
+                    }
+
+                    Text(
+                        text = "This option isn't on my phone.",
+                        style = RephrazTextStyles.BodySm.copy(textDecoration = TextDecoration.Underline),
+                        color = RephrazColors.OnSurfaceMuted,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier
+                            .clickable(onClick = onTapEscape)
+                            .padding(vertical = 2.dp)
+                    )
+                }
             }
         }
 
-        // Card 2: Turn on Rephraz
+        // Card 2: Turn on Rephraz (remains intact when Allow restricted settings is removed)
         RephrazCard(
             contentPadding = PaddingValues(RephrazSpacing.GutterLg),
             verticalSpacing = RephrazSpacing.GutterMd
@@ -519,7 +511,11 @@ private fun Step2TurnOnContent(
                 verticalAlignment = Alignment.Top,
                 horizontalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterMd)
             ) {
-                OnboardingStepCircle(number = 2, isActive = step1Done || isRunning, isCompleted = isRunning)
+                OnboardingStepCircle(
+                    number = if (hideRestrictedSettingsCard) 1 else 2,
+                    isActive = step1Done || isRunning,
+                    isCompleted = isRunning
+                )
                 Column(
                     modifier = Modifier.weight(1f),
                     verticalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterXs)
@@ -546,64 +542,12 @@ private fun Step2TurnOnContent(
             )
         }
     }
-
-    RephrazPrimaryButton(
-        text = "Continue setup",
-        onClick = onContinueSetup,
-        modifier = Modifier.fillMaxWidth()
-    )
 }
 
 @Composable
-private fun Step2EscapeOnlyCard(
-    isEnabled: Boolean,
-    onOpenAccessibilitySettings: () -> Unit
+private fun Step3ReadyBody(
+    triggerPrefix: String
 ) {
-    // Screen 25: ONLY the Turn on Rephraz box centered on screen
-    RephrazCard(
-        contentPadding = PaddingValues(RephrazSpacing.GutterLg),
-        verticalSpacing = RephrazSpacing.GutterMd
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.Top,
-            horizontalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterMd)
-        ) {
-            OnboardingStepCircle(number = 2, isActive = isEnabled, isCompleted = isEnabled)
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterXs)
-            ) {
-                Text(
-                    text = "Turn on Rephraz",
-                    style = RephrazTextStyles.TitleSm,
-                    color = RephrazColors.OnSurface
-                )
-                Text(
-                    text = "Only reads text ending with a command.",
-                    style = RephrazTextStyles.BodySm,
-                    color = RephrazColors.OnSurfaceMuted
-                )
-            }
-        }
-
-        RephrazSecondaryButton(
-            text = if (isEnabled) "Enabled" else "Open Accessibility Settings",
-            onClick = onOpenAccessibilitySettings,
-            mintStyle = isEnabled,
-            modifier = Modifier.fillMaxWidth(),
-            contentPadding = PaddingValues(vertical = 10.dp, horizontal = RephrazSpacing.GutterLg)
-        )
-    }
-}
-
-@Composable
-private fun Step3ReadyContent(
-    triggerPrefix: String,
-    onFinish: () -> Unit
-) {
-    OnboardingProgressDots(totalSteps = 3, currentStep = 2)
-
     Column(
         modifier = Modifier.fillMaxWidth(),
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -657,12 +601,6 @@ private fun Step3ReadyContent(
         ReadyCheckRow("Works in WhatsApp, Gmail, and any app")
         ReadyCheckRow("Your key stays on your phone")
     }
-
-    RephrazPrimaryButton(
-        text = "Finish",
-        onClick = onFinish,
-        modifier = Modifier.fillMaxWidth()
-    )
 }
 
 @Composable

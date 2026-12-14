@@ -16,6 +16,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -24,11 +25,13 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.outlined.Key
@@ -54,6 +57,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
@@ -87,7 +91,7 @@ private const val USAGE_BARS_MIN_TOTAL = 10
 
 /**
  * Rephraz Home screen matching final Screens 01-05 and 30:
- * - Screen 01: Home Healthy (Active + API Keys panel, Usage card, Today's Limit, History)
+ * - Screen 01: Home Healthy (Active + API Keys panel, taller Usage card, compact Today's Limit, History)
  * - Screen 02: Home Bad Day (Slim amber Battery banner above Active panel)
  * - Screen 03: Home No Key (Active + "Add a key" panel, slim 0-state Usage, amber Add Key card, History)
  * - Screen 04: Home Limit Reached (danger count, full red progress bar, switch model hint)
@@ -127,136 +131,140 @@ fun HomeScreen(
     val keyStatus = state.engineState.keyStatus
     val showBatteryBanner = !state.isSetupIncomplete && !state.isBatteryOptimizationIgnored
 
-    LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(
-            start = RephrazSpacing.PageMargin,
-            end = RephrazSpacing.PageMargin,
-            top = RephrazSpacing.GutterLg,
-            bottom = RephrazSpacing.GutterXl
-        ),
-        verticalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterLg)
-    ) {
-        // 1. Page Header
-        item(key = "home_header") {
-            RephrazScreenHeader(title = "Home")
-        }
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val viewportHeight = maxHeight
+        // Grow chart area naturally on tall phones while keeping all 4 Home panels (including History) unclipped above the nav bar
+        val chartBarAreaHeight = (viewportHeight * 0.175f).coerceIn(116.dp, 152.dp)
+        val scrollState = rememberScrollState()
 
-        if (state.isSetupIncomplete) {
-            // ── Screen 30: Setup Incomplete ──
-            item(key = "home_setup_incomplete") {
-                SetupIncompleteCard(
-                    setupState = state.setupState,
-                    onOpenAppSettings = {
-                        viewModel.markRestrictedSettingsOpened()
-                        openSystemIntentSafely(
-                            context = context,
-                            intent = SettingsIntents.createRestrictedSettingsIntent(context.packageName)
-                        )
-                    },
-                    onDismissRestrictedSettings = {
-                        viewModel.markRestrictedSettingsNotOnPhone()
-                    },
-                    onOpenAccessibilitySettings = {
-                        openSystemIntentSafely(
-                            context = context,
-                            intent = SettingsIntents.createAccessibilitySettingsIntent(context.packageName)
-                        )
-                    }
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(scrollState)
+                .padding(
+                    start = RephrazSpacing.PageMargin,
+                    end = RephrazSpacing.PageMargin,
+                    top = 10.dp,
+                    bottom = 10.dp
                 )
-            }
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = (viewportHeight - 20.dp).coerceAtLeast(0.dp)),
+                verticalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    // 1. Page Header
+                    RephrazScreenHeader(title = "Home")
 
-            item(key = "home_slim_api_keys") {
-                SlimApiKeysRow(
-                    hasActiveKey = hasActiveKey,
-                    activeProviderKeyCount = state.activeProviderKeyCount,
-                    keyStatus = keyStatus,
-                    onClick = onNavigateToKeys
-                )
-            }
-        } else {
-            // ── Screens 01-05: Setup Complete ──
+                    if (state.isSetupIncomplete) {
+                        // ── Screen 30: Setup Incomplete ──
+                        SetupIncompleteCard(
+                            setupState = state.setupState,
+                            onOpenAppSettings = {
+                                viewModel.markRestrictedSettingsOpened()
+                                openSystemIntentSafely(
+                                    context = context,
+                                    intent = SettingsIntents.createRestrictedSettingsIntent(context.packageName)
+                                )
+                            },
+                            onDismissRestrictedSettings = {
+                                viewModel.markRestrictedSettingsNotOnPhone()
+                            },
+                            onOpenAccessibilitySettings = {
+                                openSystemIntentSafely(
+                                    context = context,
+                                    intent = SettingsIntents.createAccessibilitySettingsIntent(context.packageName)
+                                )
+                            }
+                        )
 
-            // Screen 02: Slim Amber Battery Banner (attention only, subtle card border)
-            if (showBatteryBanner) {
-                item(key = "home_battery_banner") {
-                    BatteryAttentionBanner(
-                        onFix = onNavigateToSetupPermissions
-                    )
-                }
-            }
+                        SlimApiKeysRow(
+                            hasActiveKey = hasActiveKey,
+                            activeProviderKeyCount = state.activeProviderKeyCount,
+                            keyStatus = keyStatus,
+                            onClick = onNavigateToKeys
+                        )
+                    } else {
+                        // ── Screens 01-05: Setup Complete ──
 
-            // Active & API Keys Panel (Screens 01-05)
-            item(key = "home_status_panel") {
-                ActiveAndKeysPanel(
-                    isServiceConnected = state.isServiceConnected,
-                    hasActiveKey = hasActiveKey,
-                    activeProviderKeyCount = state.activeProviderKeyCount,
-                    keyStatus = keyStatus,
-                    onToggleService = {
-                        if (!state.isServiceConnected &&
-                            !state.isAccessibilityEnabled &&
-                            state.setupState.needsRestrictedSettingsStep &&
-                            !state.setupState.isSetupComplete
-                        ) {
-                            onNavigateToOnboardingStep2()
-                        } else {
-                            openSystemIntentSafely(
-                                context = context,
-                                intent = SettingsIntents.createAccessibilitySettingsIntent(context.packageName)
+                        // Screen 02: Slim Amber Battery Banner (attention only, subtle card border)
+                        if (showBatteryBanner) {
+                            BatteryAttentionBanner(
+                                onFix = onNavigateToSetupPermissions
                             )
                         }
-                    },
-                    onNavigateToKeys = onNavigateToKeys
-                )
-            }
 
-            // Usage Card (slim, no heading; bars hidden under 10 transformations)
-            item(key = "home_usage_card") {
-                UsageCard(
-                    monthlyTotal = state.engineState.monthlyUsageTotal,
-                    topCommand = state.engineState.topCommandTrigger,
-                    dailyPoints = state.engineState.dailyUsagePoints,
-                    busiestDay = state.engineState.busiestDayLabel
-                )
-            }
+                        // Active & API Keys Panel (Screens 01-05)
+                        ActiveAndKeysPanel(
+                            isServiceConnected = state.isServiceConnected,
+                            hasActiveKey = hasActiveKey,
+                            activeProviderKeyCount = state.activeProviderKeyCount,
+                            keyStatus = keyStatus,
+                            onToggleService = {
+                                if (!state.isServiceConnected &&
+                                    !state.isAccessibilityEnabled &&
+                                    state.setupState.needsRestrictedSettingsStep &&
+                                    !state.setupState.isSetupComplete
+                                ) {
+                                    onNavigateToOnboardingStep2()
+                                } else {
+                                    openSystemIntentSafely(
+                                        context = context,
+                                        intent = SettingsIntents.createAccessibilitySettingsIntent(context.packageName)
+                                    )
+                                }
+                            },
+                            onNavigateToKeys = onNavigateToKeys
+                        )
 
-            // Screen 03: Amber Add Key Card when no key configured; Screens 01/02/04/05: Today's Limit Card
-            if (!hasActiveKey) {
-                item(key = "home_no_key_card") {
-                    NoKeyCard(onAddKey = onNavigateToKeys)
-                }
-            } else {
-                item(key = "home_today_limit") {
-                    val activeModelId = state.engineState.effectiveModel
-                    val activeQuota = state.effectiveModelQuota ?: ModelQuotaInfo(
-                        modelId = activeModelId,
-                        todayCount = 0,
-                        dailyLimit = null,
-                        exhaustedUntilMs = null,
-                        isExhausted = false
-                    )
-                    val otherModelQuotas = state.engineState.todayModelQuotas.values
-                        .filter { info ->
-                            !info.modelId.equals(activeQuota.modelId, ignoreCase = true) &&
-                                (info.successCount > 0 || info.failedCount > 0 || info.todayCount > 0 || info.isExhausted)
+                        // Taller Usage Card (no heading; bars hidden under 10 transformations)
+                        UsageCard(
+                            monthlyTotal = state.engineState.monthlyUsageTotal,
+                            topCommand = state.engineState.topCommandTrigger,
+                            dailyPoints = state.engineState.dailyUsagePoints,
+                            busiestDay = state.engineState.busiestDayLabel,
+                            barAreaHeight = chartBarAreaHeight
+                        )
+
+                        // Screen 03: Amber Add Key Card when no key configured; Screens 01/02/04/05: Compact Today's Limit Card
+                        if (!hasActiveKey) {
+                            NoKeyCard(onAddKey = onNavigateToKeys)
+                        } else {
+                            val activeModelId = state.engineState.effectiveModel
+                            val activeQuota = state.effectiveModelQuota ?: ModelQuotaInfo(
+                                modelId = activeModelId,
+                                todayCount = 0,
+                                dailyLimit = null,
+                                exhaustedUntilMs = null,
+                                isExhausted = false
+                            )
+                            val otherModelQuotas = state.engineState.todayModelQuotas.values
+                                .filter { info ->
+                                    !info.modelId.equals(activeQuota.modelId, ignoreCase = true) &&
+                                        (info.successCount > 0 || info.failedCount > 0 || info.todayCount > 0 || info.isExhausted)
+                                }
+                                .sortedByDescending { maxOf(it.successCount, it.failedCount, it.todayCount) }
+
+                            TodayLimitCard(
+                                quota = activeQuota,
+                                otherModelQuotas = otherModelQuotas,
+                                resetLabel = state.nextQuotaResetLabel,
+                                provider = state.engineState.activeProvider,
+                                onSwitchModel = onNavigateToSettings
+                            )
                         }
-                        .sortedByDescending { maxOf(it.successCount, it.failedCount, it.todayCount) }
-
-                    TodayLimitCard(
-                        quota = activeQuota,
-                        otherModelQuotas = otherModelQuotas,
-                        resetLabel = state.nextQuotaResetLabel,
-                        provider = state.engineState.activeProvider,
-                        onSwitchModel = onNavigateToSettings
-                    )
+                    }
                 }
-            }
-        }
 
-        // Quiet History Row (present on all Home states 01-05 & 30)
-        item(key = "home_history_row") {
-            HistoryNavigationRow(onClick = onNavigateToHistory)
+                // Quiet History Row anchored cleanly at the bottom of the Home stack (no trailing gap)
+                Spacer(modifier = Modifier.height(10.dp))
+                HistoryNavigationRow(onClick = onNavigateToHistory)
+            }
         }
     }
 }
@@ -321,8 +329,8 @@ private fun ActiveAndKeysPanel(
     val statusSubtitle = if (isServiceConnected) "Rephraz is on and ready" else "Paused across all apps"
 
     RephrazCard(
-        contentPadding = PaddingValues(RephrazSpacing.GutterLg),
-        verticalSpacing = RephrazSpacing.GutterMd
+        contentPadding = PaddingValues(horizontal = RephrazSpacing.GutterLg, vertical = 12.dp),
+        verticalSpacing = 10.dp
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -445,7 +453,8 @@ private fun UsageCard(
     monthlyTotal: Int,
     topCommand: String?,
     dailyPoints: List<DailyUsagePoint>,
-    busiestDay: String?
+    busiestDay: String?,
+    barAreaHeight: Dp = 152.dp
 ) {
     val showChart = monthlyTotal >= USAGE_BARS_MIN_TOTAL && dailyPoints.isNotEmpty()
 
@@ -504,12 +513,13 @@ private fun UsageCard(
             )
         }
     } else {
-        // Full 7-day proportional pill bar chart matching Screens 01, 02, 04, 05
+        // Taller 7-day strictly proportional pill bar chart (Items 3 & 5)
         val maxDayCount = dailyPoints.maxOfOrNull { it.count }?.coerceAtLeast(1) ?: 1
+        val maxBarFloat = barAreaHeight.value.coerceAtLeast(120f)
 
         RephrazCard(
-            contentPadding = PaddingValues(RephrazSpacing.GutterLg),
-            verticalSpacing = RephrazSpacing.GutterMd
+            contentPadding = PaddingValues(horizontal = RephrazSpacing.GutterLg, vertical = 14.dp),
+            verticalSpacing = 10.dp
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -551,7 +561,7 @@ private fun UsageCard(
                 }
             }
 
-            // 7-day proportional pill bar chart (max bar height = 76dp)
+            // 7-day strictly proportional bars: today mint, other days muted grey, counts above bars
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -569,7 +579,9 @@ private fun UsageCard(
                     val barHeightDp = if (point.count <= 0) {
                         4.dp
                     } else {
-                        ((point.count.toFloat() / maxDayCount.toFloat()) * 76f).coerceIn(6f, 76f).dp
+                        ((point.count.toFloat() / maxDayCount.toFloat()) * maxBarFloat)
+                            .coerceIn(8f, maxBarFloat)
+                            .dp
                     }
 
                     Column(
@@ -586,12 +598,12 @@ private fun UsageCard(
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(76.dp),
+                                .height(barAreaHeight),
                             contentAlignment = Alignment.BottomCenter
                         ) {
                             Box(
                                 modifier = Modifier
-                                    .width(12.dp)
+                                    .width(16.dp)
                                     .height(barHeightDp)
                                     .clip(CircleShape)
                                     .background(barColor)
@@ -609,7 +621,7 @@ private fun UsageCard(
 
             if (!busiestDay.isNullOrBlank()) {
                 Text(
-                    text = "Busiest day this week: $busiestDay",
+                    text = "Your words popped most on $busiestDay.",
                     style = RephrazTextStyles.BodySm,
                     color = RephrazColors.OnSurfaceMuted
                 )
@@ -672,8 +684,8 @@ internal object TodayLimitCardStyles {
     /** Current model name (e.g. "gemini-3.5-flash-lite") — largest text in the card, bold. */
     val ModelName: TextStyle
         get() = RephrazTextStyles.TitleMd.copy(
-            fontSize = 20.sp,
-            lineHeight = 26.sp,
+            fontSize = 19.sp,
+            lineHeight = 23.sp,
             fontWeight = FontWeight.Bold,
             letterSpacing = (-0.2).sp
         )
@@ -682,7 +694,7 @@ internal object TodayLimitCardStyles {
     val CountLine: TextStyle
         get() = RephrazTextStyles.BodyMd.copy(
             fontSize = 16.sp,
-            lineHeight = 22.sp,
+            lineHeight = 20.sp,
             fontWeight = FontWeight.Medium,
             fontFeatureSettings = "tnum"
         )
@@ -746,10 +758,11 @@ private fun TodayLimitCard(
         else -> null
     }
 
+    // Item 4: Compact Today's Limit card with tighter padding and height
     RephrazCard(
         borderColor = RephrazColors.BorderSubtle,
-        contentPadding = PaddingValues(RephrazSpacing.GutterLg),
-        verticalSpacing = RephrazSpacing.GutterMd
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+        verticalSpacing = 8.dp
     ) {
         // Header row with expand/collapse chevron
         Row(
@@ -761,7 +774,7 @@ private fun TodayLimitCard(
         ) {
             Column(
                 modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterXs)
+                verticalArrangement = Arrangement.spacedBy(2.dp)
             ) {
                 Text(
                     text = "Today's Limit",
@@ -787,7 +800,7 @@ private fun TodayLimitCard(
             )
         }
 
-        Column(verticalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterXs)) {
+        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(
                 text = counterText,
                 style = TodayLimitCardStyles.CountLine,
@@ -894,11 +907,9 @@ private fun TodayLimitCard(
             }
         }
 
-        // Footer: Limit resets line + Switch Model pill (never moves or hides)
+        // Footer: Limit resets line + compact Switch Model pill
         Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(top = RephrazSpacing.GutterXs),
+            modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
@@ -912,10 +923,7 @@ private fun TodayLimitCard(
             RephrazPrimaryButton(
                 text = "Switch Model",
                 onClick = onSwitchModel,
-                contentPadding = PaddingValues(
-                    horizontal = RephrazSpacing.GutterLg,
-                    vertical = RephrazSpacing.GutterXs
-                )
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
             )
         }
     }

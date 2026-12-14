@@ -20,22 +20,21 @@ import kotlinx.coroutines.launch
  * Room database for Rephraz.
  *
  * Contains two tables:
- * - snippets: User-defined trigger → replacement text / AI prompt mappings
+ * - snippets: User-defined trigger (+ optional short alias) → replacement text / AI prompt mappings
  * - blacklist: Package names where the service should be disabled
  *
  * Migration safety (Item 19):
  * - Destructive fallback is strictly forbidden so upgrades can never silently wipe user data.
  * - Schema JSON is exported under `app/schemas/` so future schema bumps are tested against
  *   real historical schemas.
- * - Every future version bump MUST append an explicit [Migration] to [MIGRATIONS]; bumping
- *   `version` without a matching migration fails loudly (`IllegalStateException`) in testing.
+ * - Every version bump MUST append an explicit [Migration] to [MIGRATIONS].
  */
 @Database(
     entities = [
         SnippetEntity::class,
         BlacklistEntity::class
     ],
-    version = 1,
+    version = 2,
     exportSchema = true
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -48,11 +47,22 @@ abstract class AppDatabase : RoomDatabase() {
         internal const val DATABASE_NAME = "rephraz.db"
 
         /**
-         * Explicit Room schema migrations registered with [AppDatabase].
-         * Empty while the database remains at version 1; append real [Migration] objects
-         * here before bumping the database version in any future round.
+         * Explicit v1 -> v2 migration adding nullable `alias` column and exact Room unique index
+         * `index_snippets_alias` on `snippets(alias)`. Preserves all existing rows untouched.
          */
-        val MIGRATIONS: Array<Migration> = emptyArray()
+        val MIGRATION_1_2: Migration = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `snippets` ADD COLUMN `alias` TEXT")
+                db.execSQL(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS `index_snippets_alias` ON `snippets` (`alias`)"
+                )
+            }
+        }
+
+        /**
+         * Explicit Room schema migrations registered with [AppDatabase].
+         */
+        val MIGRATIONS: Array<Migration> = arrayOf(MIGRATION_1_2)
 
         @Volatile
         private var INSTANCE: AppDatabase? = null

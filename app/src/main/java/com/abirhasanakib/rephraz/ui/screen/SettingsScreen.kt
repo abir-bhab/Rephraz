@@ -50,6 +50,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -91,18 +92,20 @@ import com.abirhasanakib.rephraz.ui.viewmodel.SettingsViewModel
 import kotlinx.coroutines.delay
 
 private val PRESET_TRIGGER_SYMBOLS = listOf("?", "!", "#")
+private val SETTINGS_CARD_PADDING = PaddingValues(horizontal = 14.dp, vertical = 12.dp)
 
 /**
- * Calm Dark Settings screen matching final HTML Screen 19 + 13 Dec 2026 Model Picker update.
+ * Calm Dark Settings screen (Items 1, 13-19):
  *
  * Panels:
- * 1. Model: Provider dropdown, optional OpenAI/Ollama Server URL, name-only Model row with
- *    Selected + chevron, and Refresh models action. Choose Model picker shows used count +
- *    amber "Limit reached" for exhausted models in deterministic best-first order.
- * 2. Writing: 3-part Speed pill bar (mint selected), Trigger Symbol (? ! # Custom, 40dp height),
- *    and live Example line.
- * 3. Privacy: Save History switch + Clear History & Usage with exact confirmation popup.
+ * 1. Model: Compact card, Provider dropdown, optional OpenAI/Ollama Server URL, name-only Model row
+ *    (never breaks mid-word, quiet Selected label), and Refresh models action. Choose Model picker
+ *    uses slim single-line rows (name left, "X used" or amber "Limit reached" on right).
+ * 2. Writing: 3-part Speed pill bar (dark mint fill + mint outline, same as Trigger chips),
+ *    4 equal-width Trigger Symbol chips (? ! # Custom), and live Example line.
+ * 3. Privacy: Normal-size Save History switch + Clear History & Usage with confirmation dialog.
  * 4. About: Setup & Permissions, Check for updates, Diagnostics (Copy / Reset), Rephraz 1.0 credit.
+ * Toast appears cleanly at top so it never overlaps "Clear History & Usage".
  */
 @Composable
 fun SettingsScreen(
@@ -190,21 +193,24 @@ fun SettingsScreen(
             contentPadding = PaddingValues(
                 start = RephrazSpacing.PageMargin,
                 end = RephrazSpacing.PageMargin,
-                top = RephrazSpacing.GutterLg,
-                bottom = 28.dp
+                top = RephrazSpacing.GutterMd,
+                bottom = RephrazSpacing.GutterMd
             ),
-            verticalArrangement = Arrangement.spacedBy(RephrazSpacing.CardGap)
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             item(key = "header") {
                 RephrazScreenHeader(title = "Settings")
             }
 
-            // ── PANEL 1: Model ──
+            // ── PANEL 1: Model (compact, Item 13 & 18) ──
             item(key = "model_panel") {
-                RephrazCard(verticalSpacing = RephrazSpacing.GutterMd) {
+                RephrazCard(
+                    contentPadding = SETTINGS_CARD_PADDING,
+                    verticalSpacing = 10.dp
+                ) {
                     Text(
                         text = "Model",
-                        style = RephrazTextStyles.TitleMd,
+                        style = RephrazTextStyles.TitleSm,
                         color = RephrazColors.OnSurface
                     )
 
@@ -212,7 +218,7 @@ fun SettingsScreen(
                     Column(verticalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterXs)) {
                         Text(
                             text = "Provider",
-                            style = RephrazTextStyles.LabelMd,
+                            style = RephrazTextStyles.LabelSm,
                             color = RephrazColors.OnSurfaceMuted
                         )
                         Surface(
@@ -228,7 +234,7 @@ fun SettingsScreen(
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                                    .padding(horizontal = 12.dp, vertical = 8.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.SpaceBetween
                             ) {
@@ -241,7 +247,7 @@ fun SettingsScreen(
                                     imageVector = Icons.Rounded.KeyboardArrowDown,
                                     contentDescription = "Choose provider",
                                     tint = RephrazColors.OnSurfaceMuted,
-                                    modifier = Modifier.size(20.dp)
+                                    modifier = Modifier.size(18.dp)
                                 )
                             }
                         }
@@ -278,7 +284,7 @@ fun SettingsScreen(
                         }
                     }
 
-                    // Model row (name-only, never breaks mid-word, Selected never squeezes name)
+                    // Model row (name-only, never breaks mid-word, quiet Selected label)
                     Column(verticalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterXs)) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -287,12 +293,12 @@ fun SettingsScreen(
                         ) {
                             Text(
                                 text = "Model",
-                                style = RephrazTextStyles.LabelMd,
+                                style = RephrazTextStyles.LabelSm,
                                 color = RephrazColors.OnSurfaceMuted
                             )
                             Text(
                                 text = if (isRefreshingModels) "Refreshing..." else "Refresh models",
-                                style = RephrazTextStyles.LabelMd,
+                                style = RephrazTextStyles.LabelSm,
                                 color = RephrazColors.Mint,
                                 modifier = Modifier
                                     .clickable(enabled = !isRefreshingModels) {
@@ -313,7 +319,7 @@ fun SettingsScreen(
                 }
             }
 
-            // ── PANEL 2: Writing ──
+            // ── PANEL 2: Writing (compact, Items 13, 14, 15) ──
             item(key = "writing_panel") {
                 val isCustomPrefix = triggerPrefix !in PRESET_TRIGGER_SYMBOLS
                 val speedSubtitle = when (speedMode) {
@@ -322,67 +328,64 @@ fun SettingsScreen(
                     SpeedMode.QUALITY -> "Best quality, takes a bit longer"
                 }
 
-                RephrazCard(verticalSpacing = RephrazSpacing.GutterMd) {
+                RephrazCard(
+                    contentPadding = SETTINGS_CARD_PADDING,
+                    verticalSpacing = 10.dp
+                ) {
                     Text(
                         text = "Writing",
-                        style = RephrazTextStyles.TitleMd,
+                        style = RephrazTextStyles.TitleSm,
                         color = RephrazColors.OnSurface
                     )
 
-                    // Speed segmented pill bar (active = solid mint with dark text)
+                    // Speed segmented pill bar (Item 14: dark mint fill + mint outline, same as Trigger chips)
                     Column(verticalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterXs)) {
                         Text(
                             text = "Speed",
-                            style = RephrazTextStyles.LabelMd,
+                            style = RephrazTextStyles.LabelSm,
                             color = RephrazColors.OnSurfaceMuted
                         )
 
-                        Surface(
+                        Row(
                             modifier = Modifier.fillMaxWidth(),
-                            shape = CircleShape,
-                            color = RephrazColors.SurfaceElevated,
-                            border = BorderStroke(1.dp, RephrazColors.BorderSubtle),
-                            shadowElevation = 0.dp,
-                            tonalElevation = 0.dp
+                            horizontalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterSm)
                         ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(4.dp),
-                                horizontalArrangement = Arrangement.spacedBy(4.dp)
-                            ) {
-                                SpeedMode.entries.forEach { mode ->
-                                    val selected = speedMode == mode
-                                    Surface(
-                                        onClick = { viewModel.setSpeedMode(mode) },
-                                        modifier = Modifier.weight(1f),
-                                        shape = CircleShape,
-                                        color = if (selected) RephrazColors.Mint else Color.Transparent,
-                                        contentColor = if (selected) {
-                                            RephrazColors.OnMint
-                                        } else {
-                                            RephrazColors.OnSurfaceMuted
-                                        },
-                                        shadowElevation = 0.dp,
-                                        tonalElevation = 0.dp
+                            SpeedMode.entries.forEach { mode ->
+                                val selected = speedMode == mode
+                                Surface(
+                                    onClick = { viewModel.setSpeedMode(mode) },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(38.dp),
+                                    shape = CircleShape,
+                                    color = if (selected) RephrazColors.MintContainer else RephrazColors.SurfaceElevated,
+                                    contentColor = if (selected) {
+                                        RephrazColors.OnMintContainer
+                                    } else {
+                                        RephrazColors.OnSurfaceMuted
+                                    },
+                                    border = BorderStroke(
+                                        width = 1.dp,
+                                        color = if (selected) RephrazColors.Mint else RephrazColors.BorderSubtle
+                                    ),
+                                    shadowElevation = 0.dp,
+                                    tonalElevation = 0.dp
+                                ) {
+                                    Box(
+                                        modifier = Modifier.fillMaxSize(),
+                                        contentAlignment = Alignment.Center
                                     ) {
-                                        Box(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .padding(vertical = 7.dp),
-                                            contentAlignment = Alignment.Center
-                                        ) {
-                                            Text(
-                                                text = mode.displayName,
-                                                style = RephrazTextStyles.LabelMd,
-                                                color = if (selected) {
-                                                    RephrazColors.OnMint
-                                                } else {
-                                                    RephrazColors.OnSurfaceMuted
-                                                },
-                                                maxLines = 1
-                                            )
-                                        }
+                                        Text(
+                                            text = mode.displayName,
+                                            style = RephrazTextStyles.LabelMd,
+                                            color = if (selected) {
+                                                RephrazColors.OnMintContainer
+                                            } else {
+                                                RephrazColors.OnSurfaceMuted
+                                            },
+                                            maxLines = 1,
+                                            softWrap = false
+                                        )
                                     }
                                 }
                             }
@@ -391,18 +394,17 @@ fun SettingsScreen(
                         Text(
                             text = speedSubtitle,
                             style = RephrazTextStyles.BodySm,
-                            color = RephrazColors.OnSurfaceMuted,
-                            modifier = Modifier.padding(top = 2.dp)
+                            color = RephrazColors.OnSurfaceMuted
                         )
                     }
 
                     RephrazDivider()
 
-                    // Trigger Symbol (? ! # Custom — 4 equal-height 40dp chips)
+                    // Trigger Symbol (? ! # Custom — 4 equal-width, equal-height 38dp chips, Item 15)
                     Column(verticalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterXs)) {
                         Text(
                             text = "Trigger Symbol",
-                            style = RephrazTextStyles.LabelMd,
+                            style = RephrazTextStyles.LabelSm,
                             color = RephrazColors.OnSurfaceMuted
                         )
 
@@ -440,34 +442,36 @@ fun SettingsScreen(
                                 }
                             },
                             style = RephrazTextStyles.BodySm,
-                            color = RephrazColors.OnSurfaceMuted,
-                            modifier = Modifier.padding(top = 2.dp)
+                            color = RephrazColors.OnSurfaceMuted
                         )
                     }
                 }
             }
 
-            // ── PANEL 3: Privacy ──
+            // ── PANEL 3: Privacy (compact, normal-size toggle, Item 13 & 16) ──
             item(key = "privacy_panel") {
-                RephrazCard(verticalSpacing = RephrazSpacing.GutterMd) {
+                RephrazCard(
+                    contentPadding = SETTINGS_CARD_PADDING,
+                    verticalSpacing = 10.dp
+                ) {
                     Text(
                         text = "Privacy",
-                        style = RephrazTextStyles.TitleMd,
+                        style = RephrazTextStyles.TitleSm,
                         color = RephrazColors.OnSurface
                     )
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.Top,
+                        verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterMd)
                     ) {
                         Column(
                             modifier = Modifier.weight(1f),
-                            verticalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterXs)
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
                         ) {
                             Text(
                                 text = "Save History",
-                                style = RephrazTextStyles.TitleSm,
+                                style = RephrazTextStyles.BodyMd,
                                 color = RephrazColors.OnSurface
                             )
                             Text(
@@ -479,6 +483,7 @@ fun SettingsScreen(
                         Switch(
                             checked = saveHistoryEnabled,
                             onCheckedChange = viewModel::setSaveHistoryEnabled,
+                            modifier = Modifier.scale(0.84f),
                             colors = SwitchDefaults.colors(
                                 checkedThumbColor = RephrazColors.OnMint,
                                 checkedTrackColor = RephrazColors.Mint,
@@ -494,7 +499,7 @@ fun SettingsScreen(
 
                     Text(
                         text = "Clear History & Usage",
-                        style = RephrazTextStyles.LabelLg,
+                        style = RephrazTextStyles.LabelMd,
                         color = RephrazColors.Danger,
                         modifier = Modifier
                             .fillMaxWidth()
@@ -505,17 +510,17 @@ fun SettingsScreen(
                 }
             }
 
-            // ── PANEL 4: About ──
+            // ── PANEL 4: About (compact, Item 13) ──
             item(key = "about_panel") {
                 RephrazDividedCard {
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(RephrazSpacing.CardPad)
+                            .padding(horizontal = 14.dp, vertical = 10.dp)
                     ) {
                         Text(
                             text = "About",
-                            style = RephrazTextStyles.TitleMd,
+                            style = RephrazTextStyles.TitleSm,
                             color = RephrazColors.OnSurface
                         )
                     }
@@ -527,7 +532,7 @@ fun SettingsScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clickable(onClick = onNavigateToSetupPermissions)
-                            .padding(horizontal = RephrazSpacing.CardPad, vertical = 14.dp)
+                            .padding(horizontal = 14.dp, vertical = 11.dp)
                             .testTag("settings_setup_permissions_row"),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
@@ -562,7 +567,7 @@ fun SettingsScreen(
                                     localFeedback = "Couldn't open browser"
                                 }
                             }
-                            .padding(horizontal = RephrazSpacing.CardPad, vertical = 14.dp),
+                            .padding(horizontal = 14.dp, vertical = 11.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
@@ -585,7 +590,7 @@ fun SettingsScreen(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = RephrazSpacing.CardPad, vertical = 14.dp),
+                            .padding(horizontal = 14.dp, vertical = 11.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
@@ -631,8 +636,8 @@ fun SettingsScreen(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(RephrazSpacing.CardPad),
-                        verticalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterXs)
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
                     ) {
                         Text(
                             text = SettingsViewModel.VERSION_LABEL,
@@ -649,14 +654,14 @@ fun SettingsScreen(
             }
         }
 
-        // Calm floating status pill
+        // Calm floating status pill anchored at TOP so it never overlaps "Clear History & Usage" (Item 17)
         AnimatedVisibility(
             visible = activeBannerMessage != null,
             modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .padding(horizontal = RephrazSpacing.PageMargin, vertical = RephrazSpacing.GutterLg),
-            enter = fadeIn() + slideInVertically(initialOffsetY = { it / 2 }),
-            exit = fadeOut() + slideOutVertically(targetOffsetY = { it / 2 })
+                .align(Alignment.TopCenter)
+                .padding(horizontal = RephrazSpacing.PageMargin, vertical = RephrazSpacing.GutterSm),
+            enter = fadeIn() + slideInVertically(initialOffsetY = { -it }),
+            exit = fadeOut() + slideOutVertically(targetOffsetY = { -it })
         ) {
             displayedBannerMessage?.let { message ->
                 Surface(
@@ -706,7 +711,7 @@ fun SettingsScreen(
         )
     }
 
-    // ── Choose Model Picker Dialog (13 Dec 2026: shows used count & amber Limit reached) ──
+    // ── Choose Model Picker Dialog (Item 19: slim one-line rows, used count / amber Limit reached on right) ──
     if (showModelPickerDialog) {
         ModelPickerDialog(
             provider = activeProvider,
@@ -780,7 +785,7 @@ private fun SettingsModelSelectorRow(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 10.dp),
+                .padding(horizontal = 12.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterSm)
         ) {
@@ -796,12 +801,12 @@ private fun SettingsModelSelectorRow(
 
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterXs)
+                horizontalArrangement = Arrangement.spacedBy(2.dp)
             ) {
                 Text(
                     text = "Selected",
                     style = RephrazTextStyles.LabelSm,
-                    color = RephrazColors.Mint,
+                    color = RephrazColors.Mint.copy(alpha = 0.78f),
                     maxLines = 1,
                     softWrap = false
                 )
@@ -809,7 +814,7 @@ private fun SettingsModelSelectorRow(
                     imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
                     contentDescription = "Choose model",
                     tint = RephrazColors.OnSurfaceMuted,
-                    modifier = Modifier.size(18.dp)
+                    modifier = Modifier.size(16.dp)
                 )
             }
         }
@@ -834,7 +839,7 @@ private fun TriggerSymbolChip(
 
     Surface(
         onClick = onClick,
-        modifier = modifier.height(40.dp),
+        modifier = modifier.height(38.dp),
         shape = CircleShape,
         color = bg,
         contentColor = textColor,
@@ -851,7 +856,8 @@ private fun TriggerSymbolChip(
                 style = RephrazTextStyles.LabelMd,
                 color = textColor,
                 maxLines = 1,
-                softWrap = false
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis
             )
         }
     }
@@ -989,8 +995,8 @@ private fun ModelPickerDialog(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(RephrazSpacing.CardPad),
-                verticalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterMd)
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -1003,7 +1009,7 @@ private fun ModelPickerDialog(
                     ) {
                         Text(
                             text = "Choose Model",
-                            style = RephrazTextStyles.TitleMd,
+                            style = RephrazTextStyles.TitleSm,
                             color = RephrazColors.OnSurface
                         )
                         Text(
@@ -1042,7 +1048,7 @@ private fun ModelPickerDialog(
                     modifier = Modifier
                         .fillMaxWidth()
                         .weight(1f, fill = false),
-                    verticalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterSm),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
                     contentPadding = PaddingValues(bottom = RephrazSpacing.GutterXs)
                 ) {
                     if (safeModels.isEmpty()) {
@@ -1087,6 +1093,11 @@ private fun ModelPickerDialog(
     }
 }
 
+/**
+ * Slim single-line model picker row (Item 19):
+ * Model name on the left; "X used" (muted) or "Limit reached" in amber (#E8B86D) on the right
+ * of the SAME row, never below the name.
+ */
 @Composable
 private fun ModelOptionRow(
     title: String,
@@ -1112,47 +1123,50 @@ private fun ModelOptionRow(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = RephrazSpacing.GutterLg, vertical = RephrazSpacing.GutterMd),
+                .padding(horizontal = 12.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterSm)
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(2.dp)
+            Text(
+                text = title,
+                style = RephrazTextStyles.MonoSm,
+                color = titleColor,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                Text(
-                    text = title.replace("-", "-\u200B"),
-                    style = RephrazTextStyles.MonoMd,
-                    color = titleColor,
-                    softWrap = true,
-                    modifier = Modifier.clearAndSetSemantics { text = AnnotatedString(title) }
-                )
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterSm)
-                ) {
+                if (isLimitReached) {
+                    Text(
+                        text = "Limit reached",
+                        style = RephrazTextStyles.LabelSm,
+                        color = RephrazColors.Warning,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                } else {
                     Text(
                         text = "$usedCount used",
-                        style = RephrazTextStyles.LabelSm,
-                        color = RephrazColors.OnSurfaceMuted
+                        style = RephrazTextStyles.LabelSm.copy(fontFeatureSettings = "tnum"),
+                        color = RephrazColors.OnSurfaceMuted,
+                        maxLines = 1,
+                        softWrap = false
                     )
-                    if (isLimitReached) {
-                        Text(
-                            text = "Limit reached",
-                            style = RephrazTextStyles.LabelSm,
-                            color = RephrazColors.Warning
-                        )
-                    }
                 }
-            }
 
-            if (isSelected) {
-                Icon(
-                    imageVector = Icons.Rounded.Check,
-                    contentDescription = "Selected",
-                    tint = RephrazColors.Mint,
-                    modifier = Modifier.size(18.dp)
-                )
+                if (isSelected) {
+                    Icon(
+                        imageVector = Icons.Rounded.Check,
+                        contentDescription = "Selected",
+                        tint = RephrazColors.Mint,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
             }
         }
     }

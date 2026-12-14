@@ -35,7 +35,8 @@ class CommandsTransferCodecTest {
         val json = CommandsTransferCodec.exportToJson(items)
         val rootObj = JSONObject(json)
         assertEquals("Rephraz", rootObj.getString("app"))
-        assertEquals(1, rootObj.getInt("version"))
+        assertEquals(CommandsTransferCodec.SCHEMA_VERSION, rootObj.getInt("version"))
+        assertEquals(2, rootObj.getInt("version"))
         assertFalse("Export must never contain key fields", json.contains("apiKey", ignoreCase = true))
         assertFalse("Export must never contain gemini_keys", json.contains("gemini_keys", ignoreCase = true))
         assertFalse("Export must never leak DB id", json.contains("\"id\""))
@@ -45,10 +46,12 @@ class CommandsTransferCodecTest {
         val decoded = (parsed as CommandsTransferCodec.ParseResult.Valid).commands
         assertEquals(2, decoded.size)
         assertEquals("?exec", decoded[0].trigger)
+        assertEquals(null, decoded[0].alias)
         assertEquals("Rewrite as an executive summary.", decoded[0].body)
         assertEquals("Executive", decoded[0].label)
         assertTrue(decoded[0].isAi)
         assertEquals("?sig", decoded[1].trigger)
+        assertEquals(null, decoded[1].alias)
         assertEquals("Best regards,\nAkib", decoded[1].body)
         assertEquals("Signature", decoded[1].label)
         assertFalse(decoded[1].isAi)
@@ -62,7 +65,7 @@ class CommandsTransferCodecTest {
             "[]",
             """[{"trigger":"?fix","prompt":"x","type":"AI"}]""",
             """{"app":"OtherApp","version":1,"commands":[]}""",
-            """{"app":"Rephraz","version":2,"commands":[]}""",
+            """{"app":"Rephraz","version":3,"commands":[]}""",
             """{"app":"Rephraz","version":"1","commands":[]}""",
             """{"app":"Rephraz","version":1}""",
             """{"app":"Rephraz","version":1,"commands":[],"apiKey":"AIzaSecret123456"}""",

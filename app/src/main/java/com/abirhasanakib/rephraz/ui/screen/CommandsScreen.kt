@@ -113,7 +113,9 @@ fun CommandsScreen(
     val scope = rememberCoroutineScope()
     val selectedSegment by viewModel.selectedSegment.collectAsStateWithLifecycle()
     val toastMessage by viewModel.toastMessage.collectAsStateWithLifecycle()
-    val scrollState = rememberScrollState()
+    val commandsScrollState = rememberScrollState()
+    val snippetsScrollState = rememberScrollState()
+    val playgroundScrollState = rememberScrollState()
     var overflowExpanded by remember { mutableStateOf(false) }
 
     val exportLauncher = rememberLauncherForActivityResult(
@@ -186,21 +188,23 @@ fun CommandsScreen(
 
     LaunchedEffect(selectedSegment) {
         overflowExpanded = false
-        scrollState.scrollTo(0)
+        when (selectedSegment) {
+            CommandsSegment.COMMANDS -> commandsScrollState.scrollTo(0)
+            CommandsSegment.SNIPPETS -> snippetsScrollState.scrollTo(0)
+            CommandsSegment.PLAYGROUND -> playgroundScrollState.scrollTo(0)
+        }
     }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
             .imePadding()
-            .verticalScroll(scrollState)
             .padding(
                 start = RephrazSpacing.PageMargin,
                 end = RephrazSpacing.PageMargin,
-                top = RephrazSpacing.GutterLg,
-                bottom = RephrazSpacing.GutterXl
+                top = RephrazSpacing.GutterMd
             ),
-        verticalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterLg)
+        verticalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterMd)
     ) {
         // Header + Overflow menu (Screen 09, shown on Commands segment)
         Row(
@@ -289,40 +293,60 @@ fun CommandsScreen(
             }
         }
 
-        // Full-Width 3-Tab Segmented Control: Commands | Snippets | Playground
+        // Full-Width 3-Tab Segmented Control: Commands | Snippets | Playground (taller, Item 23)
         RephrazSegmentedControl(
             options = CommandsSegment.entries.map { it.label },
             selectedIndex = selectedSegment.ordinal,
             onSelect = { idx -> viewModel.selectSegment(CommandsSegment.entries[idx]) }
         )
 
-        AnimatedContent(
-            targetState = selectedSegment,
-            transitionSpec = {
-                fadeIn(
-                    animationSpec = tween(
-                        durationMillis = RephrazMotion.SurfaceEnterMs,
-                        easing = RephrazMotion.EnterEasing
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+        ) {
+            AnimatedContent(
+                targetState = selectedSegment,
+                transitionSpec = {
+                    fadeIn(
+                        animationSpec = tween(
+                            durationMillis = RephrazMotion.SurfaceEnterMs,
+                            easing = RephrazMotion.EnterEasing
+                        )
+                    ) togetherWith fadeOut(
+                        animationSpec = tween(
+                            durationMillis = RephrazMotion.SurfaceExitMs,
+                            easing = RephrazMotion.ExitEasing
+                        )
                     )
-                ) togetherWith fadeOut(
-                    animationSpec = tween(
-                        durationMillis = RephrazMotion.SurfaceExitMs,
-                        easing = RephrazMotion.ExitEasing
+                },
+                label = "commandsSegmentContent"
+            ) { segment ->
+                when (segment) {
+                    CommandsSegment.COMMANDS -> CommandsTabContent(
+                        viewModel = viewModel,
+                        scrollState = commandsScrollState
                     )
-                )
-            },
-            label = "commandsSegmentContent"
-        ) { segment ->
-            when (segment) {
-                CommandsSegment.COMMANDS -> CommandsTabContent(
-                    viewModel = viewModel,
-                    scrollState = scrollState
-                )
-                CommandsSegment.SNIPPETS -> SnippetsSection(
-                    viewModel = viewModel,
-                    onNavigateToAddSnippet = onNavigateToAddSnippet
-                )
-                CommandsSegment.PLAYGROUND -> PlaygroundPanel(viewModel = viewModel)
+                    CommandsSegment.SNIPPETS -> Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .verticalScroll(snippetsScrollState)
+                            .padding(bottom = RephrazSpacing.GutterXl)
+                    ) {
+                        SnippetsSection(
+                            viewModel = viewModel,
+                            onNavigateToAddSnippet = onNavigateToAddSnippet
+                        )
+                    }
+                    CommandsSegment.PLAYGROUND -> Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .verticalScroll(playgroundScrollState)
+                            .padding(bottom = RephrazSpacing.GutterXl)
+                    ) {
+                        PlaygroundPanel(viewModel = viewModel)
+                    }
+                }
             }
         }
     }
@@ -352,233 +376,249 @@ private fun CommandsTabContent(
         label = "masterExpandChevron"
     )
 
-    // Scroll form + Save Command cleanly above keyboard whenever Add Custom Command expands
-    LaunchedEffect(commandForm.isAddExpanded) {
-        if (commandForm.isAddExpanded) {
-            delay(120L)
-            scrollState.animateScrollTo(scrollState.maxValue)
-        }
-    }
-
     val isEmptySearch = searchQuery.isNotBlank() && builtInCommands.isEmpty() && aiCommands.isEmpty()
 
+    // Item 6: Only the command list scrolls; "+ Add Custom Command" stays pinned fixed at the bottom above the tab bar
     Column(
         modifier = Modifier
-            .fillMaxWidth()
-            .semantics { testTagsAsResourceId = true },
-        verticalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterLg)
+            .fillMaxSize()
+            .semantics { testTagsAsResourceId = true }
     ) {
-        // 1. Search Field + Calm Inline Import Error (Screen 10)
-        Column(verticalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterSm)) {
-            RephrazSearchField(
-                value = searchQuery,
-                onValueChange = viewModel::updateSearchQuery,
-                placeholder = "Search commands"
-            )
-
-            AnimatedVisibility(
-                visible = importError != null,
-                enter = fadeIn(tween(RephrazMotion.SurfaceEnterMs)) + expandVertically(tween(RephrazMotion.SurfaceEnterMs)),
-                exit = fadeOut(tween(RephrazMotion.SurfaceExitMs)) + shrinkVertically(tween(RephrazMotion.SurfaceExitMs))
-            ) {
-                ImportErrorInlineBanner(
-                    message = importError ?: "This isn't a Rephraz commands file.",
-                    onDismiss = viewModel::dismissImportError
+        // Scrollable region: slim Search bar + Built-in (7) + AI Commands (32)
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .verticalScroll(scrollState)
+                .padding(bottom = RephrazSpacing.GutterMd),
+            verticalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterMd)
+        ) {
+            // 1. Slim Search Field (Item 22) + Calm Inline Import Error
+            Column(verticalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterSm)) {
+                RephrazSearchField(
+                    value = searchQuery,
+                    onValueChange = viewModel::updateSearchQuery,
+                    placeholder = "Search commands"
                 )
+
+                AnimatedVisibility(
+                    visible = importError != null,
+                    enter = fadeIn(tween(RephrazMotion.SurfaceEnterMs)) + expandVertically(tween(RephrazMotion.SurfaceEnterMs)),
+                    exit = fadeOut(tween(RephrazMotion.SurfaceExitMs)) + shrinkVertically(tween(RephrazMotion.SurfaceExitMs))
+                ) {
+                    ImportErrorInlineBanner(
+                        message = importError ?: "This isn't a Rephraz commands file.",
+                        onDismiss = viewModel::dismissImportError
+                    )
+                }
+
+                AnimatedVisibility(
+                    visible = importSummary != null,
+                    enter = fadeIn(tween(RephrazMotion.SurfaceEnterMs)) + expandVertically(tween(RephrazMotion.SurfaceEnterMs)),
+                    exit = fadeOut(tween(RephrazMotion.SurfaceExitMs)) + shrinkVertically(tween(RephrazMotion.SurfaceExitMs))
+                ) {
+                    importSummary?.let { summary ->
+                        ImportSummaryCard(
+                            summary = summary,
+                            onDismiss = viewModel::dismissImportSummary
+                        )
+                    }
+                }
             }
 
+            if (isEmptySearch) {
+                // ── Screen 29: Empty Search State ──
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 40.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterMd)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.SearchOff,
+                        contentDescription = null,
+                        tint = RephrazColors.OnSurfaceMuted,
+                        modifier = Modifier.size(28.dp)
+                    )
+                    Text(
+                        text = "No commands match ${searchQuery.trim()}",
+                        style = RephrazTextStyles.BodyMd,
+                        color = RephrazColors.OnSurfaceMuted
+                    )
+                    RephrazSecondaryButton(
+                        text = "Clear search",
+                        onClick = { viewModel.updateSearchQuery("") },
+                        contentPadding = PaddingValues(horizontal = RephrazSpacing.GutterLg, vertical = RephrazSpacing.GutterSm)
+                    )
+                }
+            } else {
+                // 2. Built-in Section (all 7 real built-ins, plain non-mint triggers, compact rows, Item 10)
+                if (builtInCommands.isNotEmpty()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterSm)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterSm)
+                        ) {
+                            Text(
+                                text = "Built-in",
+                                style = RephrazTextStyles.TitleSm,
+                                color = RephrazColors.OnSurface
+                            )
+                            CountPillBadge(count = builtInCommands.size)
+                        }
+
+                        RephrazDividedCard {
+                            builtInCommands.forEachIndexed { index, cmd ->
+                                BuiltInCommandRow(command = cmd)
+                                if (index < builtInCommands.lastIndex) {
+                                    RephrazDivider()
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 3. AI Commands Section (ONE panel, compact ONE-LINE rows, short trigger chip + full name, Item 8)
+                Column(verticalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterSm)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterSm)
+                        ) {
+                            Text(
+                                text = "AI Commands",
+                                style = RephrazTextStyles.TitleSm,
+                                color = RephrazColors.OnSurface
+                            )
+                            CountPillBadge(count = aiCommands.size)
+                        }
+
+                        if (aiCommands.isNotEmpty()) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .clickable {
+                                        expandedRowIds = if (allExpanded) {
+                                            emptyList()
+                                        } else {
+                                            aiCommands.map { it.id }
+                                        }
+                                    }
+                                    .padding(4.dp)
+                                    .semantics {
+                                        contentDescription = if (allExpanded) {
+                                            "Collapse all AI commands"
+                                        } else {
+                                            "Expand all AI commands"
+                                        }
+                                    },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.KeyboardArrowDown,
+                                    contentDescription = null,
+                                    tint = RephrazColors.OnSurfaceMuted,
+                                    modifier = Modifier
+                                        .size(20.dp)
+                                        .rotate(masterChevronRotation)
+                                )
+                            }
+                        }
+                    }
+
+                    if (aiCommands.isEmpty()) {
+                        RephrazCard {
+                            Text(
+                                text = "No AI commands yet. Add a custom command below or restore defaults.",
+                                style = RephrazTextStyles.BodyMd,
+                                color = RephrazColors.OnSurfaceMuted
+                            )
+                        }
+                    } else {
+                        RephrazDividedCard {
+                            aiCommands.forEachIndexed { index, command ->
+                                key(command.id) {
+                                    val isExpanded = command.id in expandedRowIds
+                                    val displayName = CommandsViewModel.displayNameForCommand(command, triggerPrefix)
+                                    val usedCount = viewModel.usageCountFor(command.trigger, usageCounts)
+                                    AiCommandRow(
+                                        command = command,
+                                        displayName = displayName,
+                                        usedCount = usedCount,
+                                        isExpanded = isExpanded,
+                                        onToggleExpand = {
+                                            expandedRowIds = if (isExpanded) {
+                                                expandedRowIds - command.id
+                                            } else {
+                                                expandedRowIds + command.id
+                                            }
+                                        },
+                                        onEdit = { viewModel.openEditCommand(command) },
+                                        onDelete = { viewModel.deleteCommand(command) }
+                                    )
+                                }
+                                if (index < aiCommands.lastIndex) {
+                                    RephrazDivider()
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Fixed bottom footer pinned above bottom tab bar (never scrolls when collapsed, Item 6)
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .then(
+                    if (commandForm.isAddExpanded) {
+                        Modifier.verticalScroll(rememberScrollState())
+                    } else {
+                        Modifier
+                    }
+                )
+                .background(RephrazColors.Surface)
+                .padding(top = RephrazSpacing.GutterSm, bottom = RephrazSpacing.GutterMd),
+            verticalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterSm)
+        ) {
             AnimatedVisibility(
-                visible = importSummary != null,
-                enter = fadeIn(tween(RephrazMotion.SurfaceEnterMs)) + expandVertically(tween(RephrazMotion.SurfaceEnterMs)),
-                exit = fadeOut(tween(RephrazMotion.SurfaceExitMs)) + shrinkVertically(tween(RephrazMotion.SurfaceExitMs))
+                visible = pendingUndo?.forAiCommands == true,
+                enter = fadeIn(tween(RephrazMotion.StateChangeMs)) + expandVertically(tween(RephrazMotion.StateChangeMs)),
+                exit = fadeOut(tween(RephrazMotion.StateChangeMs)) + shrinkVertically(tween(RephrazMotion.StateChangeMs))
             ) {
-                importSummary?.let { summary ->
-                    ImportSummaryCard(
-                        summary = summary,
-                        onDismiss = viewModel::dismissImportSummary
+                pendingUndo?.takeIf { it.forAiCommands }?.let { undo ->
+                    RephrazUndoBar(
+                        message = undo.message,
+                        onUndo = viewModel::undoLastDelete
                     )
                 }
             }
-        }
 
-        if (isEmptySearch) {
-            // ── Screen 29: Empty Search State ──
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(vertical = 40.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterMd)
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.SearchOff,
-                    contentDescription = null,
-                    tint = RephrazColors.OnSurfaceMuted,
-                    modifier = Modifier.size(28.dp)
+            if (commandForm.isAddExpanded) {
+                AddCustomCommandExpandedForm(
+                    form = commandForm,
+                    triggerPrefix = triggerPrefix,
+                    onCollapse = viewModel::toggleAddCommandExpanded,
+                    onTriggerChange = viewModel::updateCommandTrigger,
+                    onNameChange = viewModel::updateCommandName,
+                    onBodyChange = viewModel::updateCommandBody,
+                    onSave = viewModel::saveCustomCommand
                 )
-                Text(
-                    text = "No commands match ${searchQuery.trim()}",
-                    style = RephrazTextStyles.BodyMd,
-                    color = RephrazColors.OnSurfaceMuted
-                )
-                RephrazSecondaryButton(
-                    text = "Clear search",
-                    onClick = { viewModel.updateSearchQuery("") },
-                    contentPadding = PaddingValues(horizontal = RephrazSpacing.GutterLg, vertical = RephrazSpacing.GutterSm)
+            } else {
+                RephrazPrimaryButton(
+                    text = "+ Add Custom Command",
+                    onClick = viewModel::toggleAddCommandExpanded,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("add_custom_command_button")
                 )
             }
-        } else {
-            // 2. Built-in Section (plain white/grey trigger, never mint, one panel)
-            if (builtInCommands.isNotEmpty()) {
-                Column(verticalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterSm)) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterSm)
-                    ) {
-                        Text(
-                            text = "Built-in",
-                            style = RephrazTextStyles.TitleSm,
-                            color = RephrazColors.OnSurface
-                        )
-                        CountPillBadge(count = builtInCommands.size)
-                    }
-
-                    RephrazDividedCard {
-                        builtInCommands.forEachIndexed { index, cmd ->
-                            BuiltInCommandRow(command = cmd)
-                            if (index < builtInCommands.lastIndex) {
-                                RephrazDivider()
-                            }
-                        }
-                    }
-                }
-            }
-
-            // 3. AI Commands Section (ONE panel, compact ONE-LINE rows, tap row expands prompt, master chevron expands/collapses all)
-            Column(verticalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterSm)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterSm)
-                    ) {
-                        Text(
-                            text = "AI Commands",
-                            style = RephrazTextStyles.TitleSm,
-                            color = RephrazColors.OnSurface
-                        )
-                        CountPillBadge(count = aiCommands.size)
-                    }
-
-                    if (aiCommands.isNotEmpty()) {
-                        Box(
-                            modifier = Modifier
-                                .clip(CircleShape)
-                                .clickable {
-                                    expandedRowIds = if (allExpanded) {
-                                        emptyList()
-                                    } else {
-                                        aiCommands.map { it.id }
-                                    }
-                                }
-                                .padding(4.dp)
-                                .semantics {
-                                    contentDescription = if (allExpanded) {
-                                        "Collapse all AI commands"
-                                    } else {
-                                        "Expand all AI commands"
-                                    }
-                                },
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.KeyboardArrowDown,
-                                contentDescription = null,
-                                tint = RephrazColors.OnSurfaceMuted,
-                                modifier = Modifier
-                                    .size(20.dp)
-                                    .rotate(masterChevronRotation)
-                            )
-                        }
-                    }
-                }
-
-                if (aiCommands.isEmpty()) {
-                    RephrazCard {
-                        Text(
-                            text = "No AI commands yet. Add a custom command below or restore defaults.",
-                            style = RephrazTextStyles.BodyMd,
-                            color = RephrazColors.OnSurfaceMuted
-                        )
-                    }
-                } else {
-                    RephrazDividedCard {
-                        aiCommands.forEachIndexed { index, command ->
-                            key(command.id) {
-                                val isExpanded = command.id in expandedRowIds
-                                val displayName = CommandsViewModel.displayNameForCommand(command, triggerPrefix)
-                                val usedCount = viewModel.usageCountFor(command.trigger, usageCounts)
-                                AiCommandRow(
-                                    command = command,
-                                    displayName = displayName,
-                                    usedCount = usedCount,
-                                    isExpanded = isExpanded,
-                                    onToggleExpand = {
-                                        expandedRowIds = if (isExpanded) {
-                                            expandedRowIds - command.id
-                                        } else {
-                                            expandedRowIds + command.id
-                                        }
-                                    },
-                                    onEdit = { viewModel.openEditCommand(command) },
-                                    onDelete = { viewModel.deleteCommand(command) }
-                                )
-                            }
-                            if (index < aiCommands.lastIndex) {
-                                RephrazDivider()
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // 4. Undo Bar above Add Custom Command in flow (Screen 27)
-        AnimatedVisibility(
-            visible = pendingUndo?.forAiCommands == true,
-            enter = fadeIn(tween(RephrazMotion.StateChangeMs)) + expandVertically(tween(RephrazMotion.StateChangeMs)),
-            exit = fadeOut(tween(RephrazMotion.StateChangeMs)) + shrinkVertically(tween(RephrazMotion.StateChangeMs))
-        ) {
-            pendingUndo?.takeIf { it.forAiCommands }?.let { undo ->
-                RephrazUndoBar(
-                    message = undo.message,
-                    onUndo = viewModel::undoLastDelete
-                )
-            }
-        }
-
-        // 5. Full-width white pill "+ Add Custom Command" OR inline expanded form card (Screen 11)
-        if (commandForm.isAddExpanded) {
-            AddCustomCommandExpandedForm(
-                form = commandForm,
-                triggerPrefix = triggerPrefix,
-                onCollapse = viewModel::toggleAddCommandExpanded,
-                onTriggerChange = viewModel::updateCommandTrigger,
-                onNameChange = viewModel::updateCommandName,
-                onBodyChange = viewModel::updateCommandBody,
-                onSave = viewModel::saveCustomCommand
-            )
-        } else {
-            RephrazPrimaryButton(
-                text = "+ Add Custom Command",
-                onClick = viewModel::toggleAddCommandExpanded,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("add_custom_command_button")
-            )
         }
     }
 
@@ -618,7 +658,7 @@ private fun BuiltInCommandRow(command: BuiltInCommandInfo) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = RephrazSpacing.GutterLg, vertical = 10.dp),
+            .padding(horizontal = RephrazSpacing.GutterLg, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterMd)
     ) {
@@ -677,7 +717,7 @@ private fun AiCommandRow(
                     tonalElevation = 0.dp
                 ) {
                     Text(
-                        text = command.trigger,
+                        text = command.displayTrigger,
                         style = RephrazTextStyles.MonoSm,
                         color = RephrazColors.OnMintContainer,
                         maxLines = 1,
