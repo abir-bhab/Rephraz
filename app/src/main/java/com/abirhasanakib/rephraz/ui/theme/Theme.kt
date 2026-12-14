@@ -25,8 +25,8 @@ object RephrazSpacing {
     val GutterXl = 24.dp
     val PageMargin = 20.dp
     val CardGap = 16.dp
-    val SectionGap = 28.dp
-    val CardPad = 20.dp
+    val SectionGap = 16.dp
+    val CardPad = 16.dp
 }
 
 /**

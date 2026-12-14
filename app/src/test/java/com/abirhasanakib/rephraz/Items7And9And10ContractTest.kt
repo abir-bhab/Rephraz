@@ -152,11 +152,11 @@ class Items7And9And10ContractTest {
             File("src/main/assets/Rephraz_commands.json"),
             File("app/src/main/assets/Rephraz_commands.json")
         ).first { it.exists() }
-        val rootFile = listOf(
-            File("../Rephraz_commands.json"),
-            File("Rephraz_commands.json")
-        ).first { it.exists() }
-        assertEquals("assets and root Rephraz_commands.json must stay identical", assetsFile.readText(), rootFile.readText())
+        // Item 8: duplicate root commands JSON must be deleted (single canonical asset file)
+        assertFalse(File("../Rephraz_commands.json").exists())
+        assertFalse(File("../FixPop_commands.json").exists())
+        assertFalse(File("Rephraz_commands.json").exists())
+        assertFalse(File("FixPop_commands.json").exists())
         return assetsFile.readText()
     }
 

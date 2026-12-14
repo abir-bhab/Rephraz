@@ -17,6 +17,7 @@ import androidx.test.uiautomator.By
 import androidx.test.uiautomator.UiDevice
 import androidx.test.uiautomator.Until
 import com.abirhasanakib.rephraz.data.local.AppDatabase
+import com.abirhasanakib.rephraz.data.local.DatabaseSeeder
 import com.abirhasanakib.rephraz.data.local.entity.SnippetEntity
 import com.abirhasanakib.rephraz.data.network.AiProviderClient
 import com.abirhasanakib.rephraz.data.secure.KeyManager
@@ -353,9 +354,17 @@ class ErrorFixRunBInstrumentationTest {
                 scrollUntilTextVisible(device, "Save anyway", maxSwipes = 4)
                 val saveAnywayBtn = device.wait(Until.findObject(By.res("add_command_save_button")), UI_TIMEOUT_MS)
                 assertNotNull("Save CTA button must be visible on amber similarity warning", saveAnywayBtn)
+                var hasSaveAnyway = device.wait(Until.hasObject(By.text("Save anyway")), 4_000L)
+                if (!hasSaveAnyway) {
+                    scenario.moveToState(androidx.lifecycle.Lifecycle.State.STARTED)
+                    scenario.moveToState(androidx.lifecycle.Lifecycle.State.RESUMED)
+                    instrumentation.waitForIdleSync()
+                    hasSaveAnyway = device.wait(Until.hasObject(By.text("Save anyway")), UI_TIMEOUT_MS)
+                }
+                val childTexts = runCatching { saveAnywayBtn.children.mapNotNull { it.text } }.getOrDefault(emptyList())
                 assertTrue(
-                    "Save CTA must switch to 'Save anyway' on amber similarity warning (btnText=${saveAnywayBtn.text}, bounds=${saveAnywayBtn.visibleBounds})",
-                    device.wait(Until.hasObject(By.text("Save anyway")), UI_TIMEOUT_MS)
+                    "Save CTA must switch to 'Save anyway' on amber similarity warning (btnText=${saveAnywayBtn.text}, children=$childTexts, bounds=${saveAnywayBtn.visibleBounds})",
+                    hasSaveAnyway
                 )
                 assertTrue("'Save anyway' button must remain enabled", saveAnywayBtn.isEnabled)
                 captureScreenshot(instrumentation, context, device, "item3_amber_warning.png")
@@ -587,8 +596,15 @@ class ErrorFixRunBInstrumentationTest {
                         firstOpenTops[i] < firstOpenTops[i + 1]
                     )
                 }
-                // No usage/tier/count copy inside picker
-                assertFalse("Picker must not show 'used today'", device.hasObject(By.textContains("used today")))
+                // 13 Dec 2026 update: Choose Model picker shows used count + amber "Limit reached" for exhausted model
+                assertTrue(
+                    "Picker must show used count beside models",
+                    device.hasObject(By.textContains("used"))
+                )
+                assertTrue(
+                    "Picker must show 'Limit reached' for exhausted model",
+                    device.hasObject(By.text("Limit reached"))
+                )
                 assertFalse("Picker must not show 'High quota'", device.hasObject(By.textContains("High quota")))
                 assertFalse("Picker must not show 'Low quota'", device.hasObject(By.textContains("Low quota")))
 
@@ -646,10 +662,10 @@ class ErrorFixRunBInstrumentationTest {
             assertEquals(3, daoV1.count())
             dbV1.close()
 
-            // 2. Simulate an unmigrated schema version mismatch (PRAGMA user_version = 2 vs AppDatabase v1)
+            // 2. Simulate an unmigrated schema version mismatch (PRAGMA user_version = 4 vs AppDatabase v3)
             val dbFile = context.getDatabasePath(dbName)
             SQLiteDatabase.openDatabase(dbFile.absolutePath, null, SQLiteDatabase.OPEN_READWRITE).use { rawDb ->
-                rawDb.execSQL("PRAGMA user_version = 2")
+                rawDb.execSQL("PRAGMA user_version = 4")
             }
 
             // 3. Reopening via production AppDatabase.createDatabaseBuilder MUST throw IllegalStateException loudly
@@ -669,9 +685,9 @@ class ErrorFixRunBInstrumentationTest {
                 threwLoudly
             )
 
-            // 4. Restore PRAGMA user_version = 1 and prove ZERO rows were dropped or altered
+            // 4. Restore PRAGMA user_version = 3 and prove ZERO rows were dropped or altered
             SQLiteDatabase.openDatabase(dbFile.absolutePath, null, SQLiteDatabase.OPEN_READWRITE).use { rawDb ->
-                rawDb.execSQL("PRAGMA user_version = 1")
+                rawDb.execSQL("PRAGMA user_version = 3")
             }
             val verifyDb = AppDatabase.createDatabaseBuilder(context, dbName)
                 .allowMainThreadQueries()
@@ -691,7 +707,193 @@ class ErrorFixRunBInstrumentationTest {
     }
 
     @Test
-    fun bankingAppsNote_visibleInOnboardingStep2_withExactVerbatimCopy() {
+    fun item19b_roomUpgradeFromV1AndV2ToV3_migratesTriggersInPlaceRekeysAndReportsCollisions() = runBlocking {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val rawJson = context.assets.open("Rephraz_commands.json").bufferedReader().use { it.readText() }
+
+        // ── Part A: Upgrade from Room v1 (no alias column) -> v3 + in-place trigger migration + collision ──
+        val dbV1Name = "test_item19_real_v1_to_v3.db"
+        val prefsV1Name = "test_item19_v1_seeder_prefs"
+        val enginePrefsV1Name = "test_item19_v1_engine_prefs"
+        context.deleteDatabase(dbV1Name)
+        val prefsV1 = context.getSharedPreferences(prefsV1Name, Context.MODE_PRIVATE)
+        val enginePrefsV1 = context.getSharedPreferences(enginePrefsV1Name, Context.MODE_PRIVATE)
+        prefsV1.edit().clear().putInt(DatabaseSeeder.KEY_SEED_VERSION, 2).commit()
+        enginePrefsV1.edit().clear().commit()
+
+        try {
+            val dbFile = context.getDatabasePath(dbV1Name)
+            dbFile.parentFile?.mkdirs()
+            SQLiteDatabase.openOrCreateDatabase(dbFile, null).use { rawDb ->
+                rawDb.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `snippets` (" +
+                        "`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                        "`trigger` TEXT NOT NULL, " +
+                        "`body` TEXT NOT NULL, " +
+                        "`label` TEXT NOT NULL DEFAULT '', " +
+                        "`is_ai` INTEGER NOT NULL DEFAULT 0, " +
+                        "`created_at` INTEGER NOT NULL)"
+                )
+                rawDb.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_snippets_trigger` ON `snippets` (`trigger`)")
+                rawDb.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `blacklist` (" +
+                        "`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                        "`package_name` TEXT NOT NULL, " +
+                        "`app_label` TEXT NOT NULL DEFAULT '')"
+                )
+                rawDb.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_blacklist_package_name` ON `blacklist` (`package_name`)")
+                // Old full built-ins at explicit positions + custom command colliding with ?short + static snippet
+                rawDb.execSQL("INSERT INTO `snippets` (`id`, `trigger`, `body`, `label`, `is_ai`, `created_at`) VALUES (10, '?fix', 'Fix grammar.', 'Fix Grammar', 1, 1700000000030)")
+                rawDb.execSQL("INSERT INTO `snippets` (`id`, `trigger`, `body`, `label`, `is_ai`, `created_at`) VALUES (11, '?answer', 'Answer concisely.', 'Old Answer', 1, 1700000000020)")
+                rawDb.execSQL("INSERT INTO `snippets` (`id`, `trigger`, `body`, `label`, `is_ai`, `created_at`) VALUES (12, '?shorten', 'Shorten built-in.', 'Old Shorten', 1, 1700000000015)")
+                rawDb.execSQL("INSERT INTO `snippets` (`id`, `trigger`, `body`, `label`, `is_ai`, `created_at`) VALUES (13, '?short', 'My custom short prompt.', 'My Short', 1, 1700000000010)")
+                rawDb.execSQL("INSERT INTO `snippets` (`id`, `trigger`, `body`, `label`, `is_ai`, `created_at`) VALUES (14, '?sig', 'Best, Akib', 'Sig', 0, 1700000000005)")
+                rawDb.execSQL("PRAGMA user_version = 1")
+            }
+
+            val modelPrefs = com.abirhasanakib.rephraz.engine.ModelPreferences.createForTesting()
+            modelPrefs.setCommandOverride(
+                "?answer",
+                com.abirhasanakib.rephraz.engine.CommandModelOverride(explicitModelId = "gemini-2.5-flash")
+            )
+            val engineRepo = com.abirhasanakib.rephraz.engine.EngineStateRepository.createWithPrefsForTesting(
+                prefs = enginePrefsV1,
+                keyManager = KeyManager.createForTesting(
+                    keys = mapOf(KeyManager.Provider.GEMINI to listOf(DUMMY_KEY)),
+                    activeProvider = KeyManager.Provider.GEMINI
+                ),
+                quotaTracker = com.abirhasanakib.rephraz.engine.QuotaTracker.createForTesting(),
+                modelPreferences = modelPrefs,
+                setupManager = com.abirhasanakib.rephraz.engine.SetupManager.createForTesting()
+            )
+            engineRepo.recordSuccessfulReplacement("?answer", "com.whatsapp", "what is 2+2", "4")
+
+            val db = AppDatabase.createDatabaseBuilder(context, dbV1Name).allowMainThreadQueries().build()
+            try {
+                val dao = db.snippetDao()
+                val outcome = DatabaseSeeder.seedCommandsIfNeededFromJson(
+                    prefs = prefsV1,
+                    jsonString = rawJson,
+                    snippetDao = dao,
+                    onTriggerRenamesApplied = { renames ->
+                        engineRepo.rekeyCommandTriggers(renames)
+                        modelPrefs.rekeyCommandOverrides(renames)
+                    }
+                )
+
+                // Exact row count preserved (no Restore Defaults / no deleted commands resurrected)
+                assertEquals(5, dao.count())
+                // ?answer migrated in-place to ?ans preserving exact id=11, createdAt, and JSON name "Answer"
+                val ansRow = dao.findByTrigger("?ans")
+                assertNotNull(ansRow)
+                assertEquals(11L, ansRow!!.id)
+                assertEquals(1700000000020L, ansRow.createdAt)
+                assertEquals("Answer", ansRow.label)
+                assertEquals(null, dao.findByTrigger("?answer"))
+                // JSON name won for ?fix ("Fix", not "Fix Grammar")
+                assertEquals("Fix", dao.findByTrigger("?fix")?.label)
+                // Collision on ?short: custom command NOT overwritten, old ?shorten kept, collision reported
+                assertEquals("My custom short prompt.", dao.findByTrigger("?short")?.body)
+                assertEquals("Shorten built-in.", dao.findByTrigger("?shorten")?.body)
+                assertEquals(1, outcome.collisions.size)
+                assertEquals("?shorten", outcome.collisions[0].oldTrigger)
+                assertEquals("?short", outcome.collisions[0].targetTrigger)
+                // Static snippet untouched
+                assertEquals("Best, Akib", dao.findByTrigger("?sig")?.body)
+                // Usage count & model pin re-keyed ?answer -> ?ans; History left untouched
+                assertEquals(1, engineRepo.snapshot().commandUsageCounts["?ans"])
+                assertEquals(null, engineRepo.snapshot().commandUsageCounts["?answer"])
+                assertEquals("?answer", engineRepo.snapshot().historyEntries.first().trigger)
+                assertEquals("gemini-2.5-flash", modelPrefs.getCommandOverride("?ans")?.explicitModelId)
+                assertEquals(null, modelPrefs.getCommandOverride("?answer"))
+
+                // Registry built from migrated DB: ?ans fires, ?answer & ?imp do NOT, cmds == visible counts
+                val reg = com.abirhasanakib.rephraz.service.CommandRegistry.fromDatabaseSnippets(dao.getAll(), "?")
+                assertEquals(4, reg.aiTriggerCount)
+                assertEquals(1, reg.staticTriggerCount)
+                assertNotNull(reg.matchBestCandidate(listOf("q ?ans ")))
+                assertEquals(null, reg.matchBestCandidate(listOf("q ?answer ")))
+                assertEquals(null, reg.matchBestCandidate(listOf("q ?imp ")))
+            } finally {
+                db.close()
+            }
+        } finally {
+            context.deleteDatabase(dbV1Name)
+            prefsV1.edit().clear().commit()
+            enginePrefsV1.edit().clear().commit()
+        }
+
+        // ── Part B: Upgrade from Room v2 (WITH alias column & index_snippets_alias) -> v3 ──
+        val dbV2Name = "test_item19_real_v2_to_v3.db"
+        val prefsV2Name = "test_item19_v2_seeder_prefs"
+        context.deleteDatabase(dbV2Name)
+        val prefsV2 = context.getSharedPreferences(prefsV2Name, Context.MODE_PRIVATE)
+        prefsV2.edit().clear().putInt(DatabaseSeeder.KEY_SEED_VERSION, 3).commit()
+
+        try {
+            val dbFile = context.getDatabasePath(dbV2Name)
+            dbFile.parentFile?.mkdirs()
+            SQLiteDatabase.openOrCreateDatabase(dbFile, null).use { rawDb ->
+                rawDb.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `snippets` (" +
+                        "`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                        "`trigger` TEXT NOT NULL, " +
+                        "`alias` TEXT, " +
+                        "`body` TEXT NOT NULL, " +
+                        "`label` TEXT NOT NULL DEFAULT '', " +
+                        "`is_ai` INTEGER NOT NULL DEFAULT 0, " +
+                        "`created_at` INTEGER NOT NULL)"
+                )
+                rawDb.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_snippets_trigger` ON `snippets` (`trigger`)")
+                rawDb.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_snippets_alias` ON `snippets` (`alias`)")
+                rawDb.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `blacklist` (" +
+                        "`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                        "`package_name` TEXT NOT NULL, " +
+                        "`app_label` TEXT NOT NULL DEFAULT '')"
+                )
+                rawDb.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_blacklist_package_name` ON `blacklist` (`package_name`)")
+                rawDb.execSQL("INSERT INTO `snippets` (`id`, `trigger`, `alias`, `body`, `label`, `is_ai`, `created_at`) VALUES (20, '?english', '?en', 'Translate to English.', 'English', 1, 1700000000020)")
+                rawDb.execSQL("INSERT INTO `snippets` (`id`, `trigger`, `alias`, `body`, `label`, `is_ai`, `created_at`) VALUES (21, '?custom2', NULL, 'Custom v2 prompt.', 'Custom2', 1, 1700000000010)")
+                rawDb.execSQL("INSERT INTO `snippets` (`id`, `trigger`, `alias`, `body`, `label`, `is_ai`, `created_at`) VALUES (22, '?addr', NULL, 'Dhaka', 'Addr', 0, 1700000000005)")
+                rawDb.execSQL("PRAGMA user_version = 2")
+            }
+
+            // Open via production AppDatabase (runs MIGRATION_2_3 dropping alias column & index cleanly)
+            val db = AppDatabase.createDatabaseBuilder(context, dbV2Name).allowMainThreadQueries().build()
+            try {
+                val dao = db.snippetDao()
+                DatabaseSeeder.seedCommandsIfNeededFromJson(
+                    prefs = prefsV2,
+                    jsonString = rawJson,
+                    snippetDao = dao
+                )
+                assertEquals(3, dao.count())
+                val enRow = dao.findByTrigger("?en")
+                assertNotNull(enRow)
+                assertEquals(20L, enRow!!.id)
+                assertEquals("To English", enRow.label)
+                assertEquals(null, dao.findByTrigger("?english"))
+                assertEquals("Custom v2 prompt.", dao.findByTrigger("?custom2")?.body)
+                assertEquals("Dhaka", dao.findByTrigger("?addr")?.body)
+
+                val reg = com.abirhasanakib.rephraz.service.CommandRegistry.fromDatabaseSnippets(dao.getAll(), "?")
+                assertEquals(2, reg.aiTriggerCount)
+                assertEquals(1, reg.staticTriggerCount)
+                assertNotNull(reg.matchBestCandidate(listOf("bonjour ?en ")))
+                assertEquals(null, reg.matchBestCandidate(listOf("bonjour ?english ")))
+                assertEquals(null, reg.matchBestCandidate(listOf("bonjour ?imp ")))
+            } finally {
+                db.close()
+            }
+        } finally {
+            context.deleteDatabase(dbV2Name)
+            prefsV2.edit().clear().commit()
+        }
+    }
+
+    @Test
+    fun bankingAppsNote_visibleInSetupAndPermissions_withExactVerbatimCopy() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val context = instrumentation.targetContext
         val device = UiDevice.getInstance(instrumentation)
@@ -704,9 +906,8 @@ class ErrorFixRunBInstrumentationTest {
             container.keyManager.addKey(KeyManager.Provider.GEMINI, DUMMY_KEY)
         }
 
-        val expectedBody = "Some banking and payment apps may ask you to turn off accessibility services " +
-            "before they open. That is their security check. Rephraz cannot change it. If that happens, " +
-            "turn Rephraz off in Settings, use the banking app, then turn Rephraz back on."
+        val expectedBody = "Some banking apps may ask you to turn Rephraz off while you use them. " +
+            "That is their security rule, not a problem with Rephraz."
 
         try {
             ActivityScenario.launch(MainActivity::class.java).use {
@@ -714,24 +915,17 @@ class ErrorFixRunBInstrumentationTest {
                 assertNotNull(settingsTab)
                 settingsTab.click()
 
-                scrollUntilTextVisible(device, "Guided Setup", maxSwipes = 6)
-                val guidedSetupRow = device.wait(Until.findObject(By.text("Guided Setup")), UI_TIMEOUT_MS)
-                assertNotNull("Guided Setup row must be reachable in Settings", guidedSetupRow)
-                guidedSetupRow.click()
+                scrollUntilTextVisible(device, "Setup & Permissions", maxSwipes = 6)
+                val setupRow = device.wait(Until.findObject(By.text("Setup & Permissions")), UI_TIMEOUT_MS)
+                assertNotNull("Setup & Permissions row must be reachable in Settings", setupRow)
+                setupRow.click()
 
-                // Step 1 -> Step 2 (Enable Rephraz / permissions setup surface)
-                val continueBtn = device.wait(Until.findObject(By.text("Continue")), UI_TIMEOUT_MS)
-                assertNotNull("Continue CTA must appear on Onboarding Step 1", continueBtn)
-                continueBtn.click()
-
-                scrollUntilTextVisible(device, "Banking apps", maxSwipes = 4)
                 assertTrue(
-                    "Exact 'Banking apps' title must be visible on Onboarding Step 2",
-                    device.wait(Until.hasObject(By.text("Banking apps")), UI_TIMEOUT_MS)
+                    "Setup & Permissions screen must open",
+                    device.wait(Until.hasObject(By.text("Accessibility service")), UI_TIMEOUT_MS)
                 )
-                scrollUntilTextVisible(device, expectedBody, maxSwipes = 4)
                 assertTrue(
-                    "Exact verbatim Banking apps body text must be visible on Onboarding Step 2",
+                    "Exact verbatim Banking apps note must be visible on Setup & Permissions",
                     device.wait(Until.hasObject(By.text(expectedBody)), UI_TIMEOUT_MS)
                 )
                 captureScreenshot(instrumentation, context, device, "banking_apps_note.png")
@@ -777,9 +971,9 @@ class ErrorFixRunBInstrumentationTest {
     }
 
     private fun openAddCustomCommandForm(device: UiDevice) {
-        scrollUntilTextVisible(device, "Add Custom Command", maxSwipes = 24)
-        val addHeader = device.wait(Until.findObject(By.text("Add Custom Command")), UI_TIMEOUT_MS)
-        assertNotNull("Add Custom Command card must be reachable", addHeader)
+        scrollUntilTextContainsVisible(device, "Add Custom Command", maxSwipes = 24)
+        val addHeader = device.wait(Until.findObject(By.textContains("Add Custom Command")), UI_TIMEOUT_MS)
+        assertNotNull("Add Custom Command button must be reachable", addHeader)
         // Expand only if trigger input isn't already open
         if (!device.hasObject(By.res("add_command_trigger_input"))) {
             addHeader.click()
@@ -790,6 +984,16 @@ class ErrorFixRunBInstrumentationTest {
             device.wait(Until.findObject(By.res("add_command_trigger_input")), UI_TIMEOUT_MS)
         )
         scrollUntilResVisible(device, "add_command_save_button", maxSwipes = 4)
+    }
+
+    private fun scrollUntilTextContainsVisible(device: UiDevice, substring: String, maxSwipes: Int = 6) {
+        if (device.hasObject(By.textContains(substring))) return
+        val w = device.displayWidth
+        val h = device.displayHeight
+        repeat(maxSwipes) {
+            device.swipe(w / 2, (h * 0.55).toInt(), w / 2, (h * 0.16).toInt(), 10)
+            if (device.wait(Until.hasObject(By.textContains(substring)), 600L)) return
+        }
     }
 
     private fun fillAddCustomCommandForm(

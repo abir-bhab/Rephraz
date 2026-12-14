@@ -124,7 +124,7 @@ class TimingBatteryAndBanglaContractTest {
         val commands = listOf(
             "?fix" to AiCommand.FIX,
             "?pro" to AiCommand.FORMAL,
-            "?bn" to AiCommand.BN
+            "?bn" to AiCommand.BANGLA
         )
         val inputs = listOf(
             "short" to "i goes to Dhaka tomorrow at 9am with Dr. Rahman",
@@ -449,32 +449,31 @@ class TimingBatteryAndBanglaContractTest {
         assertNull(AiCommand.resolveDynamicTranslationCommand("translate:123"))
         assertNull(AiCommand.resolveDynamicTranslationCommand("fix"))
 
-        // 2. Built-in ?bn, ?bl, ?en, ?translate prompts enforce any-source-language & faithfulness
-        assertTrue("?bn must translate from ANY source language, not English-only", AiCommand.BN.instruction.lowercase().contains("any source language"))
-        assertTrue("?bn must specify Bangla script", AiCommand.BN.instruction.lowercase().contains("bangla script"))
-        assertTrue("?bl must preserve names and numbers", AiCommand.BL.instruction.lowercase().contains("names") && AiCommand.BL.instruction.lowercase().contains("numbers"))
+        // 2. Built-in ?bangla (?bn), ?banglish, ?english (?en), ?translate prompts enforce any-source-language & faithfulness
+        assertTrue("?bangla must translate from ANY source language, not English-only", AiCommand.BANGLA.instruction.lowercase().contains("any source language"))
+        assertTrue("?bangla must specify Bangla script", AiCommand.BANGLA.instruction.lowercase().contains("bangla script"))
+        assertTrue("?banglish must preserve names and numbers", AiCommand.BANGLISH.instruction.lowercase().contains("names") && AiCommand.BANGLISH.instruction.lowercase().contains("numbers"))
         assertTrue("?translate must auto-detect source language", AiCommand.TRANSLATE.instruction.lowercase().contains("detect the source language"))
 
-        // 3. Assets & root Rephraz_commands.json are synced, valid, contain ?translate, ?bangla, ?banglish, ?english, ?fix, and exactly 32 entries
+        // 3. Assets Rephraz_commands.json is the single canonical source (no duplicate root file), with 32 entries
         val assetsFile = listOf(
             File("src/main/assets/Rephraz_commands.json"),
             File("app/src/main/assets/Rephraz_commands.json")
         ).first { it.exists() }
-        val rootFile = listOf(
-            File("../Rephraz_commands.json"),
-            File("Rephraz_commands.json")
-        ).first { it.exists() }
-        assertEquals("assets and root Rephraz_commands.json must stay in sync", assetsFile.readText(), rootFile.readText())
+        assertFalse("Duplicate root Rephraz_commands.json must not exist", File("../Rephraz_commands.json").exists())
+        assertFalse("Duplicate root FixPop_commands.json must not exist", File("../FixPop_commands.json").exists())
         val jsonArr = JSONArray(assetsFile.readText())
         assertEquals("Expected exactly 32 seeded commands in Rephraz_commands.json", 32, jsonArr.length())
         val byTrigger = (0 until jsonArr.length()).associate { i ->
             val obj = jsonArr.getJSONObject(i)
             obj.getString("trigger") to obj.getString("prompt")
         }
-        assertEquals(AiCommand.BN.instruction, byTrigger["?bangla"])
-        assertEquals(AiCommand.BL.instruction, byTrigger["?banglish"])
-        assertEquals(AiCommand.EN.instruction, byTrigger["?english"])
+        assertEquals(AiCommand.BANGLA.instruction, byTrigger["?bn"])
+        assertEquals(AiCommand.BANGLISH.instruction, byTrigger["?banglish"])
+        assertEquals(AiCommand.ENGLISH.instruction, byTrigger["?en"])
         assertEquals(AiCommand.TRANSLATE.instruction, byTrigger["?translate"])
+        assertNull("Old full form ?bangla must not be in bundled JSON", byTrigger["?bangla"])
+        assertNull("Old full form ?english must not be in bundled JSON", byTrigger["?english"])
         assertNotNull("?fix must remain intact", byTrigger["?fix"])
 
         // 4. End-to-end wire proof for multilingual translation commands (?translate:es, ?translate:ja, ?translate:ar, ?bn from French)
@@ -509,9 +508,9 @@ class TimingBatteryAndBanglaContractTest {
             assertTrue(userText.contains(input))
         }
 
-        // French -> Bangla via ?bn
+        // French -> Bangla via ?bangla
         server.enqueue(geminiSuccessResponse("নাদিয়ার সাথে বিকেল ৩টায় দেখা হবে।"))
-        val frToBn = client.transform("Rendez-vous avec Nadia à 15h00.", AiCommand.BN)
+        val frToBn = client.transform("Rendez-vous avec Nadia à 15h00.", AiCommand.BANGLA)
         assertTrue(frToBn is AiResult.Success)
         assertEquals("নাদিয়ার সাথে বিকেল ৩টায় দেখা হবে।", (frToBn as AiResult.Success).text)
     }

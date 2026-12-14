@@ -240,10 +240,19 @@ class TriggerEngineTest {
     @Test
     fun aiCommand_fromTriggerResolvesStandardAndSlangCommands() {
         assertEquals(AiCommand.FIX, AiCommand.fromTrigger("?fix"))
-        assertEquals(AiCommand.IMP, AiCommand.fromTrigger("?imp"))
+        assertEquals(AiCommand.IMPROVE, AiCommand.fromTrigger("?improve"))
         assertEquals(AiCommand.FORMAL, AiCommand.fromTrigger("?formal"))
-        assertEquals(AiCommand.SLGN, AiCommand.fromTrigger("?slgn"))
         assertEquals(AiCommand.SLANG, AiCommand.fromTrigger("?slang"))
+        assertEquals(AiCommand.ANSWER, AiCommand.fromTrigger("?ans"))
+        assertEquals(AiCommand.BANGLA, AiCommand.fromTrigger("?bn"))
+        // Item 9: Hidden legacy triggers must NOT resolve
+        assertNull(AiCommand.fromTrigger("?imp"))
+        assertNull(AiCommand.fromTrigger("?slgn"))
+        assertNull(AiCommand.fromTrigger("?hum"))
+        assertNull(AiCommand.fromTrigger("?op"))
+        assertNull(AiCommand.fromTrigger("?bl"))
+        assertNull(AiCommand.fromTrigger("?ft"))
+        assertNull(AiCommand.fromTrigger("?red"))
         assertNull(AiCommand.fromTrigger("?nonexistent_trigger_xyz"))
     }
 

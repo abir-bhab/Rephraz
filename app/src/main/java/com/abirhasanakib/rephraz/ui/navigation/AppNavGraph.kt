@@ -31,6 +31,7 @@ import com.abirhasanakib.rephraz.ui.screen.HomeScreen
 import com.abirhasanakib.rephraz.ui.screen.KeysScreen
 import com.abirhasanakib.rephraz.ui.screen.OnboardingScreen
 import com.abirhasanakib.rephraz.ui.screen.SettingsScreen
+import com.abirhasanakib.rephraz.ui.screen.SetupPermissionsScreen
 import com.abirhasanakib.rephraz.ui.theme.RephrazColors
 import com.abirhasanakib.rephraz.ui.theme.RephrazMotion
 import com.abirhasanakib.rephraz.ui.viewmodel.CommandsViewModel
@@ -43,8 +44,9 @@ import com.abirhasanakib.rephraz.ui.viewmodel.SettingsViewModel
 /**
  * Top-level Calm Dark application shell and navigation graph.
  *
- * Hosts the 4-tab bottom navigation bar (`Home`, `Commands`, `Keys`, `Settings`)
- * and full-screen contextual destinations (`Onboarding`, `History`, `AddSnippet`).
+ * Hosts the 4-tab bottom navigation bar (`Home`, `Commands`, `Keys`, `Settings` — also visible
+ * on `History` with `Home` active) and full-screen contextual destinations
+ * (`Onboarding`, `SetupPermissions`, `AddSnippet`).
  */
 @Composable
 fun AppNavGraph(
@@ -61,8 +63,6 @@ fun AppNavGraph(
         }
     }
 
-    // Activity-scoped shared ViewModels so cross-screen handoffs (e.g. History -> Playground,
-    // Commands -> AddSnippet) work cleanly without fragile URL-encoded text arguments.
     val dashboardViewModel: DashboardViewModel = viewModel(
         factory = singleVmFactory { DashboardViewModel(container) }
     )
@@ -89,7 +89,8 @@ fun AppNavGraph(
 
     val navBackStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = navBackStackEntry?.destination?.route
-    val showBottomBar = currentRoute in NavRoutes.bottomBarRoutes
+    val showBottomBar = currentRoute in NavRoutes.bottomBarRoutes ||
+        currentRoute == NavRoutes.History.route
 
     fun navigateToTab(route: String) {
         if (currentRoute == route) return
@@ -142,6 +143,11 @@ fun AppNavGraph(
                             launchSingleTop = true
                         }
                     },
+                    onNavigateToSetupPermissions = {
+                        navController.navigate(NavRoutes.SetupPermissions.route) {
+                            launchSingleTop = true
+                        }
+                    },
                     onNavigateToOnboardingStep2 = {
                         navController.navigate(NavRoutes.OnboardingStep2.route) {
                             launchSingleTop = true
@@ -150,7 +156,7 @@ fun AppNavGraph(
                 )
             }
 
-            // ── Tab 2: Commands (Commands / Playground / Snippets) ──
+            // ── Tab 2: Commands (Commands / Snippets / Playground) ──
             composable(NavRoutes.Commands.route) {
                 CommandsScreen(
                     viewModel = commandsViewModel,
@@ -171,11 +177,20 @@ fun AppNavGraph(
             composable(NavRoutes.Settings.route) {
                 SettingsScreen(
                     viewModel = settingsViewModel,
-                    onNavigateToOnboarding = {
-                        navController.navigate(NavRoutes.Onboarding.route) {
+                    onNavigateToSetupPermissions = {
+                        navController.navigate(NavRoutes.SetupPermissions.route) {
                             launchSingleTop = true
                         }
                     }
+                )
+            }
+
+            // ── Contextual: Setup & Permissions (Screen 22) ──
+            composable(NavRoutes.SetupPermissions.route) {
+                SetupPermissionsScreen(
+                    viewModel = dashboardViewModel,
+                    onNavigateBack = { navController.popBackStack() },
+                    onNavigateToKeys = { navigateToTab(NavRoutes.Keys.route) }
                 )
             }
 
@@ -186,7 +201,7 @@ fun AppNavGraph(
                 )
                 OnboardingScreen(
                     viewModel = onboardingViewModel,
-                    initialStep = OnboardingViewModel.STEP_API_KEY,
+                    initialStep = OnboardingViewModel.STEP_SEE_IT_WORK,
                     onFinished = {
                         dashboardViewModel.refreshState()
                         navController.navigate(NavRoutes.Home.route) {
@@ -197,14 +212,14 @@ fun AppNavGraph(
                 )
             }
 
-            // ── Contextual: Onboarding Step 2 (Direct from Home Systems Check) ──
+            // ── Contextual: Onboarding Step 2 (Direct from Home Setup Incomplete) ──
             composable(NavRoutes.OnboardingStep2.route) {
                 val onboardingViewModel: OnboardingViewModel = viewModel(
                     factory = singleVmFactory { OnboardingViewModel(container) }
                 )
                 OnboardingScreen(
                     viewModel = onboardingViewModel,
-                    initialStep = OnboardingViewModel.STEP_ENABLE_SERVICE,
+                    initialStep = OnboardingViewModel.STEP_TURN_ON,
                     onFinished = {
                         dashboardViewModel.refreshState()
                         if (!navController.popBackStack()) {

@@ -6,9 +6,11 @@ import android.content.Intent
 import android.os.Bundle
 import android.widget.Toast
 import com.abirhasanakib.rephraz.RephrazApp
+import com.abirhasanakib.rephraz.data.local.DatabaseSeeder
 import com.abirhasanakib.rephraz.data.network.AiCommand
 import com.abirhasanakib.rephraz.data.network.AiResult
 import com.abirhasanakib.rephraz.engine.UserMessages
+import com.abirhasanakib.rephraz.service.CommandRegistry
 import com.abirhasanakib.rephraz.service.TriggerEngine
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -25,26 +27,16 @@ import kotlinx.coroutines.withContext
  * "AI Transform". Users can select text in any app, tap the overflow menu,
  * and choose "AI Transform" to trigger the AI text transformation pipeline.
  *
- * This serves as a reliable fallback when:
- * - The AccessibilityService is disabled or blocked by the OS
- * - The user prefers explicit text selection over inline triggers
- * - The target app doesn't fire accessible text change events
- *
- * Flow:
- * 1. Receives selected text via EXTRA_PROCESS_TEXT
- * 2. Checks if EXTRA_PROCESS_TEXT_READONLY is true (can't replace)
- * 3. Sends the text to AiProviderClient with the trailing command or default `<prefix>fix`
- * 4. Returns the transformed text via setResult() with EXTRA_PROCESS_TEXT
- * 5. The calling app receives the replacement text automatically
- *
- * The activity uses a translucent theme and shows only a Toast to indicate
- * processing, keeping the UX completely non-intrusive.
+ * Wired to the exact same Room-backed [CommandRegistry] as [com.abirhasanakib.rephraz.service.TextReplaceService]
+ * so visible commands, custom commands, and visible short aliases work identically and
+ * deleted built-ins never resurrect.
  */
 class ProcessTextActivity : Activity() {
 
     internal data class ResolvedProcessCommand(
         val trigger: String,
-        val instruction: String
+        val instruction: String,
+        val matchedTrigger: String = trigger
     )
 
     private var processingScope: CoroutineScope? = null
@@ -80,38 +72,50 @@ class ProcessTextActivity : Activity() {
         // Check if the text is read-only (non-editable field)
         val isReadOnly = intent.getBooleanExtra(Intent.EXTRA_PROCESS_TEXT_READONLY, false)
         val activePrefix = container.modelPreferences.getTriggerPrefix()
-
-        // Determine the AI command from the text itself or default to <prefix>fix
         val trimmedSelected = TriggerEngine.normalizeInput(selectedText)
-        val detectedCommand = resolveTrailingCommand(trimmedSelected, activePrefix)
-        val payloadText = if (detectedCommand != null) {
-            TriggerEngine.extractPayload(trimmedSelected, detectedCommand.trigger)
-        } else {
-            trimmedSelected
-        }
 
-        if (payloadText.isBlank()) {
-            val emptyMessage = detectedCommand?.let { UserMessages.emptyTriggerPayload(it.trigger) }
-                ?: "No text to transform"
-            Toast.makeText(this, emptyMessage, Toast.LENGTH_SHORT).show()
-            setResult(RESULT_CANCELED)
-            finish()
-            return
-        }
-
-        Toast.makeText(this, "Transforming text…", Toast.LENGTH_SHORT).show()
-
-        val effectiveCommand = detectedCommand ?: ResolvedProcessCommand(
-            trigger = "${activePrefix}fix",
-            instruction = AiCommand.FIX.instruction
-        )
-
-        // Launch the AI transformation
+        // Launch the AI transformation using the exact same Room-backed registry as TextReplaceService
         val scope = CoroutineScope(Dispatchers.Main + Job())
         processingScope = scope
 
         scope.launch {
             try {
+                val registry = withContext(Dispatchers.IO) {
+                    DatabaseSeeder.seedCommandsIfNeeded(
+                        context = applicationContext,
+                        snippetDao = container.database.snippetDao(),
+                        activePrefix = activePrefix,
+                        onTriggerRenamesApplied = { renames ->
+                            container.engineStateRepository.rekeyCommandTriggers(renames)
+                            container.modelPreferences.rekeyCommandOverrides(renames)
+                        }
+                    )
+                    val snippets = container.snippetRepository.getAllSnippets()
+                    CommandRegistry.fromDatabaseSnippets(snippets, activePrefix)
+                }
+
+                val detectedCommand = resolveTrailingCommand(trimmedSelected, registry)
+                val payloadText = if (detectedCommand != null) {
+                    TriggerEngine.extractPayload(trimmedSelected, detectedCommand.matchedTrigger)
+                } else {
+                    trimmedSelected
+                }
+
+                if (payloadText.isBlank()) {
+                    val emptyMessage = detectedCommand?.let { UserMessages.emptyTriggerPayload(it.matchedTrigger) }
+                        ?: "No text to transform"
+                    Toast.makeText(this@ProcessTextActivity, emptyMessage, Toast.LENGTH_SHORT).show()
+                    setResult(RESULT_CANCELED)
+                    return@launch
+                }
+
+                Toast.makeText(this@ProcessTextActivity, "Transforming text…", Toast.LENGTH_SHORT).show()
+
+                val effectiveCommand = detectedCommand ?: ResolvedProcessCommand(
+                    trigger = "${activePrefix}fix",
+                    instruction = AiCommand.FIX.instruction
+                )
+
                 val result = container.aiProviderClient.transform(
                     text = payloadText,
                     instruction = effectiveCommand.instruction,
@@ -241,37 +245,51 @@ class ProcessTextActivity : Activity() {
 
     companion object {
         /**
-         * Detect if the selected text ends with a known AI command trigger or dynamic
-         * `<activePrefix>translate:<lang>` trigger using the active [activePrefix],
-         * matching both spaced (`"Some text ?formal"`) and no-space (`"Some text?formal"`)
-         * forms via [TriggerEngine.matchSuffixTrigger].
+         * Detect if [text] ends with an AI command trigger (including any visible short alias
+         * or dynamic `<activePrefix>translate:<lang>`) registered in [registry].
+         * Returns the canonical trigger for History/counts/model pins alongside [matchedTrigger]
+         * for stripping the suffix from [text].
+         */
+        internal fun resolveTrailingCommand(
+            text: String,
+            registry: CommandRegistry
+        ): ResolvedProcessCommand? {
+            val clean = TriggerEngine.normalizeInput(text)
+            if (clean.isEmpty()) return null
+            val prefix = registry.activePrefix
+            val matched = TriggerEngine.matchSuffixTrigger(clean, registry.sortedTriggers, prefix)
+                ?: return null
+            if (TriggerEngine.isLocalTrigger(matched, prefix)) return null
+            if (registry.getStaticSnippet(matched) != null) return null
+
+            val canonical = registry.canonicalTrigger(matched)
+            val instruction = registry.getInstruction(matched)
+            return ResolvedProcessCommand(
+                trigger = canonical,
+                instruction = instruction,
+                matchedTrigger = matched
+            )
+        }
+
+        /**
+         * Pure-JVM helper backed by the default visible [AiCommand] catalog (one trigger per command,
+         * no aliases or hidden triggers).
          */
         internal fun resolveTrailingCommand(
             text: String,
             activePrefix: String
         ): ResolvedProcessCommand? {
-            val clean = TriggerEngine.normalizeInput(text)
-            if (clean.isEmpty()) return null
             val prefix = activePrefix.trim().lowercase().ifEmpty { TriggerEngine.DEFAULT_PREFIX }
-            val sortedTriggers = TriggerEngine.sortTriggers(
-                AiCommand.entries.flatMap { TriggerEngine.prefixedForms(it.trigger, prefix) }
-            )
-            val matched = TriggerEngine.matchSuffixTrigger(clean, sortedTriggers, prefix) ?: return null
-            val bare = TriggerEngine.stripPrefix(matched, prefix)
-            if (bare.isEmpty()) return null
-
-            AiCommand.resolveDynamicTranslationCommand(bare, prefix)?.let { dynamicCmd ->
-                return ResolvedProcessCommand(
-                    trigger = matched,
-                    instruction = TriggerEngine.sanitizePrompt(dynamicCmd.instruction)
+            val builder = CommandRegistry.Builder(prefix)
+            for (cmd in AiCommand.entries) {
+                builder.register(
+                    rawTrigger = cmd.trigger,
+                    bodyOrInstruction = cmd.instruction,
+                    isAi = true,
+                    isBuiltInAi = true
                 )
             }
-
-            val command = AiCommand.fromTrigger(bare) ?: return null
-            return ResolvedProcessCommand(
-                trigger = matched,
-                instruction = TriggerEngine.sanitizePrompt(command.instruction)
-            )
+            return resolveTrailingCommand(text, builder.build())
         }
     }
 }

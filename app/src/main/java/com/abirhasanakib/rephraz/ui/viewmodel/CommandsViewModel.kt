@@ -1,6 +1,7 @@
 // app/src/main/java/com/abirhasanakib/rephraz/ui/viewmodel/CommandsViewModel.kt
 package com.abirhasanakib.rephraz.ui.viewmodel
 
+import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.abirhasanakib.rephraz.data.local.CommandsTransferCodec
@@ -17,6 +18,8 @@ import com.abirhasanakib.rephraz.service.TextReplaceService
 import com.abirhasanakib.rephraz.service.TriggerEngine
 import com.abirhasanakib.rephraz.service.TriggerSimilarityChecker
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -28,36 +31,32 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
- * Top-level segments inside the Commands tab.
+ * Top-level segments inside the Commands tab (exact order from Screens 06-15).
  */
 enum class CommandsSegment(val label: String) {
     COMMANDS("Commands"),
-    PLAYGROUND("Playground"),
-    SNIPPETS("Snippets")
+    SNIPPETS("Snippets"),
+    PLAYGROUND("Playground")
 }
 
 /**
- * Static descriptor for the 4 core built-in commands shown at the top of the Commands tab.
+ * Static descriptor for non-editable engine built-in commands shown at the top of Commands.
  */
 data class BuiltInCommandInfo(
     val trigger: String,
     val description: String,
-    val isTestableInPlayground: Boolean
+    val isTestableInPlayground: Boolean = false
 )
 
 /**
- * Unified ViewModel powering Commands, Playground, Snippets, and Add/Edit Snippet.
- *
- * Handles:
- * - Room CRUD for AI commands (`isAi = true`) and offline snippets (`isAi = false`)
- * - Creation/edit/import duplicate & similarity guards (Item 3)
- * - Strict Export/Import JSON (`Rephraz-commands.json`, commands + snippets ONLY, never keys)
- * - Restore Default Commands without overwriting user custom commands or keys
- * - Live Playground execution through the real [AppContainer.aiProviderClient] or local snippet engine
+ * Unified ViewModel powering Commands, Snippets, Playground, and Add/Edit Snippet.
  */
 class CommandsViewModel(private val container: AppContainer) : ViewModel() {
 
     companion object {
+        private const val KEY_HAS_CREATED_SNIPPET = "has_created_snippet_ever"
+        private const val UNDO_WINDOW_MS = 5_000L
+
         const val DEFAULT_PLAYGROUND_SAMPLE = "i has a meeting tommorow"
         val SNIPPET_CATEGORIES = listOf("All", "Personal", "Work", "Study", "Business")
         val SNIPPET_ASSIGNABLE_CATEGORIES = listOf("Personal", "Work", "Study", "Business")
@@ -65,18 +64,37 @@ class CommandsViewModel(private val container: AppContainer) : ViewModel() {
         fun builtInCommandsFor(prefix: String): List<BuiltInCommandInfo> {
             val p = ModelPreferences.sanitizeTriggerPrefix(prefix) ?: ModelPreferences.DEFAULT_TRIGGER_PREFIX
             return listOf(
-                BuiltInCommandInfo("${p}fix", "Fix grammar, spelling, and clarity", isTestableInPlayground = true),
-                BuiltInCommandInfo("${p}cut", "Cut field text to clipboard", isTestableInPlayground = false),
-                BuiltInCommandInfo("${p}undo", "Revert the last text replacement", isTestableInPlayground = false),
-                BuiltInCommandInfo("${p}redo", "Reapply the undone replacement", isTestableInPlayground = false)
+                BuiltInCommandInfo("${p}copy", "Copy text to clipboard", isTestableInPlayground = false),
+                BuiltInCommandInfo("${p}cut", "Cut text to clipboard", isTestableInPlayground = false),
+                BuiltInCommandInfo("${p}paste", "Insert clipboard text", isTestableInPlayground = false),
+                BuiltInCommandInfo("${p}replace", "Replace old>new in text", isTestableInPlayground = false),
+                BuiltInCommandInfo("${p}undo", "Revert the last replacement", isTestableInPlayground = false),
+                BuiltInCommandInfo("${p}redo", "Reapply the last undone fix", isTestableInPlayground = false),
+                BuiltInCommandInfo("${p}translate:xx", "Translate to language code", isTestableInPlayground = true)
             )
         }
 
         val CORE_BUILT_IN_COMMANDS = builtInCommandsFor(ModelPreferences.DEFAULT_TRIGGER_PREFIX)
+
+        fun displayNameForCommand(command: SnippetEntity, activePrefix: String): String {
+            val cleanedLabel = command.label.trim()
+            if (cleanedLabel.isNotEmpty()) return cleanedLabel
+            val bare = stripPrefix(command.trigger, activePrefix).lowercase()
+            return bare.replaceFirstChar { if (it.isLowerCase()) it.titlecase() else it.toString() }
+        }
+
+        private fun stripPrefix(raw: String, activePrefix: String): String {
+            val trimmed = raw.trim()
+            return when {
+                trimmed.startsWith(activePrefix) -> trimmed.substring(activePrefix.length)
+                else -> trimmed.dropWhile { !it.isLetterOrDigit() }
+            }
+        }
     }
 
     data class CommandFormState(
         val trigger: String = "",
+        val name: String = "",
         val body: String = "",
         val editingId: Long? = null,
         val editingOriginalTrigger: String? = null,
@@ -104,6 +122,12 @@ class CommandsViewModel(private val container: AppContainer) : ViewModel() {
         val isEditing: Boolean get() = editingId != null
     }
 
+    data class DeletedItemUndo(
+        val entity: SnippetEntity,
+        val message: String,
+        val forAiCommands: Boolean
+    )
+
     data class ImportSummaryState(
         val addedCount: Int,
         val skippedDuplicates: List<String>,
@@ -121,10 +145,35 @@ class CommandsViewModel(private val container: AppContainer) : ViewModel() {
     )
 
     private val repository = container.snippetRepository
+    private val uiPrefs = runCatching {
+        container.appContext.getSharedPreferences(OnboardingViewModel.UI_PREFS_NAME, Context.MODE_PRIVATE)
+    }.getOrNull()
 
-    // ── Active Trigger Symbol (Item 10) ──
+    // ── Active Trigger Symbol ──
 
     val triggerPrefix: StateFlow<String> = container.modelPreferences.triggerPrefixFlow
+
+    // ── Usage Counts ──
+
+    val commandUsageCounts: StateFlow<Map<String, Int>> = container.engineStateRepository.state
+        .map { it.commandUsageCounts }
+        .stateIn(
+            viewModelScope,
+            SharingStarted.WhileSubscribed(5_000),
+            container.engineStateRepository.state.value.commandUsageCounts
+        )
+
+    fun usageCountFor(trigger: String, counts: Map<String, Int>): Int {
+        val norm = trigger.trim().lowercase()
+        if (norm.isEmpty()) return 0
+        counts[norm]?.let { if (it > 0) return it }
+        val bare = norm.dropWhile { !it.isLetterOrDigit() }
+        if (bare.isNotEmpty()) {
+            counts["?$bare"]?.let { if (it > 0) return it }
+            counts["${triggerPrefix.value.lowercase()}$bare"]?.let { if (it > 0) return it }
+        }
+        return 0
+    }
 
     // ── Segment ──
 
@@ -176,30 +225,37 @@ class CommandsViewModel(private val container: AppContainer) : ViewModel() {
         builtInCommandsFor(container.modelPreferences.getTriggerPrefix())
     )
 
+    // Includes ?fix and all other AI commands in Room DB; searches trigger, name, and prompt body
     val filteredAiCommands: StateFlow<List<SnippetEntity>> = combine(
         allItems,
         _searchQuery,
         triggerPrefix
     ) { items, query, prefix ->
         val q = query.trim()
-        val fixTrigger = "${prefix}fix"
         items.filter { item ->
-            item.isAi &&
-                !item.trigger.equals(fixTrigger, ignoreCase = true) &&
-                !item.trigger.equals("?fix", ignoreCase = true) &&
-                (q.isEmpty() ||
-                    item.trigger.contains(q, ignoreCase = true) ||
-                    item.label.contains(q, ignoreCase = true) ||
-                    item.body.contains(q, ignoreCase = true))
+            if (!item.isAi) return@filter false
+            if (q.isEmpty()) return@filter true
+            val displayName = displayNameForCommand(item, prefix)
+            item.trigger.contains(q, ignoreCase = true) ||
+                item.label.contains(q, ignoreCase = true) ||
+                displayName.contains(q, ignoreCase = true) ||
+                item.body.contains(q, ignoreCase = true)
         }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val migrationCollisions: StateFlow<List<DatabaseSeeder.TriggerRenameCollision>> =
+        DatabaseSeeder.pendingCollisions
+
+    fun dismissMigrationCollisions() {
+        DatabaseSeeder.dismissCollisions()
+    }
 
     val allAiCommandsForPlayground: StateFlow<List<SnippetEntity>> = combine(
         allItems,
         triggerPrefix
     ) { items, prefix ->
         val fixTrigger = "${prefix}fix"
-        val aiFromDb = items.filter { it.isAi }.sortedBy { it.trigger.lowercase() }
+        val aiFromDb = items.filter { it.isAi }
         if (aiFromDb.any { it.trigger.equals(fixTrigger, ignoreCase = true) }) {
             aiFromDb
         } else {
@@ -231,6 +287,12 @@ class CommandsViewModel(private val container: AppContainer) : ViewModel() {
         }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
+    // Snippets example card disappears forever after first real snippet
+    private val _hasEverCreatedSnippet = MutableStateFlow(
+        runCatching { uiPrefs?.getBoolean(KEY_HAS_CREATED_SNIPPET, false) }.getOrNull() ?: false
+    )
+    val hasEverCreatedSnippet: StateFlow<Boolean> = _hasEverCreatedSnippet.asStateFlow()
+
     // ── Speed Mode (synced with ModelPreferences) ──
 
     val speedMode: StateFlow<SpeedMode> = container.modelPreferences.speedModeFlow
@@ -240,7 +302,34 @@ class CommandsViewModel(private val container: AppContainer) : ViewModel() {
         container.engineStateRepository.refresh()
     }
 
-    // ── Custom Command Form (Add collapsible card + Edit dialog) ──
+    // ── Delete Undo Bar (Screen 27 & Snippets) ──
+
+    private val _pendingUndo = MutableStateFlow<DeletedItemUndo?>(null)
+    val pendingUndo: StateFlow<DeletedItemUndo?> = _pendingUndo.asStateFlow()
+    private var undoTimerJob: Job? = null
+
+    /**
+     * Restore the deleted command/snippet to its EXACT original list position by re-inserting
+     * with its original [SnippetEntity.id] and [SnippetEntity.createdAt] intact (Item 7).
+     */
+    fun undoLastDelete() {
+        val pending = _pendingUndo.value ?: return
+        undoTimerJob?.cancel()
+        _pendingUndo.value = null
+        viewModelScope.launch {
+            runCatching {
+                repository.insert(pending.entity)
+                TextReplaceService.instance?.refreshCommands()
+            }
+        }
+    }
+
+    fun dismissUndo() {
+        undoTimerJob?.cancel()
+        _pendingUndo.value = null
+    }
+
+    // ── Custom Command Form (Inline expand + Edit dialog) ──
 
     private val _commandForm = MutableStateFlow(CommandFormState())
     val commandForm: StateFlow<CommandFormState> = _commandForm.asStateFlow()
@@ -255,8 +344,10 @@ class CommandsViewModel(private val container: AppContainer) : ViewModel() {
     }
 
     fun openEditCommand(command: SnippetEntity) {
+        val activePrefix = container.modelPreferences.getTriggerPrefix()
         _commandForm.value = CommandFormState(
             trigger = command.trigger,
+            name = displayNameForCommand(command, activePrefix),
             body = command.body,
             editingId = command.id,
             editingOriginalTrigger = command.trigger,
@@ -295,7 +386,7 @@ class CommandsViewModel(private val container: AppContainer) : ViewModel() {
             roomItems = roomItems,
             excludeId = editingId,
             excludeOriginalTrigger = editingOriginalTrigger,
-            includeBuiltInPresets = true
+            includeBuiltInPresets = false
         )
         return when (val check = TriggerSimilarityChecker.check(candidate, activePrefix, existingTriggers)) {
             is TriggerSimilarityChecker.CheckResult.ExactDuplicate -> check.message to null
@@ -319,6 +410,10 @@ class CommandsViewModel(private val container: AppContainer) : ViewModel() {
             triggerError = dupError,
             triggerWarning = warning
         )
+    }
+
+    fun updateCommandName(value: String) {
+        _commandForm.value = _commandForm.value.copy(name = value)
     }
 
     fun updateCommandBody(value: String) {
@@ -350,7 +445,7 @@ class CommandsViewModel(private val container: AppContainer) : ViewModel() {
         viewModelScope.launch {
             try {
                 val allExisting = withContext(Dispatchers.IO) { repository.getAllSnippets() }
-                val (dupError, warning) = evaluateTriggerFlags(
+                val (dupError, _) = evaluateTriggerFlags(
                     rawInput = trigger,
                     activePrefix = activePrefix,
                     roomItems = allExisting,
@@ -366,9 +461,11 @@ class CommandsViewModel(private val container: AppContainer) : ViewModel() {
                     return@launch
                 }
 
-                val label = stripAnyTriggerPrefix(trigger, activePrefix).replaceFirstChar {
+                val fallbackLabel = stripAnyTriggerPrefix(trigger, activePrefix).replaceFirstChar {
                     if (it.isLowerCase()) it.titlecase() else it.toString()
                 }
+                val finalLabel = current.name.trim().ifEmpty { fallbackLabel }
+
                 if (current.isEditing && current.editingId != null) {
                     val existing = allExisting.find { it.id == current.editingId }
                     repository.update(
@@ -376,7 +473,7 @@ class CommandsViewModel(private val container: AppContainer) : ViewModel() {
                             id = current.editingId,
                             trigger = trigger,
                             body = body,
-                            label = existing?.label?.takeIf { it.isNotBlank() } ?: label,
+                            label = finalLabel,
                             isAi = true,
                             createdAt = existing?.createdAt ?: System.currentTimeMillis()
                         )
@@ -389,15 +486,15 @@ class CommandsViewModel(private val container: AppContainer) : ViewModel() {
                         SnippetEntity(
                             trigger = trigger,
                             body = body,
-                            label = label,
+                            label = finalLabel,
                             isAi = true
                         )
                     )
                     TextReplaceService.instance?.refreshCommands()
                     _commandForm.value = CommandFormState()
-                    _toastMessage.value = if (warning != null) "Saved $trigger" else "Saved $trigger"
+                    _toastMessage.value = "Saved $trigger"
                 }
-            } catch (e: Exception) {
+            } catch (_: Exception) {
                 _commandForm.value = _commandForm.value.copy(isSaving = false)
                 _toastMessage.value = "Could not save command"
             }
@@ -405,18 +502,33 @@ class CommandsViewModel(private val container: AppContainer) : ViewModel() {
     }
 
     fun deleteCommand(command: SnippetEntity) {
+        val activePrefix = container.modelPreferences.getTriggerPrefix()
+        val displayName = if (command.isAi) {
+            displayNameForCommand(command, activePrefix)
+        } else {
+            command.trigger
+        }
         viewModelScope.launch {
             try {
                 repository.delete(command)
                 TextReplaceService.instance?.refreshCommands()
-                _toastMessage.value = "Deleted ${command.trigger}"
+                undoTimerJob?.cancel()
+                _pendingUndo.value = DeletedItemUndo(
+                    entity = command,
+                    message = "$displayName deleted",
+                    forAiCommands = command.isAi
+                )
+                undoTimerJob = viewModelScope.launch {
+                    delay(UNDO_WINDOW_MS)
+                    _pendingUndo.value = null
+                }
             } catch (_: Exception) {
                 _toastMessage.value = "Could not delete command"
             }
         }
     }
 
-    // ── Static Snippet Form (Add / Edit Snippet contextual screen) ──
+    // ── Static Snippet Form (Add / Edit Snippet contextual screen 14) ──
 
     private val _snippetForm = MutableStateFlow(SnippetFormState())
     val snippetForm: StateFlow<SnippetFormState> = _snippetForm.asStateFlow()
@@ -506,6 +618,8 @@ class CommandsViewModel(private val container: AppContainer) : ViewModel() {
                     return@launch
                 }
 
+                markSnippetCreatedForever()
+
                 if (current.isEditing && current.editingId != null) {
                     val existing = allExisting.find { it.id == current.editingId }
                     repository.update(
@@ -555,6 +669,13 @@ class CommandsViewModel(private val container: AppContainer) : ViewModel() {
             } catch (_: Exception) {
                 _toastMessage.value = "Could not delete snippet"
             }
+        }
+    }
+
+    private fun markSnippetCreatedForever() {
+        if (!_hasEverCreatedSnippet.value) {
+            _hasEverCreatedSnippet.value = true
+            runCatching { uiPrefs?.edit()?.putBoolean(KEY_HAS_CREATED_SNIPPET, true)?.apply() }
         }
     }
 
@@ -613,7 +734,7 @@ class CommandsViewModel(private val container: AppContainer) : ViewModel() {
                 }
                 is CommandsTransferCodec.ImportOutcome.Invalid -> {
                     _importSummary.value = null
-                    _importError.value = outcome.errorMessage
+                    _importError.value = "This isn't a Rephraz commands file."
                 }
             }
         }
@@ -661,6 +782,13 @@ class CommandsViewModel(private val container: AppContainer) : ViewModel() {
 
     init {
         viewModelScope.launch {
+            allStaticSnippets.collect { staticList ->
+                if (staticList.isNotEmpty()) {
+                    markSnippetCreatedForever()
+                }
+            }
+        }
+        viewModelScope.launch {
             var previousPrefix = container.modelPreferences.getTriggerPrefix()
             triggerPrefix.collect { newPrefix ->
                 if (newPrefix != previousPrefix) {
@@ -678,9 +806,6 @@ class CommandsViewModel(private val container: AppContainer) : ViewModel() {
         }
     }
 
-    /**
-     * Switch to the Playground segment, optionally pre-selecting [trigger] and [inputText].
-     */
     fun openPlayground(trigger: String? = null, inputText: String? = null) {
         _selectedSegment.value = CommandsSegment.PLAYGROUND
         val current = _playgroundState.value
@@ -706,11 +831,6 @@ class CommandsViewModel(private val container: AppContainer) : ViewModel() {
         )
     }
 
-    /**
-     * Execute the selected command against the Playground input text using the real
-     * [AppContainer.aiProviderClient] (or local static snippet expansion for non-AI snippets).
-     * Never exposes elapsed timing / latency metrics.
-     */
     fun runPlaygroundTest() {
         val current = _playgroundState.value
         if (current.isRunning) return
@@ -740,7 +860,6 @@ class CommandsViewModel(private val container: AppContainer) : ViewModel() {
                     repository.findMatchingTrigger(trigger, activePrefix)
                 }
 
-                // Offline static snippet path
                 if (matchedRow != null && !matchedRow.isAi) {
                     val expanded = matchedRow.body
                     _playgroundState.value = _playgroundState.value.copy(
@@ -762,10 +881,11 @@ class CommandsViewModel(private val container: AppContainer) : ViewModel() {
                         ?: CommandRegistry.DEFAULT_FALLBACK_INSTRUCTION
                 }
 
+                val canonicalTrigger = matchedRow?.trigger ?: trigger
                 val aiResult = container.aiProviderClient.transform(
                     text = input,
                     instruction = instruction,
-                    trigger = trigger
+                    trigger = canonicalTrigger
                 )
                 container.engineStateRepository.refresh()
 
@@ -821,7 +941,7 @@ class CommandsViewModel(private val container: AppContainer) : ViewModel() {
         }
     }
 
-    // ── Toast ──
+    // ── Toast Feedback ──
 
     private val _toastMessage = MutableStateFlow<String?>(null)
     val toastMessage: StateFlow<String?> = _toastMessage.asStateFlow()
