@@ -85,11 +85,10 @@ fun PlaygroundPanel(
 
     val selectedCommand = remember(commands, state.selectedTrigger) {
         commands.find {
-            it.trigger.equals(state.selectedTrigger, ignoreCase = true) ||
-                it.alias.orEmpty().equals(state.selectedTrigger, ignoreCase = true)
+            it.trigger.equals(state.selectedTrigger, ignoreCase = true)
         }
     }
-    val selectedDisplayTrigger = selectedCommand?.displayTrigger ?: state.selectedTrigger
+    val selectedDisplayTrigger = selectedCommand?.trigger ?: state.selectedTrigger
 
     Column(
         modifier = Modifier.fillMaxWidth(),
@@ -145,7 +144,7 @@ fun PlaygroundPanel(
                                     DropdownMenuItem(
                                         text = {
                                             Text(
-                                                text = cmd.displayTrigger,
+                                                text = cmd.trigger,
                                                 style = RephrazTextStyles.MonoSm,
                                                 color = if (isSelected) RephrazColors.Mint else RephrazColors.OnSurface
                                             )

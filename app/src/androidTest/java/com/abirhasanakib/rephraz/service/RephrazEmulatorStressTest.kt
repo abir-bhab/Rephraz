@@ -215,22 +215,28 @@ class RephrazEmulatorStressTest {
             setEditorText(scenario, "I am happy?fix ")
             awaitReplacement(scenario, "I am happy.", "Item 2 no-space ?fix")
 
-            // ── 1c. Verify Item 9: removed hidden legacy triggers (?imp, ?slgn) NEVER fire ──
+            // ── 1c. Verify hidden triggers (?imp, ?slgn) AND old full forms (?shorten, ?answer) NEVER fire ──
             setEditorText(scenario, "make this better ?imp ")
             Thread.sleep(350L)
             assertEquals("Hidden trigger ?imp must NOT fire", "make this better ?imp ", getEditorText(scenario))
             setEditorText(scenario, "that is really cool ?slgn ")
             Thread.sleep(350L)
             assertEquals("Hidden trigger ?slgn must NOT fire", "that is really cool ?slgn ", getEditorText(scenario))
-            assertEquals("Hidden triggers ?imp/?slgn must not call API", 1, mockWebServer.requestCount)
+            setEditorText(scenario, "make this shorter ?shorten ")
+            Thread.sleep(350L)
+            assertEquals("Old full form ?shorten must NOT fire", "make this shorter ?shorten ", getEditorText(scenario))
+            setEditorText(scenario, "what is two plus two ?answer ")
+            Thread.sleep(350L)
+            assertEquals("Old full form ?answer must NOT fire", "what is two plus two ?answer ", getEditorText(scenario))
+            assertEquals("Blocked triggers must not call API", 1, mockWebServer.requestCount)
 
-            // ── 2. Cycles 1..5: ?human, ?fix, ?slang, ?improve, ?shorten ──
+            // ── 2. Cycles 1..5: ?human, ?fix, ?slang, ?improve, ?short ──
             val firstBatch = listOf(
                 Triple("hello wrld ?human", " ", "Hey there world!"),
                 Triple("i goes to store ?fix", " ", "I go to the store."),
                 Triple("that is really great ?slang", " ", "yo thats fire ngl"),
                 Triple("make this better ?improve", " ", "Please elevate this phrasing."),
-                Triple("this is a very long sentence with filler ?shorten", " ", "Concise sentence.")
+                Triple("this is a very long sentence with filler ?short", " ", "Concise sentence.")
             )
             for ((index, spec) in firstBatch.withIndex()) {
                 val (prefix, delimiter, aiOutput) = spec

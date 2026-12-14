@@ -468,10 +468,12 @@ class TimingBatteryAndBanglaContractTest {
             val obj = jsonArr.getJSONObject(i)
             obj.getString("trigger") to obj.getString("prompt")
         }
-        assertEquals(AiCommand.BANGLA.instruction, byTrigger["?bangla"])
+        assertEquals(AiCommand.BANGLA.instruction, byTrigger["?bn"])
         assertEquals(AiCommand.BANGLISH.instruction, byTrigger["?banglish"])
-        assertEquals(AiCommand.ENGLISH.instruction, byTrigger["?english"])
+        assertEquals(AiCommand.ENGLISH.instruction, byTrigger["?en"])
         assertEquals(AiCommand.TRANSLATE.instruction, byTrigger["?translate"])
+        assertNull("Old full form ?bangla must not be in bundled JSON", byTrigger["?bangla"])
+        assertNull("Old full form ?english must not be in bundled JSON", byTrigger["?english"])
         assertNotNull("?fix must remain intact", byTrigger["?fix"])
 
         // 4. End-to-end wire proof for multilingual translation commands (?translate:es, ?translate:ja, ?translate:ar, ?bn from French)

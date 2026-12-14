@@ -133,10 +133,9 @@ class TextReplaceFlowStressTest {
         for (i in 0 until arr.length()) {
             val obj = arr.getJSONObject(i)
             val trigger = obj.getString("trigger").trim()
-            val alias = obj.optString("alias", "").trim().takeIf { it.isNotEmpty() }
             val prompt = obj.getString("prompt").trim()
             val isAi = obj.optString("type", "AI").equals("AI", ignoreCase = true)
-            builder.register(trigger, prompt, isAi = isAi, isBuiltInAi = isAi, rawAlias = alias)
+            builder.register(trigger, prompt, isAi = isAi, isBuiltInAi = isAi)
         }
         return builder.build()
     }
@@ -165,9 +164,9 @@ class TextReplaceFlowStressTest {
         val port = FakeTextFieldPort()
         val triggers = listOf(
             "?fix", "?human", "?slang", "?improve", "?ans",
-            "?formal", "?casual", "?shorten", "?short", "?rewrite",
-            "?opt", "?optimize", "?cmt", "?frnd", "?friendly",
-            "?expand", "?simple", "?en", "?bn", "?explain",
+            "?formal", "?casual", "?short", "?rewrite", "?reply",
+            "?opt", "?cmt", "?frnd", "?grammar", "?summary",
+            "?expand", "?simple", "?en", "?bn", "?idea",
             "?why", "?fact", "?key", "?play", "?fix"
         )
 
@@ -502,10 +501,12 @@ class TextReplaceFlowStressTest {
         assertTrue("?slang must be in JSON", "?slang" in testedTriggers)
         assertTrue("?human must be in JSON", "?human" in testedTriggers)
         assertTrue("?fix must be in JSON", "?fix" in testedTriggers)
-        assertTrue("?bangla must be in JSON", "?bangla" in testedTriggers)
+        assertTrue("?bn must be in JSON", "?bn" in testedTriggers)
         assertTrue("?banglish must be in JSON", "?banglish" in testedTriggers)
-        assertTrue("?english must be in JSON", "?english" in testedTriggers)
+        assertTrue("?en must be in JSON", "?en" in testedTriggers)
         assertTrue("?translate must be in JSON", "?translate" in testedTriggers)
+        assertFalse("Old full form ?bangla must not be in bundled JSON", "?bangla" in testedTriggers)
+        assertFalse("Old full form ?english must not be in bundled JSON", "?english" in testedTriggers)
         assertFalse("Legacy abbreviated ?imp must not be in new bundled JSON", "?imp" in testedTriggers)
         assertFalse("Legacy abbreviated ?slgn must not be in new bundled JSON", "?slgn" in testedTriggers)
         assertEquals(arr.length(), client.callCount.get())
@@ -529,7 +530,7 @@ class TextReplaceFlowStressTest {
         val port = FakeTextFieldPort()
 
         // 1. AI replacement: 40-char sentence -> "Concise sentence."
-        port.type("this is a very long sentence with filler ?shorten ")
+        port.type("this is a very long sentence with filler ?short ")
         assertTrue(coordinator.onTextCandidates(listOf(port.text), port))
         advanceUntilIdle()
         assertEquals("Concise sentence.", port.text)

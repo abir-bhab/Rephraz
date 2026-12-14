@@ -26,20 +26,15 @@ interface SnippetDao {
     @Query("SELECT * FROM snippets WHERE trigger = :trigger LIMIT 1")
     suspend fun findByTrigger(trigger: String): SnippetEntity?
 
-    @Query("SELECT * FROM snippets WHERE trigger = :trigger OR alias = :trigger LIMIT 1")
-    suspend fun findByTriggerOrAlias(trigger: String): SnippetEntity?
-
     @Query(
         "SELECT * FROM snippets WHERE " +
             "LOWER(trigger) = LOWER(:t1) OR LOWER(trigger) = LOWER(:t2) OR " +
-            "LOWER(trigger) = LOWER(:t3) OR LOWER(trigger) = LOWER(:t4) OR " +
-            "LOWER(alias) = LOWER(:t1) OR LOWER(alias) = LOWER(:t2) OR " +
-            "LOWER(alias) = LOWER(:t3) OR LOWER(alias) = LOWER(:t4) " +
+            "LOWER(trigger) = LOWER(:t3) OR LOWER(trigger) = LOWER(:t4) " +
             "LIMIT 1"
     )
     suspend fun findMatchingTrigger(t1: String, t2: String, t3: String, t4: String): SnippetEntity?
 
-    @Query("SELECT COUNT(*) FROM snippets WHERE trigger = :trigger OR alias = :trigger")
+    @Query("SELECT COUNT(*) FROM snippets WHERE trigger = :trigger")
     suspend fun triggerExists(trigger: String): Boolean
 
     @Query("SELECT COUNT(*) FROM snippets")
@@ -63,16 +58,14 @@ interface SnippetDao {
     @Query(
         "SELECT * FROM snippets WHERE " +
             "trigger LIKE '%' || :query || '%' OR " +
-            "alias LIKE '%' || :query || '%' OR " +
             "label LIKE '%' || :query || '%' " +
             "ORDER BY created_at DESC"
     )
     fun search(query: String): Flow<List<SnippetEntity>>
 
     /**
-     * Atomically migrate all stored triggers AND aliases starting with [oldPrefix] to [newPrefix].
-     * Avoids collisions across both `trigger` and `alias` columns (case-insensitive) and ensures
-     * blank aliases are always stored as NULL.
+     * Atomically migrate all stored triggers starting with [oldPrefix] to [newPrefix].
+     * Avoids collisions across the `trigger` column (case-insensitive).
      *
      * @return number of rows migrated.
      */
@@ -86,39 +79,20 @@ interface SnippetDao {
         if (all.isEmpty()) return 0
 
         val occupiedTriggers = all.map { it.trigger.trim().lowercase() }.toMutableSet()
-        val occupiedAliases = all.mapNotNull { SnippetEntity.sanitizeAlias(it.alias)?.lowercase() }.toMutableSet()
         var migrated = 0
 
         for (entity in all) {
             val currentTrigger = entity.trigger.trim()
-            var nextTrigger = currentTrigger
             if (currentTrigger.startsWith(cleanOld) && currentTrigger.length > cleanOld.length) {
                 val suffix = currentTrigger.substring(cleanOld.length)
                 val candidate = "$cleanNew$suffix"
                 val candidateKey = candidate.lowercase()
-                if (candidateKey !in occupiedTriggers && candidateKey !in occupiedAliases) {
+                if (candidateKey !in occupiedTriggers) {
                     occupiedTriggers.remove(currentTrigger.lowercase())
                     occupiedTriggers.add(candidateKey)
-                    nextTrigger = candidate
+                    update(entity.copy(trigger = candidate))
+                    migrated++
                 }
-            }
-
-            val currentAlias = SnippetEntity.sanitizeAlias(entity.alias)
-            var nextAlias = currentAlias
-            if (currentAlias != null && currentAlias.startsWith(cleanOld) && currentAlias.length > cleanOld.length) {
-                val suffix = currentAlias.substring(cleanOld.length)
-                val candidate = "$cleanNew$suffix"
-                val candidateKey = candidate.lowercase()
-                if (candidateKey !in occupiedAliases && candidateKey !in occupiedTriggers) {
-                    occupiedAliases.remove(currentAlias.lowercase())
-                    occupiedAliases.add(candidateKey)
-                    nextAlias = candidate
-                }
-            }
-
-            if (nextTrigger != entity.trigger || nextAlias != entity.alias) {
-                update(entity.copy(trigger = nextTrigger, alias = nextAlias))
-                migrated++
             }
         }
         return migrated

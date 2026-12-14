@@ -84,7 +84,11 @@ class ProcessTextActivity : Activity() {
                     DatabaseSeeder.seedCommandsIfNeeded(
                         context = applicationContext,
                         snippetDao = container.database.snippetDao(),
-                        activePrefix = activePrefix
+                        activePrefix = activePrefix,
+                        onTriggerRenamesApplied = { renames ->
+                            container.engineStateRepository.rekeyCommandTriggers(renames)
+                            container.modelPreferences.rekeyCommandOverrides(renames)
+                        }
                     )
                     val snippets = container.snippetRepository.getAllSnippets()
                     CommandRegistry.fromDatabaseSnippets(snippets, activePrefix)
@@ -268,8 +272,8 @@ class ProcessTextActivity : Activity() {
         }
 
         /**
-         * Pure-JVM helper backed by the default visible [AiCommand] catalog and its 12 visible
-         * short aliases (no hidden triggers).
+         * Pure-JVM helper backed by the default visible [AiCommand] catalog (one trigger per command,
+         * no aliases or hidden triggers).
          */
         internal fun resolveTrailingCommand(
             text: String,
@@ -282,8 +286,7 @@ class ProcessTextActivity : Activity() {
                     rawTrigger = cmd.trigger,
                     bodyOrInstruction = cmd.instruction,
                     isAi = true,
-                    isBuiltInAi = true,
-                    rawAlias = cmd.alias
+                    isBuiltInAi = true
                 )
             }
             return resolveTrailingCommand(text, builder.build())

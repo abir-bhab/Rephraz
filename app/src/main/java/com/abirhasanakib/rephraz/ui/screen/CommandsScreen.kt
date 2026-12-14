@@ -366,6 +366,7 @@ private fun CommandsTabContent(
     val commandForm by viewModel.commandForm.collectAsStateWithLifecycle()
     val importError by viewModel.importError.collectAsStateWithLifecycle()
     val importSummary by viewModel.importSummary.collectAsStateWithLifecycle()
+    val migrationCollisions by viewModel.migrationCollisions.collectAsStateWithLifecycle()
     val pendingUndo by viewModel.pendingUndo.collectAsStateWithLifecycle()
 
     var expandedRowIds by rememberSaveable { mutableStateOf<List<Long>>(emptyList()) }
@@ -393,13 +394,53 @@ private fun CommandsTabContent(
                 .padding(bottom = RephrazSpacing.GutterMd),
             verticalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterMd)
         ) {
-            // 1. Slim Search Field (Item 22) + Calm Inline Import Error
+            // 1. Slim Search Field (Item 22) + Calm Inline Import Error / Collision Warning
             Column(verticalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterSm)) {
                 RephrazSearchField(
                     value = searchQuery,
                     onValueChange = viewModel::updateSearchQuery,
                     placeholder = "Search commands"
                 )
+
+                AnimatedVisibility(
+                    visible = migrationCollisions.isNotEmpty(),
+                    enter = fadeIn(tween(RephrazMotion.SurfaceEnterMs)) + expandVertically(tween(RephrazMotion.SurfaceEnterMs)),
+                    exit = fadeOut(tween(RephrazMotion.SurfaceExitMs)) + shrinkVertically(tween(RephrazMotion.SurfaceExitMs))
+                ) {
+                    val summaryText = migrationCollisions.joinToString("; ") { it.formatSummary() }
+                    Surface(
+                        onClick = viewModel::dismissMigrationCollisions,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(RephrazRadius.Card),
+                        color = RephrazColors.SurfaceCard,
+                        border = BorderStroke(1.dp, RephrazColors.Warning.copy(alpha = 0.5f)),
+                        shadowElevation = 0.dp,
+                        tonalElevation = 0.dp
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = RephrazSpacing.GutterLg, vertical = 10.dp),
+                            verticalAlignment = Alignment.Top,
+                            horizontalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterSm)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.WarningAmber,
+                                contentDescription = "Migration collision",
+                                tint = RephrazColors.Warning,
+                                modifier = Modifier
+                                    .padding(top = 1.dp)
+                                    .size(18.dp)
+                            )
+                            Text(
+                                text = "Some triggers kept to protect your custom commands: $summaryText",
+                                style = RephrazTextStyles.BodySm,
+                                color = RephrazColors.Warning,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+                }
 
                 AnimatedVisibility(
                     visible = importError != null,
@@ -717,7 +758,7 @@ private fun AiCommandRow(
                     tonalElevation = 0.dp
                 ) {
                     Text(
-                        text = command.displayTrigger,
+                        text = command.trigger,
                         style = RephrazTextStyles.MonoSm,
                         color = RephrazColors.OnMintContainer,
                         maxLines = 1,

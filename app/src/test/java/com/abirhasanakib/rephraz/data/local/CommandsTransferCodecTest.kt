@@ -46,12 +46,10 @@ class CommandsTransferCodecTest {
         val decoded = (parsed as CommandsTransferCodec.ParseResult.Valid).commands
         assertEquals(2, decoded.size)
         assertEquals("?exec", decoded[0].trigger)
-        assertEquals(null, decoded[0].alias)
         assertEquals("Rewrite as an executive summary.", decoded[0].body)
         assertEquals("Executive", decoded[0].label)
         assertTrue(decoded[0].isAi)
         assertEquals("?sig", decoded[1].trigger)
-        assertEquals(null, decoded[1].alias)
         assertEquals("Best regards,\nAkib", decoded[1].body)
         assertEquals("Signature", decoded[1].label)
         assertFalse(decoded[1].isAi)

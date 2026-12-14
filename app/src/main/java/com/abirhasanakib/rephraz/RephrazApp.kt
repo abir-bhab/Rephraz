@@ -30,7 +30,14 @@ class RephrazApp : Application() {
         // Ensure database is seeded/repaired once on startup, then refresh the active service if bound.
         appScope.launch {
             try {
-                DatabaseSeeder.seedCommandsIfNeeded(this@RephrazApp, container.database.snippetDao())
+                DatabaseSeeder.seedCommandsIfNeeded(
+                    context = this@RephrazApp,
+                    snippetDao = container.database.snippetDao(),
+                    onTriggerRenamesApplied = { renames ->
+                        container.engineStateRepository.rekeyCommandTriggers(renames)
+                        container.modelPreferences.rekeyCommandOverrides(renames)
+                    }
+                )
                 TextReplaceService.instance?.refreshCommands()
             } catch (e: Exception) {
                 Log.e("RephrazApp", "Failed to seed database on app startup", e)

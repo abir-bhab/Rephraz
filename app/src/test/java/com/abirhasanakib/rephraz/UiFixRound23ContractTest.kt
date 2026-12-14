@@ -83,7 +83,7 @@ class UiFixRound23ContractTest {
     }
 
     @Test
-    fun item8_item9_bundledCommandsHaveExact32Commands12VisibleAliasesAndZeroHiddenTriggers() {
+    fun item8_item9_bundledCommandsHaveExact32SingleTriggersJsonNamesWinAndZeroHiddenOrFullFormTriggers() {
         // Single canonical JSON only — duplicate root JSON must not exist
         assertFalse(File("../Rephraz_commands.json").exists())
         assertFalse(File("../FixPop_commands.json").exists())
@@ -93,66 +93,72 @@ class UiFixRound23ContractTest {
         val snippets = DatabaseSeeder.parseSeedCommandsJson(loadAssetsJson(), activePrefix = "?", baseCreatedAtMs = 10_000L)
         assertEquals(32, snippets.size)
 
-        val expectedAliases = mapOf(
-            "?answer" to ("?ans" to "Answer"),
-            "?comment" to ("?cmt" to "Comment"),
-            "?optimize" to ("?opt" to "Optimize"),
-            "?friendly" to ("?frnd" to "Friendly"),
-            "?english" to ("?en" to "English"),
-            "?bangla" to ("?bn" to "Bangla"),
-            "?shorten" to ("?short" to "Shorten"),
-            "?brainstorm" to ("?idea" to "Brainstorm"),
-            "?explain" to ("?why" to "Explain"),
-            "?factcheck" to ("?fact" to "Fact Check"),
-            "?keypoints" to ("?key" to "Key Points"),
-            "?playful" to ("?play" to "Playful")
+        // Exact 12 short triggers with JSON names winning
+        val expectedShorts = mapOf(
+            "?ans" to "Answer",
+            "?short" to "Shorten",
+            "?frnd" to "Make Friendly",
+            "?en" to "To English",
+            "?bn" to "To Bangla",
+            "?why" to "Explain",
+            "?fact" to "Fact Check",
+            "?key" to "Key Points",
+            "?idea" to "Brainstorm",
+            "?cmt" to "Comment",
+            "?play" to "Playful",
+            "?opt" to "Optimize"
         )
-
-        val actualAliased = snippets.filter { it.alias != null }
-        assertEquals("Exactly 12 commands must have a short alias", 12, actualAliased.size)
-        for ((canonical, pair) in expectedAliases) {
-            val (expectedAlias, expectedLabel) = pair
-            val row = snippets.find { it.trigger == canonical }
-            assertNotNull("Missing canonical command $canonical", row)
-            assertEquals("Alias mismatch for $canonical", expectedAlias, row!!.alias)
-            assertEquals("Display trigger chip must show short alias for $canonical", expectedAlias, row.displayTrigger)
-            assertEquals("Full name mismatch for $canonical", expectedLabel, row.label)
+        for ((shortTrigger, expectedName) in expectedShorts) {
+            val row = snippets.find { it.trigger == shortTrigger }
+            assertNotNull("Missing short command $shortTrigger", row)
+            assertEquals("JSON name must win for $shortTrigger", expectedName, row!!.label)
+            assertEquals(expectedName, CommandsViewModel.displayNameForCommand(row, "?"))
         }
 
-        // Commands without short form keep full trigger chip and NULL alias (never blank string)
-        val nonAliased = snippets.filter { it.alias == null }
-        assertEquals(20, nonAliased.size)
-        nonAliased.forEach { row ->
-            assertNull(row.alias)
-            assertEquals(row.trigger, row.displayTrigger)
-        }
+        // Verify key JSON names win over legacy displayName overrides (?fix -> Fix, ?grammar -> Fix Grammar, ?simple -> Make Simple)
+        assertEquals("Fix", CommandsViewModel.displayNameForCommand(snippets.first { it.trigger == "?fix" }, "?"))
+        assertEquals("Fix Grammar", CommandsViewModel.displayNameForCommand(snippets.first { it.trigger == "?grammar" }, "?"))
+        assertEquals("Make Simple", CommandsViewModel.displayNameForCommand(snippets.first { it.trigger == "?simple" }, "?"))
+        assertEquals("Make Formal", CommandsViewModel.displayNameForCommand(snippets.first { it.trigger == "?formal" }, "?"))
+        assertEquals("Improve Writing", CommandsViewModel.displayNameForCommand(snippets.first { it.trigger == "?improve" }, "?"))
 
         // Build production registry from Room rows — cmds count equals exact visible count (32 AI / 0 static)
         val registry = CommandRegistry.fromDatabaseSnippets(snippets, activePrefix = "?")
         assertEquals(32, registry.aiTriggerCount)
         assertEquals(0, registry.staticTriggerCount)
 
-        // Both short alias AND full trigger fire and resolve to canonical trigger
-        for ((canonical, pair) in expectedAliases) {
-            val alias = pair.first
-            val shortMatch = registry.matchBestCandidate(listOf("hello world $alias "))
-            val fullMatch = registry.matchBestCandidate(listOf("hello world $canonical "))
-            assertNotNull("Short alias $alias must match", shortMatch)
-            assertNotNull("Full trigger $canonical must match", fullMatch)
-            assertEquals(alias, shortMatch!!.second)
-            assertEquals(canonical, fullMatch!!.second)
-            assertEquals(canonical, registry.canonicalTrigger(shortMatch.second))
-            assertEquals(canonical, registry.canonicalTrigger(fullMatch.second))
-            assertEquals(registry.getInstruction(canonical), registry.getInstruction(alias))
-
-            // ProcessTextActivity wired to same registry resolves alias -> canonical trigger
-            val ptShort = ProcessTextActivity.resolveTrailingCommand("hello world $alias", registry)
-            assertNotNull("ProcessTextActivity must resolve alias $alias", ptShort)
-            assertEquals(canonical, ptShort!!.trigger)
-            assertEquals(alias, ptShort.matchedTrigger)
+        // Short triggers fire everywhere (Registry + ProcessTextActivity)
+        for (shortTrigger in expectedShorts.keys) {
+            val match = registry.matchBestCandidate(listOf("hello world $shortTrigger "))
+            assertNotNull("Short trigger $shortTrigger must match", match)
+            assertEquals(shortTrigger, match!!.second)
+            val pt = ProcessTextActivity.resolveTrailingCommand("hello world $shortTrigger", registry)
+            assertNotNull("ProcessTextActivity must resolve $shortTrigger", pt)
+            assertEquals(shortTrigger, pt!!.trigger)
         }
 
-        // Item 9: ALL hidden legacy triggers MUST NOT fire anywhere
+        // Full forms of the 12 short commands MUST NOT fire anywhere
+        val blockedFullForms = listOf(
+            "?answer", "?shorten", "?friendly", "?english", "?bangla", "?explain",
+            "?factcheck", "?keypoints", "?brainstorm", "?comment", "?playful", "?optimize"
+        )
+        for (fullForm in blockedFullForms) {
+            assertNull("Full form $fullForm must not resolve in AiCommand", AiCommand.fromTrigger(fullForm))
+            assertNull("Full form $fullForm must not match in registry", registry.matchBestCandidate(listOf("hello world $fullForm ")))
+            assertNull("Full form $fullForm must not resolve in ProcessTextActivity", ProcessTextActivity.resolveTrailingCommand("hello world $fullForm", registry))
+        }
+
+        // ?translate AND ?translate:xx must both keep working
+        val translateMatch = registry.matchBestCandidate(listOf("hello world ?translate "))
+        assertNotNull("?translate must match", translateMatch)
+        assertEquals("?translate", translateMatch!!.second)
+        val dynamicMatch = registry.matchBestCandidate(listOf("hello world ?translate:es "))
+        assertNotNull("?translate:es must match", dynamicMatch)
+        assertEquals("?translate:es", dynamicMatch!!.second)
+        assertNotNull(ProcessTextActivity.resolveTrailingCommand("hello world ?translate", registry))
+        assertNotNull(ProcessTextActivity.resolveTrailingCommand("hello world ?translate:ja", registry))
+
+        // ALL hidden legacy triggers MUST NOT fire anywhere
         val deletedHidden = listOf("?imp", "?hum", "?op", "?bl", "?slgn", "?ft", "?red", "?titles", "?tweet", "?outline")
         for (hidden in deletedHidden) {
             assertNull("Hidden trigger $hidden must not resolve in AiCommand", AiCommand.fromTrigger(hidden))
@@ -162,17 +168,17 @@ class UiFixRound23ContractTest {
     }
 
     @Test
-    fun item8_deletedBuiltInNeverResurrectsAndCanonicalTriggerUsedForHistoryCountsAndPins() = runTest {
+    fun item8_deletedBuiltInNeverResurrects_andRekeyPreservesUsageAndPinsWithoutTouchingHistory() = runTest {
         val snippets = DatabaseSeeder.parseSeedCommandsJson(loadAssetsJson(), activePrefix = "?", baseCreatedAtMs = 10_000L)
-        // Delete ?answer (alias ?ans)
-        val remaining = snippets.filterNot { it.trigger == "?answer" }
+        // Delete ?ans
+        val remaining = snippets.filterNot { it.trigger == "?ans" }
         val registry = CommandRegistry.fromDatabaseSnippets(remaining, activePrefix = "?")
         assertEquals(31, registry.aiTriggerCount)
-        assertNull("Deleted ?answer must not fire", registry.matchBestCandidate(listOf("question ?answer ")))
-        assertNull("Deleted ?answer's alias ?ans must not fire", registry.matchBestCandidate(listOf("question ?ans ")))
+        assertNull("Deleted ?ans must not fire", registry.matchBestCandidate(listOf("question ?ans ")))
+        assertNull("Old full form ?answer must not fire", registry.matchBestCandidate(listOf("question ?answer ")))
         assertNull("ProcessTextActivity must not resurrect deleted ?ans", ProcessTextActivity.resolveTrailingCommand("question ?ans", registry))
 
-        // Firing visible alias ?en records canonical ?english in History, usage counts, and model pins
+        // Firing ?en records ?en in History, usage counts, and model pins
         val recordedTriggers = mutableListOf<String>()
         val clientSeenTriggers = mutableListOf<String?>()
         val fakeClient = object : TextTransformClient {
@@ -197,64 +203,77 @@ class UiFixRound23ContractTest {
         assertTrue(coordinator.onTextCandidates(listOf(port.text), port))
         advanceUntilIdle()
         assertEquals("English: bonjour tout le monde", port.text)
-        assertEquals(listOf("?english"), clientSeenTriggers)
-        assertEquals(listOf("?english"), recordedTriggers)
+        assertEquals(listOf("?en"), clientSeenTriggers)
+        assertEquals(listOf("?en"), recordedTriggers)
 
-        // ModelPreferences pin keyed by canonical trigger works even across prefix changes
+        // Re-keying usage counts and model pins preserves counts & pins while leaving History untouched
         val prefs = ModelPreferences.createForTesting()
         prefs.setCommandOverride("?english", CommandModelOverride(explicitModelId = "gemini-2.5-flash"))
-        assertEquals("gemini-2.5-flash", prefs.resolvePlan(KeyManager.Provider.GEMINI, "!english").primaryModelId)
+        val repo = EngineStateRepository.createForTesting(
+            keyManager = KeyManager.createForTesting(),
+            modelPreferences = prefs
+        )
+        repo.recordSuccessfulReplacement("?english", "com.whatsapp", "bonjour", "hello")
+        repo.recordSuccessfulReplacement("?answer", "com.whatsapp", "2+2", "4")
+
+        val renames = mapOf("?english" to "?en", "?answer" to "?ans")
+        repo.rekeyCommandTriggers(renames)
+        prefs.rekeyCommandOverrides(renames)
+
+        assertEquals(1, repo.snapshot().commandUsageCounts["?en"])
+        assertEquals(1, repo.snapshot().commandUsageCounts["?ans"])
+        assertNull(repo.snapshot().commandUsageCounts["?english"])
+        assertNull(repo.snapshot().commandUsageCounts["?answer"])
+        // History entries MUST remain completely untouched
+        assertEquals(listOf("?answer", "?english"), repo.snapshot().historyEntries.map { it.trigger })
+        // Model pin re-keyed from ?english -> ?en
+        assertEquals("gemini-2.5-flash", prefs.resolvePlan(KeyManager.Provider.GEMINI, "?en").primaryModelId)
+        assertNull(prefs.getCommandOverride("?english"))
     }
 
     @Test
-    fun item8_blankAliasSanitizedToNull_andCodecV2RoundTripsAliasesWhileReadingV1() {
-        assertNull(SnippetEntity.sanitizeAlias(null))
-        assertNull(SnippetEntity.sanitizeAlias(""))
-        assertNull(SnippetEntity.sanitizeAlias("   "))
-        assertEquals("?ans", SnippetEntity.sanitizeAlias("  ?ans  "))
-
-        val v2Export = CommandsTransferCodec.exportToJson(
+    fun item8_codecExportsTriggerOnly_ignoresAliasOnImport_andRoomSchemaV3HasNoAlias() {
+        val exported = CommandsTransferCodec.exportToJson(
             listOf(
-                SnippetEntity(trigger = "?answer", alias = "?ans", body = "Answer clearly.", label = "Answer", isAi = true),
-                SnippetEntity(trigger = "?fix", alias = "   ", body = "Fix grammar.", label = "Fix Grammar", isAi = true)
+                SnippetEntity(trigger = "?ans", body = "Answer clearly.", label = "Answer", isAi = true),
+                SnippetEntity(trigger = "?fix", body = "Fix grammar.", label = "Fix", isAi = true)
             )
         )
-        val root = JSONObject(v2Export)
-        assertEquals(2, root.getInt("version"))
+        val root = JSONObject(exported)
         val cmds = root.getJSONArray("commands")
-        assertEquals("?ans", cmds.getJSONObject(0).getString("alias"))
-        assertFalse("Blank alias must not be serialized into JSON", cmds.getJSONObject(1).has("alias"))
+        assertEquals("?ans", cmds.getJSONObject(0).getString("trigger"))
+        assertFalse("Export must never write alias field", cmds.getJSONObject(0).has("alias"))
+        assertFalse("Export must never write alias field", cmds.getJSONObject(1).has("alias"))
 
-        // Prefix adaptation migrates both trigger and alias on import
-        val parsedBang = CommandsTransferCodec.parseImportJson(v2Export, activePrefix = "!") as CommandsTransferCodec.ParseResult.Valid
-        assertEquals("!answer", parsedBang.commands[0].trigger)
-        assertEquals("!ans", parsedBang.commands[0].alias)
-        assertEquals("!fix", parsedBang.commands[1].trigger)
-        assertNull(parsedBang.commands[1].alias)
-
-        // Still reads v1 files cleanly
-        val v1Json = """
+        // Old v2 export file containing an "alias" field MUST import cleanly using trigger only
+        val oldExportWithAlias = """
             {
               "app": "Rephraz",
-              "version": 1,
+              "version": 2,
               "commands": [
-                {"trigger": "?custom", "body": "Do custom thing", "label": "Custom", "isAi": true}
+                {"trigger": "?custom", "alias": "?cst", "body": "Do custom thing", "label": "Custom", "isAi": true}
               ]
             }
         """.trimIndent()
-        val parsedV1 = CommandsTransferCodec.parseImportJson(v1Json) as CommandsTransferCodec.ParseResult.Valid
-        assertEquals(1, parsedV1.commands.size)
-        assertNull(parsedV1.commands[0].alias)
+        val parsedOld = CommandsTransferCodec.parseImportJson(oldExportWithAlias, activePrefix = "!") as CommandsTransferCodec.ParseResult.Valid
+        assertEquals(1, parsedOld.commands.size)
+        assertEquals("!custom", parsedOld.commands[0].trigger)
+        assertEquals("Do custom thing", parsedOld.commands[0].body)
 
-        // Room schema v2 matches MIGRATION_1_2 exact index name
-        val schemaV2 = listOf(
-            File("schemas/com.abirhasanakib.rephraz.data.local.AppDatabase/2.json"),
-            File("app/schemas/com.abirhasanakib.rephraz.data.local.AppDatabase/2.json")
+        // Room schema v3 exists with NO alias column and NO index_snippets_alias; v1->v3 & v2->v3 registered
+        val schemaV3 = listOf(
+            File("schemas/com.abirhasanakib.rephraz.data.local.AppDatabase/3.json"),
+            File("app/schemas/com.abirhasanakib.rephraz.data.local.AppDatabase/3.json")
         ).first { it.exists() }.readText()
-        assertTrue(schemaV2.contains("\"name\": \"index_snippets_alias\""))
-        assertEquals(1, AppDatabase.MIGRATIONS.size)
+        assertFalse("Room v3 schema must NOT contain alias column", schemaV3.contains("\"columnName\": \"alias\""))
+        assertFalse("Room v3 schema must NOT contain index_snippets_alias", schemaV3.contains("index_snippets_alias"))
+        assertEquals(3, AppDatabase.MIGRATIONS.size)
         assertEquals(1, AppDatabase.MIGRATION_1_2.startVersion)
         assertEquals(2, AppDatabase.MIGRATION_1_2.endVersion)
+        assertEquals(2, AppDatabase.MIGRATION_2_3.startVersion)
+        assertEquals(3, AppDatabase.MIGRATION_2_3.endVersion)
+        assertEquals(1, AppDatabase.MIGRATION_1_3.startVersion)
+        assertEquals(3, AppDatabase.MIGRATION_1_3.endVersion)
     }
 
     @Test

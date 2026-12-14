@@ -47,58 +47,47 @@ object TriggerSimilarityChecker {
 
     /**
      * Collect all active existing triggers (local engine commands `?copy`/`?cut`/`?paste`/`?replace`/`?undo`/`?redo`,
-     * optional built-in AI commands with their visible short aliases, and all Room commands + aliases + snippets)
-     * formatted with [activePrefix].
+     * optional built-in AI commands, and all Room commands + snippets) formatted with [activePrefix].
      *
-     * When editing an existing command/snippet, pass [excludeId], [excludeOriginalTrigger],
-     * and [excludeOriginalAlias] so the command being edited never flags itself.
+     * When editing an existing command/snippet, pass [excludeId] and [excludeOriginalTrigger]
+     * so the command being edited never flags itself.
      */
     fun collectExistingTriggers(
         activePrefix: String,
         roomItems: List<SnippetEntity>,
         excludeId: Long? = null,
         excludeOriginalTrigger: String? = null,
-        includeBuiltInPresets: Boolean = true,
-        excludeOriginalAlias: String? = null
+        includeBuiltInPresets: Boolean = true
     ): List<String> {
         val prefix = ModelPreferences.sanitizeTriggerPrefix(activePrefix)
             ?: ModelPreferences.DEFAULT_TRIGGER_PREFIX
-        val excludedBodies = buildSet {
-            excludeOriginalTrigger
-                ?.let { TriggerEngine.stripPrefix(it, prefix) }
-                ?.takeIf { it.isNotEmpty() }
-                ?.let { add(it) }
-            excludeOriginalAlias
-                ?.let { TriggerEngine.stripPrefix(it, prefix) }
-                ?.takeIf { it.isNotEmpty() }
-                ?.let { add(it) }
-        }
+        val excludedBody = excludeOriginalTrigger
+            ?.let { TriggerEngine.stripPrefix(it, prefix) }
+            ?.takeIf { it.isNotEmpty() }
 
         val byBody = LinkedHashMap<String, String>()
 
         fun addBody(raw: String) {
             val body = TriggerEngine.stripPrefix(raw, prefix)
             if (body.isEmpty()) return
-            if (body in excludedBodies) return
+            if (excludedBody != null && body == excludedBody) return
             byBody.putIfAbsent(body, "$prefix$body")
         }
 
         // 1. Local engine triggers (?copy, ?cut, ?paste, ?replace, ?undo, ?redo)
         LOCAL_ENGINE_BODIES.forEach { addBody(it) }
 
-        // 2. Visible built-in AI commands and their 12 visible short aliases (when requested)
+        // 2. Visible built-in AI commands (when requested)
         if (includeBuiltInPresets) {
             AiCommand.entries.forEach { cmd ->
                 addBody(cmd.trigger)
-                cmd.alias?.let { addBody(it) }
             }
         }
 
-        // 3. All Room commands, visible aliases, and snippets (excluding the row being edited)
+        // 3. All Room commands and snippets (excluding the row being edited)
         for (item in roomItems) {
             if (excludeId != null && item.id == excludeId) continue
             addBody(item.trigger)
-            item.alias?.let { addBody(it) }
         }
 
         return byBody.values.toList()

@@ -17,6 +17,7 @@ import androidx.test.uiautomator.By
 import androidx.test.uiautomator.UiDevice
 import androidx.test.uiautomator.Until
 import com.abirhasanakib.rephraz.data.local.AppDatabase
+import com.abirhasanakib.rephraz.data.local.DatabaseSeeder
 import com.abirhasanakib.rephraz.data.local.entity.SnippetEntity
 import com.abirhasanakib.rephraz.data.network.AiProviderClient
 import com.abirhasanakib.rephraz.data.secure.KeyManager
@@ -661,10 +662,10 @@ class ErrorFixRunBInstrumentationTest {
             assertEquals(3, daoV1.count())
             dbV1.close()
 
-            // 2. Simulate an unmigrated schema version mismatch (PRAGMA user_version = 3 vs AppDatabase v2)
+            // 2. Simulate an unmigrated schema version mismatch (PRAGMA user_version = 4 vs AppDatabase v3)
             val dbFile = context.getDatabasePath(dbName)
             SQLiteDatabase.openDatabase(dbFile.absolutePath, null, SQLiteDatabase.OPEN_READWRITE).use { rawDb ->
-                rawDb.execSQL("PRAGMA user_version = 3")
+                rawDb.execSQL("PRAGMA user_version = 4")
             }
 
             // 3. Reopening via production AppDatabase.createDatabaseBuilder MUST throw IllegalStateException loudly
@@ -684,9 +685,9 @@ class ErrorFixRunBInstrumentationTest {
                 threwLoudly
             )
 
-            // 4. Restore PRAGMA user_version = 2 and prove ZERO rows were dropped or altered
+            // 4. Restore PRAGMA user_version = 3 and prove ZERO rows were dropped or altered
             SQLiteDatabase.openDatabase(dbFile.absolutePath, null, SQLiteDatabase.OPEN_READWRITE).use { rawDb ->
-                rawDb.execSQL("PRAGMA user_version = 2")
+                rawDb.execSQL("PRAGMA user_version = 3")
             }
             val verifyDb = AppDatabase.createDatabaseBuilder(context, dbName)
                 .allowMainThreadQueries()
@@ -706,15 +707,23 @@ class ErrorFixRunBInstrumentationTest {
     }
 
     @Test
-    fun item19b_roomMigration1To2_preservesAllRowsAndCreatesExactAliasIndex() = runBlocking {
+    fun item19b_roomUpgradeFromV1AndV2ToV3_migratesTriggersInPlaceRekeysAndReportsCollisions() = runBlocking {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
-        val dbName = "test_item19_real_v1_to_v2.db"
-        context.deleteDatabase(dbName)
+        val rawJson = context.assets.open("Rephraz_commands.json").bufferedReader().use { it.readText() }
+
+        // ── Part A: Upgrade from Room v1 (no alias column) -> v3 + in-place trigger migration + collision ──
+        val dbV1Name = "test_item19_real_v1_to_v3.db"
+        val prefsV1Name = "test_item19_v1_seeder_prefs"
+        val enginePrefsV1Name = "test_item19_v1_engine_prefs"
+        context.deleteDatabase(dbV1Name)
+        val prefsV1 = context.getSharedPreferences(prefsV1Name, Context.MODE_PRIVATE)
+        val enginePrefsV1 = context.getSharedPreferences(enginePrefsV1Name, Context.MODE_PRIVATE)
+        prefsV1.edit().clear().putInt(DatabaseSeeder.KEY_SEED_VERSION, 2).commit()
+        enginePrefsV1.edit().clear().commit()
 
         try {
-            val dbFile = context.getDatabasePath(dbName)
+            val dbFile = context.getDatabasePath(dbV1Name)
             dbFile.parentFile?.mkdirs()
-            // Build an authentic Room v1 database matching schemas/.../1.json
             SQLiteDatabase.openOrCreateDatabase(dbFile, null).use { rawDb ->
                 rawDb.execSQL(
                     "CREATE TABLE IF NOT EXISTS `snippets` (" +
@@ -725,48 +734,161 @@ class ErrorFixRunBInstrumentationTest {
                         "`is_ai` INTEGER NOT NULL DEFAULT 0, " +
                         "`created_at` INTEGER NOT NULL)"
                 )
-                rawDb.execSQL(
-                    "CREATE UNIQUE INDEX IF NOT EXISTS `index_snippets_trigger` ON `snippets` (`trigger`)"
-                )
+                rawDb.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_snippets_trigger` ON `snippets` (`trigger`)")
                 rawDb.execSQL(
                     "CREATE TABLE IF NOT EXISTS `blacklist` (" +
                         "`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
                         "`package_name` TEXT NOT NULL, " +
                         "`app_label` TEXT NOT NULL DEFAULT '')"
                 )
-                rawDb.execSQL(
-                    "CREATE UNIQUE INDEX IF NOT EXISTS `index_blacklist_package_name` ON `blacklist` (`package_name`)"
-                )
-                rawDb.execSQL(
-                    "INSERT INTO `snippets` (`trigger`, `body`, `label`, `is_ai`, `created_at`) " +
-                        "VALUES ('?answer', 'Answer concisely.', 'Answer', 1, 1700000000000)"
-                )
-                rawDb.execSQL(
-                    "INSERT INTO `snippets` (`trigger`, `body`, `label`, `is_ai`, `created_at`) " +
-                        "VALUES ('?sig', 'Best, Akib', 'Sig', 0, 1700000000001)"
-                )
+                rawDb.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_blacklist_package_name` ON `blacklist` (`package_name`)")
+                // Old full built-ins at explicit positions + custom command colliding with ?short + static snippet
+                rawDb.execSQL("INSERT INTO `snippets` (`id`, `trigger`, `body`, `label`, `is_ai`, `created_at`) VALUES (10, '?fix', 'Fix grammar.', 'Fix Grammar', 1, 1700000000030)")
+                rawDb.execSQL("INSERT INTO `snippets` (`id`, `trigger`, `body`, `label`, `is_ai`, `created_at`) VALUES (11, '?answer', 'Answer concisely.', 'Old Answer', 1, 1700000000020)")
+                rawDb.execSQL("INSERT INTO `snippets` (`id`, `trigger`, `body`, `label`, `is_ai`, `created_at`) VALUES (12, '?shorten', 'Shorten built-in.', 'Old Shorten', 1, 1700000000015)")
+                rawDb.execSQL("INSERT INTO `snippets` (`id`, `trigger`, `body`, `label`, `is_ai`, `created_at`) VALUES (13, '?short', 'My custom short prompt.', 'My Short', 1, 1700000000010)")
+                rawDb.execSQL("INSERT INTO `snippets` (`id`, `trigger`, `body`, `label`, `is_ai`, `created_at`) VALUES (14, '?sig', 'Best, Akib', 'Sig', 0, 1700000000005)")
                 rawDb.execSQL("PRAGMA user_version = 1")
             }
 
-            // Open via production AppDatabase (runs MIGRATION_1_2 and validates schema + index_snippets_alias)
-            val migratedDb = AppDatabase.createDatabaseBuilder(context, dbName)
-                .allowMainThreadQueries()
-                .build()
+            val modelPrefs = com.abirhasanakib.rephraz.engine.ModelPreferences.createForTesting()
+            modelPrefs.setCommandOverride(
+                "?answer",
+                com.abirhasanakib.rephraz.engine.CommandModelOverride(explicitModelId = "gemini-2.5-flash")
+            )
+            val engineRepo = com.abirhasanakib.rephraz.engine.EngineStateRepository.createWithPrefsForTesting(
+                prefs = enginePrefsV1,
+                keyManager = KeyManager.createForTesting(
+                    keys = mapOf(KeyManager.Provider.GEMINI to listOf(DUMMY_KEY)),
+                    activeProvider = KeyManager.Provider.GEMINI
+                ),
+                quotaTracker = com.abirhasanakib.rephraz.engine.QuotaTracker.createForTesting(),
+                modelPreferences = modelPrefs,
+                setupManager = com.abirhasanakib.rephraz.engine.SetupManager.createForTesting()
+            )
+            engineRepo.recordSuccessfulReplacement("?answer", "com.whatsapp", "what is 2+2", "4")
+
+            val db = AppDatabase.createDatabaseBuilder(context, dbV1Name).allowMainThreadQueries().build()
             try {
-                val dao = migratedDb.snippetDao()
-                assertEquals(2, dao.count())
-                val answer = dao.findByTrigger("?answer")
-                assertNotNull(answer)
-                assertEquals(null, answer!!.alias)
-                // Backfill alias and verify findByTriggerOrAlias works on migrated DB
-                dao.update(answer.copy(alias = "?ans"))
-                assertEquals("?answer", dao.findByTriggerOrAlias("?ans")?.trigger)
+                val dao = db.snippetDao()
+                val outcome = DatabaseSeeder.seedCommandsIfNeededFromJson(
+                    prefs = prefsV1,
+                    jsonString = rawJson,
+                    snippetDao = dao,
+                    onTriggerRenamesApplied = { renames ->
+                        engineRepo.rekeyCommandTriggers(renames)
+                        modelPrefs.rekeyCommandOverrides(renames)
+                    }
+                )
+
+                // Exact row count preserved (no Restore Defaults / no deleted commands resurrected)
+                assertEquals(5, dao.count())
+                // ?answer migrated in-place to ?ans preserving exact id=11, createdAt, and JSON name "Answer"
+                val ansRow = dao.findByTrigger("?ans")
+                assertNotNull(ansRow)
+                assertEquals(11L, ansRow!!.id)
+                assertEquals(1700000000020L, ansRow.createdAt)
+                assertEquals("Answer", ansRow.label)
+                assertEquals(null, dao.findByTrigger("?answer"))
+                // JSON name won for ?fix ("Fix", not "Fix Grammar")
+                assertEquals("Fix", dao.findByTrigger("?fix")?.label)
+                // Collision on ?short: custom command NOT overwritten, old ?shorten kept, collision reported
+                assertEquals("My custom short prompt.", dao.findByTrigger("?short")?.body)
+                assertEquals("Shorten built-in.", dao.findByTrigger("?shorten")?.body)
+                assertEquals(1, outcome.collisions.size)
+                assertEquals("?shorten", outcome.collisions[0].oldTrigger)
+                assertEquals("?short", outcome.collisions[0].targetTrigger)
+                // Static snippet untouched
                 assertEquals("Best, Akib", dao.findByTrigger("?sig")?.body)
+                // Usage count & model pin re-keyed ?answer -> ?ans; History left untouched
+                assertEquals(1, engineRepo.snapshot().commandUsageCounts["?ans"])
+                assertEquals(null, engineRepo.snapshot().commandUsageCounts["?answer"])
+                assertEquals("?answer", engineRepo.snapshot().historyEntries.first().trigger)
+                assertEquals("gemini-2.5-flash", modelPrefs.getCommandOverride("?ans")?.explicitModelId)
+                assertEquals(null, modelPrefs.getCommandOverride("?answer"))
+
+                // Registry built from migrated DB: ?ans fires, ?answer & ?imp do NOT, cmds == visible counts
+                val reg = com.abirhasanakib.rephraz.service.CommandRegistry.fromDatabaseSnippets(dao.getAll(), "?")
+                assertEquals(4, reg.aiTriggerCount)
+                assertEquals(1, reg.staticTriggerCount)
+                assertNotNull(reg.matchBestCandidate(listOf("q ?ans ")))
+                assertEquals(null, reg.matchBestCandidate(listOf("q ?answer ")))
+                assertEquals(null, reg.matchBestCandidate(listOf("q ?imp ")))
             } finally {
-                migratedDb.close()
+                db.close()
             }
         } finally {
-            context.deleteDatabase(dbName)
+            context.deleteDatabase(dbV1Name)
+            prefsV1.edit().clear().commit()
+            enginePrefsV1.edit().clear().commit()
+        }
+
+        // ── Part B: Upgrade from Room v2 (WITH alias column & index_snippets_alias) -> v3 ──
+        val dbV2Name = "test_item19_real_v2_to_v3.db"
+        val prefsV2Name = "test_item19_v2_seeder_prefs"
+        context.deleteDatabase(dbV2Name)
+        val prefsV2 = context.getSharedPreferences(prefsV2Name, Context.MODE_PRIVATE)
+        prefsV2.edit().clear().putInt(DatabaseSeeder.KEY_SEED_VERSION, 3).commit()
+
+        try {
+            val dbFile = context.getDatabasePath(dbV2Name)
+            dbFile.parentFile?.mkdirs()
+            SQLiteDatabase.openOrCreateDatabase(dbFile, null).use { rawDb ->
+                rawDb.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `snippets` (" +
+                        "`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                        "`trigger` TEXT NOT NULL, " +
+                        "`alias` TEXT, " +
+                        "`body` TEXT NOT NULL, " +
+                        "`label` TEXT NOT NULL DEFAULT '', " +
+                        "`is_ai` INTEGER NOT NULL DEFAULT 0, " +
+                        "`created_at` INTEGER NOT NULL)"
+                )
+                rawDb.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_snippets_trigger` ON `snippets` (`trigger`)")
+                rawDb.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_snippets_alias` ON `snippets` (`alias`)")
+                rawDb.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `blacklist` (" +
+                        "`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                        "`package_name` TEXT NOT NULL, " +
+                        "`app_label` TEXT NOT NULL DEFAULT '')"
+                )
+                rawDb.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_blacklist_package_name` ON `blacklist` (`package_name`)")
+                rawDb.execSQL("INSERT INTO `snippets` (`id`, `trigger`, `alias`, `body`, `label`, `is_ai`, `created_at`) VALUES (20, '?english', '?en', 'Translate to English.', 'English', 1, 1700000000020)")
+                rawDb.execSQL("INSERT INTO `snippets` (`id`, `trigger`, `alias`, `body`, `label`, `is_ai`, `created_at`) VALUES (21, '?custom2', NULL, 'Custom v2 prompt.', 'Custom2', 1, 1700000000010)")
+                rawDb.execSQL("INSERT INTO `snippets` (`id`, `trigger`, `alias`, `body`, `label`, `is_ai`, `created_at`) VALUES (22, '?addr', NULL, 'Dhaka', 'Addr', 0, 1700000000005)")
+                rawDb.execSQL("PRAGMA user_version = 2")
+            }
+
+            // Open via production AppDatabase (runs MIGRATION_2_3 dropping alias column & index cleanly)
+            val db = AppDatabase.createDatabaseBuilder(context, dbV2Name).allowMainThreadQueries().build()
+            try {
+                val dao = db.snippetDao()
+                DatabaseSeeder.seedCommandsIfNeededFromJson(
+                    prefs = prefsV2,
+                    jsonString = rawJson,
+                    snippetDao = dao
+                )
+                assertEquals(3, dao.count())
+                val enRow = dao.findByTrigger("?en")
+                assertNotNull(enRow)
+                assertEquals(20L, enRow!!.id)
+                assertEquals("To English", enRow.label)
+                assertEquals(null, dao.findByTrigger("?english"))
+                assertEquals("Custom v2 prompt.", dao.findByTrigger("?custom2")?.body)
+                assertEquals("Dhaka", dao.findByTrigger("?addr")?.body)
+
+                val reg = com.abirhasanakib.rephraz.service.CommandRegistry.fromDatabaseSnippets(dao.getAll(), "?")
+                assertEquals(2, reg.aiTriggerCount)
+                assertEquals(1, reg.staticTriggerCount)
+                assertNotNull(reg.matchBestCandidate(listOf("bonjour ?en ")))
+                assertEquals(null, reg.matchBestCandidate(listOf("bonjour ?english ")))
+                assertEquals(null, reg.matchBestCandidate(listOf("bonjour ?imp ")))
+            } finally {
+                db.close()
+            }
+        } finally {
+            context.deleteDatabase(dbV2Name)
+            prefsV2.edit().clear().commit()
         }
     }
 
