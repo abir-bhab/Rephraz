@@ -145,24 +145,26 @@ class OnboardingViewModel(private val container: AppContainer) : ViewModel() {
     }
 
     fun completeOnboarding() {
-        val isRunning = container.setupManager.refresh().isSetupComplete
+        val allSetupDone = container.setupManager.refresh().isSetupComplete
         runCatching {
             prefs?.edit()?.apply {
                 putBoolean(KEY_ONBOARDING_COMPLETED, true)
-                if (isRunning) {
+                if (allSetupDone) {
                     putBoolean(KEY_SETUP_EVER_COMPLETED, true)
                     putBoolean(KEY_SKIPPED_ONBOARDING_INCOMPLETE, false)
+                } else {
+                    putBoolean(KEY_SKIPPED_ONBOARDING_INCOMPLETE, true)
                 }
             }?.apply()
         }
     }
 
     fun skipOnboarding() {
-        val isRunning = container.setupManager.refresh().isSetupComplete
+        val allSetupDone = container.setupManager.refresh().isSetupComplete
         runCatching {
             prefs?.edit()?.apply {
                 putBoolean(KEY_ONBOARDING_COMPLETED, true)
-                if (isRunning) {
+                if (allSetupDone) {
                     putBoolean(KEY_SETUP_EVER_COMPLETED, true)
                     putBoolean(KEY_SKIPPED_ONBOARDING_INCOMPLETE, false)
                 } else {

@@ -30,11 +30,13 @@ object DatabaseSeeder {
     private const val SEED_FILE = "Rephraz_commands.json"
     internal const val PREFS_NAME = "rephraz_seeder_prefs"
     internal const val KEY_SEED_VERSION = "seed_version"
-    internal const val CURRENT_SEED_VERSION = 4
+    internal const val CURRENT_SEED_VERSION = 5
+
+    private const val LEGACY_REWRITE_PROMPT_PREFIX = "Rewrite the text for better readability"
 
     /**
-     * Exact 12 built-in full-form -> short-form trigger renames for in-place migration
-     * of existing phone databases (v1 or v2 -> v3).
+     * Exact built-in trigger renames for in-place migration of existing phone databases:
+     * 12 full-form -> short-form renames (v4) + rewrite -> rephraz (v5).
      */
     val SHORT_TRIGGER_RENAMES: Map<String, String> = linkedMapOf(
         "answer" to "ans",
@@ -48,7 +50,8 @@ object DatabaseSeeder {
         "brainstorm" to "idea",
         "comment" to "cmt",
         "playful" to "play",
-        "optimize" to "opt"
+        "optimize" to "opt",
+        "rewrite" to "rephraz"
     )
 
     data class TriggerRenameCollision(
@@ -213,7 +216,15 @@ object DatabaseSeeder {
             val hasMalformedQuotes = existing.body.startsWith("\"") ||
                 existing.body.endsWith("\"") ||
                 existing.body.endsWith("..")
-            val fixedBody = if (hasMalformedQuotes) TriggerEngine.sanitizePrompt(existing.body) else existing.body
+            val isLegacyDefaultRewrite = oldBare == "rewrite" && (
+                existing.body.trim().startsWith(LEGACY_REWRITE_PROMPT_PREFIX, ignoreCase = true) ||
+                    existing.body.isBlank()
+                )
+            val fixedBody = when {
+                isLegacyDefaultRewrite && seedTarget != null -> seedTarget.body
+                hasMalformedQuotes -> TriggerEngine.sanitizePrompt(existing.body)
+                else -> existing.body
+            }
             val nextLabel = seedTarget?.label ?: existing.label
 
             val updatedRow = existing.copy(
@@ -235,6 +246,8 @@ object DatabaseSeeder {
 
         // Step B: Update JSON names & repair malformed prompts / flipped is_ai on matched built-ins
         val slangTriggerKey = "${effectivePrefix}slang".lowercase()
+        val emailTriggerKey = "${effectivePrefix}email".lowercase()
+        val minExistingCreatedAt = allExisting.minOfOrNull { it.createdAt } ?: baseCreatedAtMs
         val toInsert = mutableListOf<SnippetEntity>()
 
         for (builtIn in builtInCommands) {
@@ -265,6 +278,8 @@ object DatabaseSeeder {
                 }
             } else if (appliedVersion < 2 && (key == "?slang" || key == slangTriggerKey)) {
                 toInsert.add(builtIn)
+            } else if (appliedVersion < 5 && (key == "?email" || key == emailTriggerKey)) {
+                toInsert.add(builtIn.copy(createdAt = minExistingCreatedAt - 1L))
             }
         }
 

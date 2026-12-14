@@ -126,62 +126,96 @@ class EngineStateAndSetupTest {
     // ──────────────────────────────────────────────
 
     @Test
-    fun ruleB_android13PlusSideload_showsTwoStepsAndEscapeLinkUnlocksStep2() {
+    fun ruleB_android13PlusSideload_showsThreeStepsStrictRestrictedProofAndBattery() {
         var serviceRunning = false
+        var batteryUnrestricted = false
         val setup = SetupManager.createForTesting(
             sdkInt = 34,
             isSideloaded = true,
-            isServiceRunningProvider = { serviceRunning }
+            isServiceRunningProvider = { serviceRunning },
+            isBatteryUnrestrictedProvider = { batteryUnrestricted }
         )
 
         val initial = setup.currentState()
-        assertEquals(2, initial.totalSteps)
+        assertEquals(3, initial.totalSteps)
         assertTrue(initial.needsRestrictedSettingsStep)
         assertFalse(initial.isSetupComplete)
-        assertEquals(listOf(SetupStepId.ALLOW_RESTRICTED_SETTINGS, SetupStepId.ENABLE_ACCESSIBILITY), initial.steps.map { it.id })
+        assertFalse(initial.isBatteryUnrestricted)
+        assertEquals(
+            listOf(
+                SetupStepId.ALLOW_RESTRICTED_SETTINGS,
+                SetupStepId.ENABLE_ACCESSIBILITY,
+                SetupStepId.BATTERY_UNRESTRICTED
+            ),
+            initial.steps.map { it.id }
+        )
         assertEquals("This option isn't on my phone", initial.steps[0].escapeLinkLabel)
         assertTrue(initial.steps[0].isUnlocked)
-        assertFalse("Step 2 must be locked until Step 1 resolved", initial.steps[1].isUnlocked)
+        assertFalse("Restricted settings must NEVER be green-checked before proven", initial.steps[0].isCompleted)
+        assertFalse("Step 2 must be locked until Step 1 action or escape", initial.steps[1].isUnlocked)
+        assertFalse("Battery step must start pending", initial.steps[2].isCompleted)
 
-        // Escape link marks Step 1 not-needed and unlocks Step 2
+        // Opening App Settings unlocks Step 2, but NEVER falsely marks Restricted Settings completed!
+        val afterOpened = setup.markRestrictedSettingsOpened()
+        assertEquals(RestrictedSettingsResolution.OPENED_SETTINGS, afterOpened.restrictedSettingsResolution)
+        assertFalse("Opening settings must NOT show false green check for Restricted settings", afterOpened.steps[0].isCompleted)
+        assertTrue("Opening settings unlocks Step 2", afterOpened.steps[1].isUnlocked)
+
+        // Escape link unlocks Step 2, still never falsely marks Restricted Settings completed
         val afterEscape = setup.markRestrictedSettingsNotOnPhone()
         assertEquals(RestrictedSettingsResolution.NOT_ON_MY_PHONE, afterEscape.restrictedSettingsResolution)
-        assertTrue(afterEscape.steps[0].isCompleted)
+        assertFalse("Escape link must NOT show false green check", afterEscape.steps[0].isCompleted)
         assertTrue(afterEscape.steps[1].isUnlocked)
         assertFalse("Setup is NOT complete until accessibility service is actually running", afterEscape.isSetupComplete)
 
-        // Service actually connects -> setup auto-detects completion!
+        // Service actually connects -> proves Restricted Settings allowed AND completes Accessibility,
+        // but setup is NOT complete until Battery No restrictions (step 3) is ALSO proven (Item 15)!
         serviceRunning = true
         val completed = setup.refresh()
         assertTrue(completed.isAccessibilityRunning)
-        assertTrue(completed.isSetupComplete)
+        assertFalse("Setup must NOT be complete while battery step 3 is still pending", completed.isSetupComplete)
+        assertTrue("Proven allowed once Accessibility is running", completed.steps[0].isCompleted)
         assertTrue(completed.steps[1].isCompleted)
+        assertFalse("Battery still pending until PowerManager proves unrestricted", completed.steps[2].isCompleted)
+
+        // Battery unrestricted signal -> completes Step 3 and marks setup complete!
+        batteryUnrestricted = true
+        val allDone = setup.refresh()
+        assertTrue(allDone.isBatteryUnrestricted)
+        assertTrue(allDone.steps[2].isCompleted)
+        assertTrue("Setup becomes complete only after all 3 steps including battery are proven", allDone.isSetupComplete)
     }
 
     @Test
-    fun ruleB_playStoreInstallOrAndroid12_collapsesAutomaticallyToOneStep() {
-        // Android 14 + Play Store -> 1 step
+    fun ruleB_playStoreInstallOrAndroid12_collapsesAutomaticallyToTwoSteps() {
+        // Android 14 + Play Store -> 2 steps (Accessibility + Battery)
         val playStoreSetup = SetupManager.createForTesting(
             sdkInt = 34,
             isSideloaded = false,
             isServiceRunningProvider = { false }
         )
         val playState = playStoreSetup.currentState()
-        assertEquals(1, playState.totalSteps)
+        assertEquals(2, playState.totalSteps)
         assertFalse(playState.needsRestrictedSettingsStep)
-        assertEquals(listOf(SetupStepId.ENABLE_ACCESSIBILITY), playState.steps.map { it.id })
+        assertEquals(
+            listOf(SetupStepId.ENABLE_ACCESSIBILITY, SetupStepId.BATTERY_UNRESTRICTED),
+            playState.steps.map { it.id }
+        )
         assertTrue(playState.steps[0].isUnlocked)
 
-        // Android 12 (SDK 32) + sideloaded -> 1 step
+        // Android 12 (SDK 32) + sideloaded -> 2 steps (Accessibility + Battery)
         val android12Setup = SetupManager.createForTesting(
             sdkInt = 32,
             isSideloaded = true,
             isServiceRunningProvider = { false }
         )
         val a12State = android12Setup.currentState()
-        assertEquals(1, a12State.totalSteps)
+        assertEquals(2, a12State.totalSteps)
         assertFalse(a12State.needsRestrictedSettingsStep)
-        assertEquals(listOf(SetupStepId.ENABLE_ACCESSIBILITY), a12State.steps.map { it.id })
+        assertEquals(
+            listOf(SetupStepId.ENABLE_ACCESSIBILITY, SetupStepId.BATTERY_UNRESTRICTED),
+            a12State.steps.map { it.id }
+        )
         assertTrue(a12State.steps[0].isUnlocked)
     }
 
@@ -191,7 +225,8 @@ class EngineStateAndSetupTest {
         val setup = SetupManager.createForTesting(
             sdkInt = 34,
             isSideloaded = true,
-            isServiceRunningProvider = { serviceRunning }
+            isServiceRunningProvider = { serviceRunning },
+            isBatteryUnrestrictedProvider = { true }
         )
         // Step 1 still PENDING, user somehow enabled Accessibility directly -> setup MUST be complete!
         assertEquals(RestrictedSettingsResolution.PENDING, setup.currentState().restrictedSettingsResolution)
@@ -199,8 +234,14 @@ class EngineStateAndSetupTest {
         val state = setup.refresh()
         assertTrue(state.isSetupComplete)
         assertTrue(state.steps.all { it.isCompleted })
-        // Verify Display/Overlay and Battery are NEVER in setup steps
-        assertEquals(setOf(SetupStepId.ALLOW_RESTRICTED_SETTINGS, SetupStepId.ENABLE_ACCESSIBILITY), SetupStepId.entries.toSet())
+        assertEquals(
+            setOf(
+                SetupStepId.ALLOW_RESTRICTED_SETTINGS,
+                SetupStepId.ENABLE_ACCESSIBILITY,
+                SetupStepId.BATTERY_UNRESTRICTED
+            ),
+            SetupStepId.entries.toSet()
+        )
     }
 
     // ──────────────────────────────────────────────

@@ -163,15 +163,15 @@ class Items7And9And10ContractTest {
     // ── ITEM 7 TESTS ──
 
     @Test
-    fun item7_freshInstall_seedsExactly32CommandsInExactFileOrder() = runTest {
+    fun item7_freshInstall_seedsExactly33CommandsInExactFileOrder() = runTest {
         val rawJson = loadAssetsCommandsJson()
         val arr = JSONArray(rawJson)
-        assertEquals(32, arr.length())
+        assertEquals(33, arr.length())
 
         val expectedTriggers = (0 until arr.length()).map { arr.getJSONObject(it).getString("trigger") }
         val expectedPrompts = (0 until arr.length()).map { arr.getJSONObject(it).getString("prompt") }
 
-        val removedCommands = listOf("?tldr", "?clarify", "?polish", "?proofread", "?emoji")
+        val removedCommands = listOf("?tldr", "?clarify", "?polish", "?proofread", "?emoji", "?rewrite")
         for (removed in removedCommands) {
             assertFalse("Removed command $removed must not be in bundled JSON", expectedTriggers.contains(removed))
             assertNull("Removed command $removed must not resolve in AiCommand", com.abirhasanakib.rephraz.data.network.AiCommand.fromTrigger(removed))
@@ -192,7 +192,7 @@ class Items7And9And10ContractTest {
             baseCreatedAtMs = 1_750_000_000_000L
         )
 
-        assertEquals(32, dao.count())
+        assertEquals(33, dao.count())
         assertEquals(DatabaseSeeder.CURRENT_SEED_VERSION, prefs.getInt(DatabaseSeeder.KEY_SEED_VERSION, 0))
 
         // Insertion order (getAll) matches file order
@@ -206,7 +206,7 @@ class Items7And9And10ContractTest {
         assertEquals(expectedTriggers, displayOrdered.map { it.trigger })
         assertEquals("?fix", displayOrdered.first().trigger)
         assertEquals("?improve", displayOrdered[1].trigger)
-        assertEquals("?debug", displayOrdered.last().trigger)
+        assertEquals("?email", displayOrdered.last().trigger)
     }
 
     @Test
@@ -249,27 +249,28 @@ class Items7And9And10ContractTest {
             jsonString = rawJson,
             snippetDao = legacyDao
         )
-        assertNotNull("Legacy ?imp must survive v1->v2 upgrade untouched", legacyDao.findByTrigger("?imp"))
-        assertNull("?improve must NOT be force-renamed/added on v1->v2 upgrade", legacyDao.findByTrigger("?improve"))
+        assertNotNull("Legacy ?imp must survive v1->v5 upgrade untouched", legacyDao.findByTrigger("?imp"))
+        assertNull("?improve must NOT be force-renamed/added on v1->v5 upgrade", legacyDao.findByTrigger("?improve"))
         assertEquals("User custom fix prompt", legacyDao.findByTrigger("?fix")?.body)
         assertEquals("Turn into haiku", legacyDao.findByTrigger("?mycustom")?.body)
+        assertNotNull("New ?email must be added on v1->v5 upgrade", legacyDao.findByTrigger("?email"))
     }
 
     @Test
-    fun item7_restoreDefaults_restoresNew32CommandSetWithoutTouchingCustomCommands() = runTest {
+    fun item7_restoreDefaults_restoresNew33CommandSetWithoutTouchingCustomCommands() = runTest {
         val rawJson = loadAssetsCommandsJson()
         val arr = JSONArray(rawJson)
         val expectedTriggers = (0 until arr.length()).map { arr.getJSONObject(it).getString("trigger") }
 
-        // Case 1: Empty DB -> Restore Defaults inserts all 32 in exact file order
+        // Case 1: Empty DB -> Restore Defaults inserts all 33 in exact file order
         val emptyDao = InMemorySnippetDao()
         val restoredAll = DatabaseSeeder.restoreDefaultCommandsFromJson(
             jsonString = rawJson,
             snippetDao = emptyDao,
             baseCreatedAtMs = 1_750_000_000_000L
         )
-        assertEquals(32, restoredAll)
-        assertEquals(32, emptyDao.count())
+        assertEquals(33, restoredAll)
+        assertEquals(33, emptyDao.count())
         assertEquals(expectedTriggers, emptyDao.getAll().sortedByDescending { it.createdAt }.map { it.trigger })
 
         // Case 2: User kept a custom ?fix edit and custom commands, deleted all other built-ins
@@ -281,8 +282,8 @@ class Items7And9And10ContractTest {
             )
         )
         val restoredMissing = DatabaseSeeder.restoreDefaultCommandsFromJson(rawJson, partialDao)
-        assertEquals(31, restoredMissing)
-        assertEquals(34, partialDao.count())
+        assertEquals(32, restoredMissing)
+        assertEquals(35, partialDao.count())
         assertTrue(expectedTriggers.all { partialDao.findByTrigger(it) != null })
         assertEquals("My custom fix prompt", partialDao.findByTrigger("?fix")?.body)
         assertEquals("Custom AI command", partialDao.findByTrigger("?mycmd")?.body)

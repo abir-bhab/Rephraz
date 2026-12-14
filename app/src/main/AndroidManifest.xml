@@ -8,6 +8,11 @@
     <!-- Internet for LLM API calls -->
     <uses-permission android:name="android.permission.INTERNET" />
 
+    <!-- Direct per-package battery optimization exemption request (universal across Android OEMs) -->
+    <uses-permission
+        android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"
+        tools:ignore="BatteryLife" />
+
     <!-- Query installed packages for blacklist feature -->
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES"
         tools:ignore="QueryAllPackagesPermission" />

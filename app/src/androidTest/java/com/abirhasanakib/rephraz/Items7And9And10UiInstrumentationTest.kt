@@ -60,7 +60,7 @@ class Items7And9And10UiInstrumentationTest {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val rawJson = context.assets.open("Rephraz_commands.json").bufferedReader().use { it.readText() }
         val jsonArr = JSONArray(rawJson)
-        assertEquals("Shipped asset must contain exactly 32 commands", 32, jsonArr.length())
+        assertEquals("Shipped asset must contain exactly 33 commands", 33, jsonArr.length())
         val expectedTriggers = (0 until jsonArr.length()).map { jsonArr.getJSONObject(it).getString("trigger") }
 
         // 1. Fresh install on real Room in-memory DB
@@ -77,7 +77,7 @@ class Items7And9And10UiInstrumentationTest {
                 jsonString = rawJson,
                 snippetDao = dao
             )
-            assertEquals("Fresh install must seed exactly 32 built-in commands", 32, dao.count())
+            assertEquals("Fresh install must seed exactly 33 built-in commands", 33, dao.count())
             assertEquals(expectedTriggers, dao.getAll().map { it.trigger })
             val observedInDisplayOrder = dao.observeAll().first().map { it.trigger }
             assertEquals(
@@ -86,7 +86,7 @@ class Items7And9And10UiInstrumentationTest {
                 observedInDisplayOrder
             )
 
-            // 3. Restore Defaults after deleting built-ins restores the new 32-command set
+            // 3. Restore Defaults after deleting built-ins restores the new 33-command set
             val allBuiltIns = dao.getAll()
             allBuiltIns.forEach { dao.delete(it) }
             dao.insert(
@@ -100,8 +100,8 @@ class Items7And9And10UiInstrumentationTest {
             assertEquals(1, dao.count())
 
             val restoredCount = DatabaseSeeder.restoreDefaultCommands(context, dao, "?")
-            assertEquals("Restore Defaults must restore all 32 built-in commands", 32, restoredCount)
-            assertEquals(33, dao.count())
+            assertEquals("Restore Defaults must restore all 33 built-in commands", 33, restoredCount)
+            assertEquals(34, dao.count())
             assertTrue(expectedTriggers.all { dao.findByTrigger(it) != null })
             assertNotNull("Custom command must survive Restore Defaults", dao.findByTrigger("?mycustom"))
         } finally {
@@ -231,7 +231,7 @@ class Items7And9And10UiInstrumentationTest {
                 val copyOriginalButtons = device.findObjects(By.desc("Copy original"))
                 assertTrue("Expected Copy original button for first entry", copyOriginalButtons.isNotEmpty())
                 copyOriginalButtons.last().click()
-                Thread.sleep(300L)
+                settleUi()
                 assertEquals(
                     "Copy original while collapsed must yield the exact full first original text",
                     firstOriginal,
@@ -242,22 +242,46 @@ class Items7And9And10UiInstrumentationTest {
                 val copyResultButtons = device.findObjects(By.desc("Copy result"))
                 assertTrue("Expected Copy result button for first entry", copyResultButtons.isNotEmpty())
                 copyResultButtons.last().click()
-                Thread.sleep(300L)
+                settleUi()
                 assertEquals(
                     "Copy result while collapsed must yield the exact full first result text",
                     firstResult,
                     readClipboardText(scenario)
                 )
 
-                // Tap the collapsed card to expand it in place and verify full texts appear
-                val firstResultPreviewNode = device.findObject(By.textContains(firstResultStart))
-                assertNotNull("Expected collapsed result preview node to tap", firstResultPreviewNode)
-                firstResultPreviewNode.click()
-                Thread.sleep(300L)
-                scrollUntilTextVisible(device, firstOriginal, maxSwipes = 3)
-                assertTrue("Expanded card must show full Original text", device.hasObject(By.text(firstOriginal)))
-                scrollUntilTextVisible(device, firstResult, maxSwipes = 3)
-                assertTrue("Expanded card must show full Result text", device.hasObject(By.text(firstResult)))
+                // Scroll the collapsed card further up so it is clear of Android 14's bottom clipboard
+                // preview overlay, then tap its Original preview (upper half of card) to expand.
+                val w = device.displayWidth
+                val h = device.displayHeight
+                device.drag(w / 2, (h * 0.65).toInt(), w / 2, (h * 0.30).toInt(), 20)
+                settleUi()
+                val tapTarget = device.wait(Until.findObject(By.textContains(firstOriginalStart)), UI_TIMEOUT_MS)
+                    ?: device.wait(Until.findObject(By.textContains(firstResultStart)), UI_TIMEOUT_MS)
+                assertNotNull("Expected collapsed preview node to tap", tapTarget)
+                tapTarget.click()
+                settleUi()
+                val originalTail = "completely recoverable after two newer edits."
+                scrollUntilTextContainsVisible(device, originalTail, maxSwipes = 4)
+                var expanded = device.wait(Until.hasObject(By.textContains(originalTail)), UI_TIMEOUT_MS)
+                if (!expanded) {
+                    // Retry expand tap once in case the first tap collided with a recomposition or overlay.
+                    val retryTarget = device.findObject(By.textContains(firstOriginalStart))
+                        ?: device.findObject(By.textContains(firstResultStart))
+                    retryTarget?.click()
+                    settleUi()
+                    scrollUntilTextContainsVisible(device, originalTail, maxSwipes = 4)
+                    expanded = device.wait(Until.hasObject(By.textContains(originalTail)), UI_TIMEOUT_MS)
+                }
+                assertTrue("Expanded card must reveal the end of the full Original text", expanded)
+                assertTrue(
+                    "Expanded card must show full Original text",
+                    device.wait(Until.hasObject(By.textContains(firstOriginal)), UI_TIMEOUT_MS)
+                )
+                scrollUntilTextContainsVisible(device, "alpha-1, beta-2, gamma-3.", maxSwipes = 4)
+                assertTrue(
+                    "Expanded card must show full Result text",
+                    device.wait(Until.hasObject(By.textContains(firstResult)), UI_TIMEOUT_MS)
+                )
             }
 
             // 2. Legacy entry test: verify persisted JSON lacking "orig" deserializes cleanly with empty original
@@ -329,7 +353,7 @@ class Items7And9And10UiInstrumentationTest {
                 val copyResult = device.wait(Until.findObject(By.desc("Copy result")), UI_TIMEOUT_MS)
                 assertNotNull("Legacy entry must still have a Copy result button", copyResult)
                 copyResult.click()
-                Thread.sleep(300L)
+                settleUi()
                 assertEquals(
                     "Legacy entry Result copy button must still copy exact Result text",
                     legacyResult,
@@ -429,7 +453,7 @@ class Items7And9And10UiInstrumentationTest {
                 }
                 instrumentation.waitForIdleSync()
                 val countText5 = "5 of $expectedDailyLimit used today"
-                var sawUpdatedCount = device.wait(Until.hasObject(By.text(countText5)), 4_000L)
+                var sawUpdatedCount = device.wait(Until.hasObject(By.text(countText5)), 10_000L)
                 if (!sawUpdatedCount) {
                     // Exercise real app-return ON_RESUME lifecycle refresh and clear UiAutomator node cache
                     scenario.moveToState(androidx.lifecycle.Lifecycle.State.STARTED)

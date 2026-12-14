@@ -75,12 +75,11 @@ fun SetupPermissionsScreen(
     }
 
     val accessibilityOk = state.isServiceConnected
-    val restrictedStep = state.setupState.steps.find { it.id == SetupStepId.ALLOW_RESTRICTED_SETTINGS }
     val restrictedOk = accessibilityOk ||
-        !state.setupState.needsRestrictedSettingsStep ||
-        restrictedStep?.isCompleted == true
+        state.isAccessibilityEnabled ||
+        !state.setupState.needsRestrictedSettingsStep
     val batteryOk = state.isBatteryOptimizationIgnored
-    val apiKeyOk = state.activeProviderKeyCount > 0 && state.engineState.keyStatus != KeyStatus.INVALID
+    val apiKeyOk = state.totalKeyCount > 0 && state.engineState.keyStatus != KeyStatus.INVALID
 
     Column(
         modifier = Modifier
@@ -127,10 +126,7 @@ fun SetupPermissionsScreen(
                 title = "Battery unrestricted",
                 isPassing = batteryOk,
                 onFix = {
-                    openSystemIntentSafely(
-                        context = context,
-                        intent = SettingsIntents.createBatteryOptimizationIntent()
-                    )
+                    SettingsIntents.openBatteryOptimizationSettings(context)
                 }
             )
             RephrazDivider()
