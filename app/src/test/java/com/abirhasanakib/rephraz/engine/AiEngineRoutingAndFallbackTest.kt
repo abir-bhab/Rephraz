@@ -273,7 +273,7 @@ class AiEngineRoutingAndFallbackTest {
             )
         }
 
-        assertEquals("Expected exact 32 single triggers (no aliases)", 32, allTriggers.size)
+        assertEquals("Expected exact 33 single triggers (no aliases)", 33, allTriggers.size)
         assertEquals(allTriggers.size, quotaTracker.getModelQuota("gemini-3.5-flash-lite").todayCount)
         assertEquals(allTriggers.size, quotaTracker.getModelQuota("gemini-3.5-flash-lite").successCount)
         assertEquals(0, quotaTracker.getModelQuota("gemini-3.5-flash-lite").failedCount)

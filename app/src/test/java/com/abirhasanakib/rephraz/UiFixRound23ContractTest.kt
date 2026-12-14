@@ -83,7 +83,7 @@ class UiFixRound23ContractTest {
     }
 
     @Test
-    fun item8_item9_bundledCommandsHaveExact32SingleTriggersJsonNamesWinAndZeroHiddenOrFullFormTriggers() {
+    fun item8_item9_bundledCommandsHaveExact33SingleTriggersJsonNamesWinAndZeroHiddenOrFullFormTriggers() {
         // Single canonical JSON only — duplicate root JSON must not exist
         assertFalse(File("../Rephraz_commands.json").exists())
         assertFalse(File("../FixPop_commands.json").exists())
@@ -91,56 +91,63 @@ class UiFixRound23ContractTest {
         assertFalse(File("FixPop_commands.json").exists())
 
         val snippets = DatabaseSeeder.parseSeedCommandsJson(loadAssetsJson(), activePrefix = "?", baseCreatedAtMs = 10_000L)
-        assertEquals(32, snippets.size)
+        assertEquals(33, snippets.size)
 
-        // Exact 12 short triggers with JSON names winning
+        // Exact 33 one-word names in order (Item 12 + ?rephraz + ?email)
+        val expectedNames = listOf(
+            "Fix", "Improve", "Grammar", "Rephrase", "Reply", "Answer", "Shorten",
+            "Formal", "Friendly", "Human", "English", "Bangla", "Banglish",
+            "Translate", "Summarize", "Explain", "ELI5", "Fact", "Points",
+            "Brainstorm", "Expand", "Simple", "Casual", "Confident", "Neutral",
+            "Comment", "Playful", "Roast", "Slang", "Bullets", "Optimize", "Debug",
+            "Email"
+        )
+        assertEquals(expectedNames, snippets.map { it.label })
+
+        // Exact 12 short triggers + ?rephraz + ?email with JSON names winning
         val expectedShorts = mapOf(
             "?ans" to "Answer",
             "?short" to "Shorten",
-            "?frnd" to "Make Friendly",
-            "?en" to "To English",
-            "?bn" to "To Bangla",
+            "?frnd" to "Friendly",
+            "?en" to "English",
+            "?bn" to "Bangla",
             "?why" to "Explain",
-            "?fact" to "Fact Check",
-            "?key" to "Key Points",
+            "?fact" to "Fact",
+            "?key" to "Points",
             "?idea" to "Brainstorm",
             "?cmt" to "Comment",
             "?play" to "Playful",
-            "?opt" to "Optimize"
+            "?opt" to "Optimize",
+            "?rephraz" to "Rephrase",
+            "?email" to "Email"
         )
         for ((shortTrigger, expectedName) in expectedShorts) {
             val row = snippets.find { it.trigger == shortTrigger }
-            assertNotNull("Missing short command $shortTrigger", row)
+            assertNotNull("Missing command $shortTrigger", row)
             assertEquals("JSON name must win for $shortTrigger", expectedName, row!!.label)
             assertEquals(expectedName, CommandsViewModel.displayNameForCommand(row, "?"))
         }
 
-        // Verify key JSON names win over legacy displayName overrides (?fix -> Fix, ?grammar -> Fix Grammar, ?simple -> Make Simple)
-        assertEquals("Fix", CommandsViewModel.displayNameForCommand(snippets.first { it.trigger == "?fix" }, "?"))
-        assertEquals("Fix Grammar", CommandsViewModel.displayNameForCommand(snippets.first { it.trigger == "?grammar" }, "?"))
-        assertEquals("Make Simple", CommandsViewModel.displayNameForCommand(snippets.first { it.trigger == "?simple" }, "?"))
-        assertEquals("Make Formal", CommandsViewModel.displayNameForCommand(snippets.first { it.trigger == "?formal" }, "?"))
-        assertEquals("Improve Writing", CommandsViewModel.displayNameForCommand(snippets.first { it.trigger == "?improve" }, "?"))
-
-        // Build production registry from Room rows — cmds count equals exact visible count (32 AI / 0 static)
+        // Build production registry from Room rows — cmds count equals exact visible count (33 AI / 0 static)
         val registry = CommandRegistry.fromDatabaseSnippets(snippets, activePrefix = "?")
-        assertEquals(32, registry.aiTriggerCount)
+        assertEquals(33, registry.aiTriggerCount)
         assertEquals(0, registry.staticTriggerCount)
 
-        // Short triggers fire everywhere (Registry + ProcessTextActivity)
+        // Short triggers, ?rephraz, and ?email fire everywhere (Registry + ProcessTextActivity)
         for (shortTrigger in expectedShorts.keys) {
             val match = registry.matchBestCandidate(listOf("hello world $shortTrigger "))
-            assertNotNull("Short trigger $shortTrigger must match", match)
+            assertNotNull("Trigger $shortTrigger must match", match)
             assertEquals(shortTrigger, match!!.second)
             val pt = ProcessTextActivity.resolveTrailingCommand("hello world $shortTrigger", registry)
             assertNotNull("ProcessTextActivity must resolve $shortTrigger", pt)
             assertEquals(shortTrigger, pt!!.trigger)
         }
 
-        // Full forms of the 12 short commands MUST NOT fire anywhere
+        // Full forms of the 12 short commands + old ?rewrite MUST NOT fire anywhere
         val blockedFullForms = listOf(
             "?answer", "?shorten", "?friendly", "?english", "?bangla", "?explain",
-            "?factcheck", "?keypoints", "?brainstorm", "?comment", "?playful", "?optimize"
+            "?factcheck", "?keypoints", "?brainstorm", "?comment", "?playful", "?optimize",
+            "?rewrite"
         )
         for (fullForm in blockedFullForms) {
             assertNull("Full form $fullForm must not resolve in AiCommand", AiCommand.fromTrigger(fullForm))
@@ -173,7 +180,7 @@ class UiFixRound23ContractTest {
         // Delete ?ans
         val remaining = snippets.filterNot { it.trigger == "?ans" }
         val registry = CommandRegistry.fromDatabaseSnippets(remaining, activePrefix = "?")
-        assertEquals(31, registry.aiTriggerCount)
+        assertEquals(32, registry.aiTriggerCount)
         assertNull("Deleted ?ans must not fire", registry.matchBestCandidate(listOf("question ?ans ")))
         assertNull("Old full form ?answer must not fire", registry.matchBestCandidate(listOf("question ?answer ")))
         assertNull("ProcessTextActivity must not resurrect deleted ?ans", ProcessTextActivity.resolveTrailingCommand("question ?ans", registry))

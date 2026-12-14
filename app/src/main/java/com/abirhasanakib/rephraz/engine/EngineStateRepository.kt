@@ -706,7 +706,7 @@ class EngineStateRepository private constructor(
             keyStatus = keyStatus,
             isSideloaded = setupState.needsRestrictedSettingsStep || setupState.restrictedSettingsResolution != RestrictedSettingsResolution.NOT_APPLICABLE,
             needsRestrictedSettingsStep = setupState.needsRestrictedSettingsStep,
-            isSetupComplete = setupState.isSetupComplete || running
+            isSetupComplete = setupState.isSetupComplete || (running && isBatteryOptimizationExempt)
         )
 
         return EngineStateSnapshot(

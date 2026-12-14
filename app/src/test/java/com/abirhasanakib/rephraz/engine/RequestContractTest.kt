@@ -394,7 +394,7 @@ class RequestContractTest {
                 allCommands[trigger] = prompt
             }
         }
-        assertEquals("Expected exact 32 visible triggers (one trigger per command)", 32, allCommands.size)
+        assertEquals("Expected exact 33 visible triggers (one trigger per command)", 33, allCommands.size)
 
         val client = createClient(speedMode = SpeedMode.FAST, pinnedModel = null)
         val samplePayload = "Alice owes Bob $45 for the May 12 dinner."

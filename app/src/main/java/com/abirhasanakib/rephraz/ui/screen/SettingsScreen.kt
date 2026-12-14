@@ -174,7 +174,7 @@ fun SettingsScreen(
 
     LaunchedEffect(localFeedback) {
         if (localFeedback != null) {
-            delay(2_200L)
+            delay(3_000L)
             localFeedback = null
         }
     }
@@ -194,7 +194,7 @@ fun SettingsScreen(
                 start = RephrazSpacing.PageMargin,
                 end = RephrazSpacing.PageMargin,
                 top = RephrazSpacing.GutterMd,
-                bottom = RephrazSpacing.GutterMd
+                bottom = 56.dp
             ),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
@@ -654,14 +654,15 @@ fun SettingsScreen(
             }
         }
 
-        // Calm floating status pill anchored at TOP so it never overlaps "Clear History & Usage" (Item 17)
+        // Item 13: All Settings feedback toasts anchored at the bottom, above the bottom nav
         AnimatedVisibility(
             visible = activeBannerMessage != null,
             modifier = Modifier
-                .align(Alignment.TopCenter)
-                .padding(horizontal = RephrazSpacing.PageMargin, vertical = RephrazSpacing.GutterSm),
-            enter = fadeIn() + slideInVertically(initialOffsetY = { -it }),
-            exit = fadeOut() + slideOutVertically(targetOffsetY = { -it })
+                .align(Alignment.BottomCenter)
+                .padding(horizontal = RephrazSpacing.PageMargin, vertical = RephrazSpacing.GutterMd)
+                .testTag("settings_feedback_toast"),
+            enter = fadeIn() + slideInVertically(initialOffsetY = { it }),
+            exit = fadeOut() + slideOutVertically(targetOffsetY = { it })
         ) {
             displayedBannerMessage?.let { message ->
                 Surface(
