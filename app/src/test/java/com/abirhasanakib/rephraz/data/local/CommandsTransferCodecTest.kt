@@ -35,7 +35,8 @@ class CommandsTransferCodecTest {
         val json = CommandsTransferCodec.exportToJson(items)
         val rootObj = JSONObject(json)
         assertEquals("Rephraz", rootObj.getString("app"))
-        assertEquals(1, rootObj.getInt("version"))
+        assertEquals(CommandsTransferCodec.SCHEMA_VERSION, rootObj.getInt("version"))
+        assertEquals(2, rootObj.getInt("version"))
         assertFalse("Export must never contain key fields", json.contains("apiKey", ignoreCase = true))
         assertFalse("Export must never contain gemini_keys", json.contains("gemini_keys", ignoreCase = true))
         assertFalse("Export must never leak DB id", json.contains("\"id\""))
@@ -62,7 +63,7 @@ class CommandsTransferCodecTest {
             "[]",
             """[{"trigger":"?fix","prompt":"x","type":"AI"}]""",
             """{"app":"OtherApp","version":1,"commands":[]}""",
-            """{"app":"Rephraz","version":2,"commands":[]}""",
+            """{"app":"Rephraz","version":3,"commands":[]}""",
             """{"app":"Rephraz","version":"1","commands":[]}""",
             """{"app":"Rephraz","version":1}""",
             """{"app":"Rephraz","version":1,"commands":[],"apiKey":"AIzaSecret123456"}""",

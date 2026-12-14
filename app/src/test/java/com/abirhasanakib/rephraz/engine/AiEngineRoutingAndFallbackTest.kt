@@ -200,12 +200,9 @@ class AiEngineRoutingAndFallbackTest {
         val jsonArray = JSONArray(jsonFile.readText())
 
         val builder = CommandRegistry.Builder()
-            .registerLocalTriggers("?undo", "/undo", "?redo", "/redo", "?cut", "/cut")
-            .register("?short", AiCommand.SHORTEN.instruction, isAi = true, isBuiltInAi = true)
-            .register("?op", AiCommand.OPT.instruction, isAi = true, isBuiltInAi = true)
-            .register("?hum", AiCommand.HUMAN.instruction, isAi = true, isBuiltInAi = true)
+            .registerLocalTriggers("?copy", "?cut", "?paste", "?undo", "?redo")
 
-        val allTriggers = linkedSetOf("?short", "?op", "?hum")
+        val allTriggers = linkedSetOf<String>()
         for (cmd in AiCommand.entries) {
             builder.register(cmd.trigger, cmd.instruction, isAi = true, isBuiltInAi = true)
             allTriggers.add(cmd.trigger.lowercase())
@@ -216,7 +213,9 @@ class AiEngineRoutingAndFallbackTest {
             val prompt = obj.getString("prompt").trim()
             val isAi = obj.optString("type", "AI").equals("AI", ignoreCase = true)
             builder.register(trigger, prompt, isAi = isAi, isBuiltInAi = isAi)
-            if (isAi) allTriggers.add(trigger.lowercase())
+            if (isAi) {
+                allTriggers.add(trigger.lowercase())
+            }
         }
 
         val registry = builder.build()
@@ -274,7 +273,7 @@ class AiEngineRoutingAndFallbackTest {
             )
         }
 
-        assertTrue("Expected at least 56 triggers (54 JSON + 3 aliases), got ${allTriggers.size}", allTriggers.size >= 56)
+        assertEquals("Expected exact 32 single triggers (no aliases)", 32, allTriggers.size)
         assertEquals(allTriggers.size, quotaTracker.getModelQuota("gemini-3.5-flash-lite").todayCount)
         assertEquals(allTriggers.size, quotaTracker.getModelQuota("gemini-3.5-flash-lite").successCount)
         assertEquals(0, quotaTracker.getModelQuota("gemini-3.5-flash-lite").failedCount)

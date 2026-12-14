@@ -44,14 +44,28 @@ interface TextFieldPort {
     fun replaceViaClipboardFallback(newText: String): Boolean
 
     /**
-     * Copy [text] to the system clipboard (used by `?cut` and failed-write fallback).
+     * Copy [text] to the system clipboard (used by `?copy`, `?cut`, and failed-write fallback).
      */
     fun copyToClipboard(label: String, text: String): Boolean
+
+    /**
+     * Read plain text from the system clipboard (used by `?paste`).
+     * Defaults to null so existing test ports require no changes.
+     */
+    fun readFromClipboard(): String? = null
 
     /**
      * Show a brief status toast to the user.
      */
     fun showToast(message: String, longDuration: Boolean = false)
+
+    /**
+     * Show an inline command error card over the active app (Screen 28).
+     * Defaults to [showToast] so existing test ports require no changes.
+     */
+    fun showError(message: String) {
+        showToast(message, longDuration = true)
+    }
 
     /**
      * Surface a computed replacement result visibly to the user when writing directly into the
@@ -83,7 +97,7 @@ interface TextFieldPort {
 /**
  * Pure-Kotlin state machine governing trigger detection, single-flight locking with
  * watchdog recovery, bounded AI timeouts, client reset on failure, pre-write validation,
- * clipboard fallback, write retry + result surfacing, and local undo/redo/cut/static execution.
+ * clipboard fallback, write retry + result surfacing, and local copy/cut/paste/replace/undo/redo/static execution.
  */
 class ReplacementCoordinator(
     private val scope: CoroutineScope,
@@ -338,6 +352,7 @@ class ReplacementCoordinator(
             return false
         }
         val (cleanString, matchedTrigger) = match
+        val canonicalTrigger = registry.canonicalTrigger(matchedTrigger)
 
         // Post-settle echo filter: ignore echoes of our own ACTION_SET_TEXT AND stale queued
         // events (e.g. TYPE_VIEW_TEXT_SELECTION_CHANGED) still carrying the just-consumed trigger.
@@ -364,7 +379,7 @@ class ReplacementCoordinator(
                 }
                 val remainMs = (cooldownUntilMs - now).coerceAtLeast(0L)
                 ServiceDiagnostics.recordSkipCooldown(
-                    detail = "$matchedTrigger remain=${remainMs}ms",
+                    detail = "$canonicalTrigger remain=${remainMs}ms",
                     logMilestone = shouldLogMilestone
                 )
                 return false
@@ -378,26 +393,26 @@ class ReplacementCoordinator(
         val isLocalOrStatic = TriggerEngine.isLocalTrigger(matchedTrigger, activePrefix) ||
             registry.getStaticSnippet(matchedTrigger) != null
         if (isLocalOrStatic && !isTriggerStillInLiveField(port, cleanString)) {
-            ServiceDiagnostics.log("SKIP_STALE", "$matchedTrigger live field changed")
+            ServiceDiagnostics.log("SKIP_STALE", "$canonicalTrigger live field changed")
             return false
         }
 
         ServiceDiagnostics.updateHealth {
             it.copy(
-                lastTrigger = matchedTrigger,
+                lastTrigger = canonicalTrigger,
                 lastPackage = port.packageName,
                 lastDropReason = null
             )
         }
         ServiceDiagnostics.log(
             "MATCH",
-            "$matchedTrigger pkg=${port.packageName} payloadLen=${textToProcess.length}"
+            "$canonicalTrigger pkg=${port.packageName} payloadLen=${textToProcess.length}"
         )
 
         // 1. Local <prefix>undo (never touches network or API key, P5)
         if (TriggerEngine.isUndoTrigger(matchedTrigger, activePrefix)) {
             executeLocalAction(now, port) {
-                performUndo(port, cleanString, textToProcess, matchedTrigger)
+                performUndo(port, cleanString, textToProcess, canonicalTrigger)
             }
             return true
         }
@@ -405,31 +420,56 @@ class ReplacementCoordinator(
         // 2. Local <prefix>redo (never touches network or API key, P5)
         if (TriggerEngine.isRedoTrigger(matchedTrigger, activePrefix)) {
             executeLocalAction(now, port) {
-                performRedo(port, cleanString, textToProcess, matchedTrigger)
+                performRedo(port, cleanString, textToProcess, canonicalTrigger)
             }
             return true
         }
 
-        // 3. Local <prefix>cut (never touches network or API key, P5)
+        // 3. Local <prefix>copy (copies preceding text to clipboard, leaves text unchanged)
+        if (TriggerEngine.isCopyTrigger(matchedTrigger, activePrefix)) {
+            executeLocalAction(now, port) {
+                performCopy(port, cleanString, textToProcess, canonicalTrigger)
+            }
+            return true
+        }
+
+        // 4. Local <prefix>cut (copies preceding text to clipboard and clears field)
         if (TriggerEngine.isCutTrigger(matchedTrigger, activePrefix)) {
             executeLocalAction(now, port) {
-                performCut(port, cleanString, textToProcess, matchedTrigger)
+                performCut(port, cleanString, textToProcess, canonicalTrigger)
             }
             return true
         }
 
-        // 4. Offline non-AI static snippet expansion (never touches network or API key, P5)
+        // 5. Local <prefix>paste (inserts clipboard text at trigger position, undoable)
+        if (TriggerEngine.isPasteTrigger(matchedTrigger, activePrefix)) {
+            executeLocalAction(now, port) {
+                performPaste(port, cleanString, matchedTrigger, canonicalTrigger)
+            }
+            return true
+        }
+
+        // 6. Local <prefix>replace old>new (replaces every occurrence of old with new, undoable)
+        val replaceSpec = TriggerEngine.parseReplaceTrigger(matchedTrigger, activePrefix)
+        if (replaceSpec != null) {
+            executeLocalAction(now, port) {
+                performReplace(port, cleanString, textToProcess, replaceSpec, canonicalTrigger)
+            }
+            return true
+        }
+
+        // 7. Offline non-AI static snippet expansion (never touches network or API key, P5)
         val literalBody = registry.getStaticSnippet(matchedTrigger)
         if (literalBody != null) {
             executeLocalAction(now, port) {
-                performStaticReplacement(port, cleanString, matchedTrigger, literalBody)
+                performStaticReplacement(port, cleanString, matchedTrigger, canonicalTrigger, literalBody)
             }
             return true
         }
 
-        // 5. AI command requires non-empty payload text before the trigger (Item 17: never silent)
+        // 8. AI command requires non-empty payload text before the trigger (Item 17: never silent)
         if (textToProcess.isEmpty()) {
-            ServiceDiagnostics.log("SKIP_EMPTY", matchedTrigger)
+            ServiceDiagnostics.log("SKIP_EMPTY", canonicalTrigger)
             val emptyKey = "${port.packageName}|$cleanString"
             if (emptyKey != lastEmptyPayloadToastKey || (now - lastEmptyPayloadToastAtMs) >= failureCooldownMs) {
                 lastEmptyPayloadToastKey = emptyKey
@@ -458,7 +498,7 @@ class ReplacementCoordinator(
             port = port,
             sourceText = cleanString,
             textToProcess = textToProcess,
-            trigger = matchedTrigger,
+            trigger = canonicalTrigger,
             instruction = instruction,
             startMs = now
         )
@@ -540,6 +580,29 @@ class ReplacementCoordinator(
         }
     }
 
+    private fun performCopy(port: TextFieldPort, cleanSource: String, payloadText: String, trigger: String) {
+        if (payloadText.isEmpty()) {
+            applyReplacement(port, "", consumedSource = cleanSource)
+            ServiceDiagnostics.log("COPY", "empty")
+            port.showToast("Rephraz: Nothing to copy")
+            return
+        }
+        val copied = port.copyToClipboard("Rephraz Copy", payloadText)
+        var restored = applyReplacement(port, payloadText, consumedSource = cleanSource)
+        if (!restored && isTriggerStillInLiveField(port, cleanSource)) {
+            ServiceDiagnostics.log("WRITE_RETRY", "$trigger local copy retry")
+            restored = applyReplacement(port, payloadText, consumedSource = cleanSource)
+        }
+        if (copied) {
+            ServiceDiagnostics.log("COPY", "ok len=${payloadText.length} stripped=$restored")
+            onReplacementSuccess?.invoke(trigger, port.packageName, payloadText, payloadText, null, null)
+            port.showToast("Rephraz: Copied to clipboard")
+        } else {
+            ServiceDiagnostics.log("COPY", "clip_failed stripped=$restored")
+            port.showToast("Rephraz: Couldn't copy to clipboard")
+        }
+    }
+
     private fun performCut(port: TextFieldPort, cleanSource: String, payloadText: String, trigger: String) {
         if (payloadText.isEmpty()) {
             applyReplacement(port, "", consumedSource = cleanSource)
@@ -563,10 +626,90 @@ class ReplacementCoordinator(
         }
     }
 
+    private fun performPaste(
+        port: TextFieldPort,
+        cleanSource: String,
+        matchedTrigger: String,
+        canonicalTrigger: String
+    ) {
+        val clipboardText = runCatching { port.readFromClipboard() }.getOrNull()
+        if (clipboardText.isNullOrEmpty()) {
+            val withoutTrigger = TriggerEngine.extractPayload(cleanSource, matchedTrigger)
+            if (isTriggerStillInLiveField(port, cleanSource)) {
+                applyReplacement(port, withoutTrigger, consumedSource = cleanSource)
+            }
+            ServiceDiagnostics.log("PASTE", "empty")
+            port.showToast("Rephraz: Clipboard is empty")
+            return
+        }
+        val (original, expanded) = TriggerEngine.expandStaticSnippet(
+            cleanString = cleanSource,
+            matchedTrigger = matchedTrigger,
+            literalBody = clipboardText
+        )
+        var applied = applyReplacement(port, expanded, consumedSource = cleanSource)
+        if (!applied && isTriggerStillInLiveField(port, cleanSource)) {
+            ServiceDiagnostics.log("WRITE_RETRY", "$canonicalTrigger local paste retry")
+            applied = applyReplacement(port, expanded, consumedSource = cleanSource)
+        }
+        if (applied) {
+            clearCooldown()
+            undoHistory.record(original = original, result = expanded)
+            ServiceDiagnostics.log("PASTE", "ok len=${expanded.length}")
+            onReplacementSuccess?.invoke(canonicalTrigger, port.packageName, original, expanded, null, null)
+            port.showToast("Rephraz: Pasted")
+        } else {
+            setCooldown(cleanSource)
+            val copied = runCatching { port.copyToClipboard("Rephraz Result", expanded) }.getOrDefault(false)
+            ServiceDiagnostics.log("PASTE", "set_text_failed copied=$copied")
+            port.surfaceFailedWriteResult(expanded, copied)
+        }
+    }
+
+    private fun performReplace(
+        port: TextFieldPort,
+        cleanSource: String,
+        payloadText: String,
+        spec: TriggerEngine.ReplaceSpec,
+        canonicalTrigger: String
+    ) {
+        if (payloadText.isEmpty()) {
+            applyReplacement(port, "", consumedSource = cleanSource)
+            ServiceDiagnostics.log("REPLACE", "empty_payload")
+            port.showToast("Rephraz: Nothing to replace")
+            return
+        }
+        val replaced = payloadText.replace(spec.oldText, spec.newText)
+        if (replaced == payloadText) {
+            applyReplacement(port, payloadText, consumedSource = cleanSource)
+            ServiceDiagnostics.log("REPLACE", "no_match oldLen=${spec.oldText.length}")
+            port.showToast("Rephraz: \"${spec.oldText}\" not found")
+            return
+        }
+        var applied = applyReplacement(port, replaced, consumedSource = cleanSource)
+        if (!applied && isTriggerStillInLiveField(port, cleanSource)) {
+            ServiceDiagnostics.log("WRITE_RETRY", "$canonicalTrigger local replace retry")
+            applied = applyReplacement(port, replaced, consumedSource = cleanSource)
+        }
+        if (applied) {
+            clearCooldown()
+            undoHistory.record(original = payloadText, result = replaced)
+            ServiceDiagnostics.log("REPLACE", "ok len=${replaced.length}")
+            onReplacementSuccess?.invoke(canonicalTrigger, port.packageName, payloadText, replaced, null, null)
+            port.showToast("Rephraz: Replaced")
+        } else {
+            setCooldown(cleanSource)
+            val copied = runCatching { port.copyToClipboard("Rephraz Result", replaced) }.getOrDefault(false)
+            ServiceDiagnostics.log("REPLACE", "set_text_failed copied=$copied")
+            port.surfaceFailedWriteResult(replaced, copied)
+        }
+    }
+
     private fun performStaticReplacement(
         port: TextFieldPort,
         cleanString: String,
         matchedTrigger: String,
+        canonicalTrigger: String,
         literalBody: String
     ) {
         val (original, expanded) = TriggerEngine.expandStaticSnippet(
@@ -576,18 +719,18 @@ class ReplacementCoordinator(
         )
         var applied = applyReplacement(port, expanded, consumedSource = cleanString)
         if (!applied && isTriggerStillInLiveField(port, cleanString)) {
-            ServiceDiagnostics.log("WRITE_RETRY", "$matchedTrigger static retry")
+            ServiceDiagnostics.log("WRITE_RETRY", "$canonicalTrigger static retry")
             applied = applyReplacement(port, expanded, consumedSource = cleanString)
         }
         if (applied) {
             clearCooldown()
             undoHistory.record(original = original, result = expanded)
-            ServiceDiagnostics.log("STATIC", "$matchedTrigger ok len=${expanded.length}")
-            onReplacementSuccess?.invoke(matchedTrigger, port.packageName, original, expanded, null, null)
+            ServiceDiagnostics.log("STATIC", "$canonicalTrigger ok len=${expanded.length}")
+            onReplacementSuccess?.invoke(canonicalTrigger, port.packageName, original, expanded, null, null)
         } else {
             setCooldown(cleanString)
             val copied = runCatching { port.copyToClipboard("Rephraz Result", expanded) }.getOrDefault(false)
-            ServiceDiagnostics.log("STATIC", "$matchedTrigger set_text_failed copied=$copied")
+            ServiceDiagnostics.log("STATIC", "$canonicalTrigger set_text_failed copied=$copied")
             port.surfaceFailedWriteResult(expanded, copied)
         }
     }
@@ -606,7 +749,7 @@ class ReplacementCoordinator(
             if (client == null) {
                 setCooldown(sourceText)
                 ServiceDiagnostics.log("API_ERR", "$trigger AI client unavailable")
-                port.showToast(UserMessages.NO_API_KEY, longDuration = true)
+                port.showError(UserMessages.NO_API_KEY)
                 return@launch
             }
 
@@ -621,7 +764,7 @@ class ReplacementCoordinator(
                     if (newText.isEmpty()) {
                         setCooldown(sourceText)
                         ServiceDiagnostics.log("API_ERR", "$trigger ${elapsedMs}ms: empty AI response")
-                        port.showToast(UserMessages.EMPTY_RESPONSE, longDuration = true)
+                        port.showError(UserMessages.EMPTY_RESPONSE)
                         return@launch
                     }
 
@@ -737,13 +880,13 @@ class ReplacementCoordinator(
                             "$trigger ${elapsedMs}ms (code=${result.code}$modelPart): ${sanitizeDiagnosticDetail(result.message)}"
                         )
                     }
-                    port.showToast(UserMessages.forError(result, zoneIdProvider()), longDuration = true)
+                    port.showError(UserMessages.forError(result, zoneIdProvider()))
                 }
 
                 is AiResult.NoKeysConfigured -> {
                     setCooldown(sourceText)
                     ServiceDiagnostics.log("API_NO_KEYS", trigger)
-                    port.showToast(UserMessages.NO_API_KEY, longDuration = true)
+                    port.showError(UserMessages.NO_API_KEY)
                 }
             }
         } catch (e: TimeoutCancellationException) {
@@ -751,7 +894,7 @@ class ReplacementCoordinator(
             setCooldown(sourceText)
             runCatching { clientProvider()?.resetClient("service_timeout_${aiTimeoutMs}ms") }
             ServiceDiagnostics.log("API_TIMEOUT", "$trigger ${elapsedMs}ms (service limit ${aiTimeoutMs}ms)")
-            port.showToast(UserMessages.REQUEST_TIMED_OUT, longDuration = true)
+            port.showError(UserMessages.REQUEST_TIMED_OUT)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -759,7 +902,7 @@ class ReplacementCoordinator(
             setCooldown(sourceText)
             runCatching { clientProvider()?.resetClient("exec_err_${e.javaClass.simpleName}") }
             ServiceDiagnostics.log("EXEC_ERR", "$trigger ${elapsedMs}ms: ${e.javaClass.simpleName}: ${e.message}")
-            port.showToast(UserMessages.UNEXPECTED, longDuration = true)
+            port.showError(UserMessages.UNEXPECTED)
         } finally {
             runCatching { port.onAiReplacementFinished() }
             if (activeRequestId == requestId) {

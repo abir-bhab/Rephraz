@@ -24,7 +24,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 
 /**
- * ViewModel for the Home (Dashboard) screen.
+ * ViewModel for the Home (Dashboard) and Setup & Permissions screens.
  *
  * Bridges [AppContainer.setupManager], [AppContainer.engineStateRepository],
  * [AppContainer.quotaTracker], OS-kill detection, and live system checks.
@@ -43,6 +43,7 @@ class DashboardViewModel(private val container: AppContainer) : ViewModel() {
         val isBatteryOptimizationIgnored: Boolean = false,
         val activeProviderKeyCount: Int = 0,
         val totalKeyCount: Int = 0,
+        val isSetupIncomplete: Boolean = false,
         val effectiveModelQuota: ModelQuotaInfo? = null,
         val nextQuotaResetLabel: String = "",
         val setupState: SetupState = SetupState(
@@ -76,7 +77,7 @@ class DashboardViewModel(private val container: AppContainer) : ViewModel() {
     /**
      * Refresh all setup, systems-check, engine state, and diagnostic snapshots.
      * Derives connection state from the canonical [TextReplaceService.isServiceConnected]
-     * source shared with Diagnostics so Home never reports Inactive while Connected (Item 8).
+     * source shared with Diagnostics so Home never reports Inactive while Connected.
      */
     fun refreshState() {
         val serviceConnected = runCatching { TextReplaceService.isServiceConnected() }
@@ -86,6 +87,10 @@ class DashboardViewModel(private val container: AppContainer) : ViewModel() {
             .getOrDefault(false)
         val isEnabled = serviceConnected || checkAccessibilityServiceEnabled()
         val batteryExempt = checkBatteryOptimizationIgnored()
+
+        if (serviceConnected) {
+            OnboardingViewModel.markSetupEverCompleted(appContext)
+        }
 
         if (isEnabled && !serviceConnected) {
             if (!lastLoggedOsKilled) {
@@ -119,12 +124,20 @@ class DashboardViewModel(private val container: AppContainer) : ViewModel() {
         val batteryExempt = batteryExemptOverride ?: engineSnap.systemsCheck.isBatteryOptimizationExempt
         val healthSummary = runCatching { ServiceDiagnostics.healthSnapshot().formatOneLine() }.getOrDefault("")
 
+        if (isConnected) {
+            OnboardingViewModel.markSetupEverCompleted(appContext)
+        }
+
         val activeKeys = runCatching {
             container.keyManager.getKeys(engineSnap.activeProvider).size
         }.getOrDefault(0)
         val totalKeys = runCatching {
             KeyManager.Provider.entries.sumOf { container.keyManager.getKeys(it).size }
         }.getOrDefault(0)
+
+        val setupEverCompleted = OnboardingViewModel.isSetupEverCompleted(appContext)
+        val skippedIncomplete = OnboardingViewModel.isSkippedOnboardingIncomplete(appContext)
+        val isSetupIncomplete = !isConnected && !setupEverCompleted && (skippedIncomplete || totalKeys == 0)
 
         // Today's Limit reflects the active provider's selected model
         val activeModelId = engineSnap.effectiveModel
@@ -148,7 +161,7 @@ class DashboardViewModel(private val container: AppContainer) : ViewModel() {
             )
         }.onFailure { err ->
             runCatching { Log.w(TAG, "Reset-time format failed", err) }
-        }.getOrDefault("tomorrow")
+        }.getOrDefault("midnight")
 
         _state.value = DashboardState(
             isAccessibilityEnabled = isEnabled,
@@ -156,6 +169,7 @@ class DashboardViewModel(private val container: AppContainer) : ViewModel() {
             isBatteryOptimizationIgnored = batteryExempt,
             activeProviderKeyCount = activeKeys,
             totalKeyCount = totalKeys,
+            isSetupIncomplete = isSetupIncomplete,
             effectiveModelQuota = effectiveQuota,
             nextQuotaResetLabel = resetLabel,
             setupState = engineSnap.setupState,

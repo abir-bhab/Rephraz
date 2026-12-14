@@ -436,6 +436,25 @@ class ModelPreferences private constructor(
     }
 
     /**
+     * Re-key per-command model pins when built-in triggers are renamed in place (e.g., `?answer` -> `?ans`).
+     * Never overwrites an existing pin already bound to the target trigger.
+     */
+    fun rekeyCommandOverrides(renames: Map<String, String>) {
+        if (renames.isEmpty()) return
+        synchronized(lock) {
+            for ((oldRaw, newRaw) in renames) {
+                val oldNorm = normalizeTrigger(oldRaw)
+                val newNorm = normalizeTrigger(newRaw)
+                if (oldNorm.isEmpty() || newNorm.isEmpty() || oldNorm == newNorm) continue
+                val existingPin = commandOverrides.remove(oldNorm) ?: continue
+                if (!commandOverrides.containsKey(newNorm)) {
+                    commandOverrides[newNorm] = existingPin
+                }
+            }
+        }
+    }
+
+    /**
      * Build the single-model execution plan for [provider] and optional [trigger].
      *
      * Manual selection contract:

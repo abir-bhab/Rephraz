@@ -374,18 +374,14 @@ class RequestContractTest {
             lower.contains("translation faithfulness rule") && lower.contains("target language")
         )
 
-        // Collect every built-in AI command from Rephraz_commands.json + AiCommand enum + aliases
+        // Collect every built-in AI command from Rephraz_commands.json + AiCommand enum (one trigger each)
         val jsonFile = listOf(
             File("src/main/assets/Rephraz_commands.json"),
             File("app/src/main/assets/Rephraz_commands.json")
         ).first { it.exists() }
         val jsonArray = JSONArray(jsonFile.readText())
 
-        val allCommands = linkedMapOf<String, String>(
-            "?short" to AiCommand.SHORTEN.instruction,
-            "?op" to AiCommand.OPT.instruction,
-            "?hum" to AiCommand.HUMAN.instruction
-        )
+        val allCommands = linkedMapOf<String, String>()
         for (cmd in AiCommand.entries) {
             allCommands[cmd.trigger.lowercase()] = cmd.instruction
         }
@@ -398,7 +394,7 @@ class RequestContractTest {
                 allCommands[trigger] = prompt
             }
         }
-        assertTrue("Expected at least 51 AI commands/aliases, found ${allCommands.size}", allCommands.size >= 51)
+        assertEquals("Expected exact 32 visible triggers (one trigger per command)", 32, allCommands.size)
 
         val client = createClient(speedMode = SpeedMode.FAST, pinnedModel = null)
         val samplePayload = "Alice owes Bob $45 for the May 12 dinner."

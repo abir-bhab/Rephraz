@@ -58,10 +58,9 @@ import com.abirhasanakib.rephraz.ui.viewmodel.CommandsViewModel
 import kotlinx.coroutines.delay
 
 /**
- * Interactive Playground segment inside the Commands tab.
- *
- * Allows testing any AI command with the active global Speed mode against sample text
- * through the real provider pipeline. Never displays latency timers or Writing Modes.
+ * Restored Playground segment inside the Commands tab (Item 11):
+ * Command dropdown + Speed dropdown side by side, prompt preview, Before card,
+ * full-width white Run Test pill, After + Copy Result. No chips, no "More", no segmented bar.
  */
 @Composable
 fun PlaygroundPanel(
@@ -85,14 +84,17 @@ fun PlaygroundPanel(
     }
 
     val selectedCommand = remember(commands, state.selectedTrigger) {
-        commands.find { it.trigger.equals(state.selectedTrigger, ignoreCase = true) }
+        commands.find {
+            it.trigger.equals(state.selectedTrigger, ignoreCase = true)
+        }
     }
+    val selectedDisplayTrigger = selectedCommand?.trigger ?: state.selectedTrigger
 
     Column(
         modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(RephrazSpacing.CardGap)
     ) {
-        // 1. Setup Card: Command + Speed (NO Writing Modes)
+        // 1. Setup Card: Command + Speed dropdowns side by side + prompt preview
         RephrazCard(verticalSpacing = RephrazSpacing.GutterMd) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -110,7 +112,7 @@ fun PlaygroundPanel(
                     )
                     Box {
                         DropdownTriggerField(
-                            value = state.selectedTrigger,
+                            value = selectedDisplayTrigger,
                             monospace = true,
                             expanded = commandMenuExpanded,
                             enabled = !state.isRunning,
@@ -121,34 +123,50 @@ fun PlaygroundPanel(
                             onDismissRequest = { commandMenuExpanded = false },
                             modifier = Modifier.background(RephrazColors.SurfaceElevated)
                         ) {
-                            val items = commands.map { it.trigger }.ifEmpty { listOf("${triggerPrefix}fix") }
-                            items.forEach { trigger ->
-                                val isSelected = trigger.equals(state.selectedTrigger, ignoreCase = true)
+                            if (commands.isEmpty()) {
+                                val fallback = "${triggerPrefix}fix"
                                 DropdownMenuItem(
                                     text = {
                                         Text(
-                                            text = trigger,
+                                            text = fallback,
                                             style = RephrazTextStyles.MonoSm,
-                                            color = if (isSelected) RephrazColors.Mint else RephrazColors.OnSurface
+                                            color = RephrazColors.Mint
                                         )
                                     },
-                                    trailingIcon = if (isSelected) {
-                                        {
-                                            Icon(
-                                                imageVector = Icons.Rounded.Check,
-                                                contentDescription = null,
-                                                tint = RephrazColors.Mint,
-                                                modifier = Modifier.size(16.dp)
-                                            )
-                                        }
-                                    } else {
-                                        null
-                                    },
                                     onClick = {
-                                        viewModel.selectPlaygroundTrigger(trigger)
+                                        viewModel.selectPlaygroundTrigger(fallback)
                                         commandMenuExpanded = false
                                     }
                                 )
+                            } else {
+                                commands.forEach { cmd ->
+                                    val isSelected = cmd.trigger.equals(state.selectedTrigger, ignoreCase = true)
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                text = cmd.trigger,
+                                                style = RephrazTextStyles.MonoSm,
+                                                color = if (isSelected) RephrazColors.Mint else RephrazColors.OnSurface
+                                            )
+                                        },
+                                        trailingIcon = if (isSelected) {
+                                            {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.Check,
+                                                    contentDescription = null,
+                                                    tint = RephrazColors.Mint,
+                                                    modifier = Modifier.size(16.dp)
+                                                )
+                                            }
+                                        } else {
+                                            null
+                                        },
+                                        onClick = {
+                                            viewModel.selectPlaygroundTrigger(cmd.trigger)
+                                            commandMenuExpanded = false
+                                        }
+                                    )
+                                }
                             }
                         }
                     }
@@ -262,7 +280,7 @@ fun PlaygroundPanel(
                         trackColor = RephrazColors.SurfaceElevated
                     )
                     Text(
-                        text = "Running ${state.selectedTrigger}…",
+                        text = "Running $selectedDisplayTrigger…",
                         style = RephrazTextStyles.BodyMd,
                         color = RephrazColors.OnSurfaceMuted
                     )

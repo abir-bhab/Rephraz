@@ -62,6 +62,12 @@ class KeyManagerViewModel(
     private val _isFetchingModels = MutableStateFlow(false)
     val isFetchingModels: StateFlow<Boolean> = _isFetchingModels.asStateFlow()
 
+    private val _isValidatingKey = MutableStateFlow(false)
+    val isValidatingKey: StateFlow<Boolean> = _isValidatingKey.asStateFlow()
+
+    private val _replaceError = MutableStateFlow<String?>(null)
+    val replaceError: StateFlow<String?> = _replaceError.asStateFlow()
+
     // ── Form State ──
 
     private val _formState = MutableStateFlow(
@@ -99,6 +105,10 @@ class KeyManagerViewModel(
 
     fun clearToast() {
         _toastMessage.value = null
+    }
+
+    fun clearReplaceError() {
+        _replaceError.value = null
     }
 
     fun keyStatusFor(provider: Provider): KeyStatus {
@@ -207,33 +217,146 @@ class KeyManagerViewModel(
 
     // ── Key Operations ──
 
+    /**
+     * Validate the candidate key live against the provider before saving.
+     * Invalid keys, no-credit keys, and offline failures are NEVER saved.
+     */
     fun addKey() {
+        if (_isValidatingKey.value) return
         val current = _formState.value
         val key = current.newKeyText.trim()
 
         if (key.isEmpty()) {
-            _formState.value = current.copy(error = "Paste an API key first")
+            _formState.value = current.copy(error = "Paste an API key first.")
             return
         }
 
         if (key.length < 8) {
-            _formState.value = current.copy(error = "API key looks too short")
+            _formState.value = current.copy(error = "This key is invalid. Check it and try again.")
             return
         }
 
-        if (current.selectedProvider == Provider.OPENAI && current.customBaseUrl.isNotBlank()) {
-            keyManager.setOpenAiBaseUrl(current.customBaseUrl.trim())
-        }
+        val provider = current.selectedProvider
+        val baseUrl = current.customBaseUrl.trim().ifEmpty { keyManager.getOpenAiBaseUrl() }
 
-        val activeHadNoKeys = !keyManager.hasKeys(keyManager.getActiveProvider())
-        keyManager.addKey(current.selectedProvider, key)
-        if (activeHadNoKeys) {
-            keyManager.setActiveProvider(current.selectedProvider)
+        _isValidatingKey.value = true
+        _formState.value = current.copy(error = null)
+
+        viewModelScope.launch {
+            try {
+                when (val outcome = aiProviderClient.validateCandidateKey(provider, key, baseUrl)) {
+                    is AiProviderClient.KeyValidationOutcome.Valid -> {
+                        if (provider == Provider.OPENAI && current.customBaseUrl.isNotBlank()) {
+                            keyManager.setOpenAiBaseUrl(current.customBaseUrl.trim())
+                        }
+                        val activeHadNoKeys = !keyManager.hasKeys(keyManager.getActiveProvider())
+                        keyManager.addKey(provider, key)
+                        if (activeHadNoKeys) {
+                            keyManager.setActiveProvider(provider)
+                        }
+                        if (outcome.models.isNotEmpty()) {
+                            modelPreferences.updateFetchedModels(provider, outcome.models)
+                        }
+                        engineStateRepository?.recordKeyValidationResult(provider, true)
+                        engineStateRepository?.refresh()
+                        refreshKeyStatuses()
+                        _formState.value = _formState.value.copy(newKeyText = "", error = null)
+                        _toastMessage.value = "Key added for ${provider.displayName}"
+                    }
+                    is AiProviderClient.KeyValidationOutcome.InvalidKey -> {
+                        _formState.value = _formState.value.copy(
+                            error = "This key is invalid. Check it and try again."
+                        )
+                    }
+                    is AiProviderClient.KeyValidationOutcome.NoCredits -> {
+                        _formState.value = _formState.value.copy(
+                            error = "This key is valid, but your account has no credits left."
+                        )
+                    }
+                    is AiProviderClient.KeyValidationOutcome.NoConnection -> {
+                        _formState.value = _formState.value.copy(
+                            error = "No connection. Check your internet and try again."
+                        )
+                    }
+                    is AiProviderClient.KeyValidationOutcome.OtherError -> {
+                        _formState.value = _formState.value.copy(
+                            error = outcome.message.ifBlank { "This key is invalid. Check it and try again." }
+                        )
+                    }
+                }
+            } finally {
+                _isValidatingKey.value = false
+            }
         }
-        _formState.value = current.copy(newKeyText = "", error = null)
-        engineStateRepository?.refresh()
-        refreshKeyStatuses()
-        _toastMessage.value = "Key added for ${current.selectedProvider.displayName}"
+    }
+
+    /**
+     * Validate a replacement key live before swapping out [oldKey].
+     * If validation fails, the existing saved key stays intact.
+     */
+    fun replaceKey(
+        provider: Provider,
+        oldKey: String,
+        newKey: String,
+        customBaseUrl: String?,
+        onSuccess: () -> Unit
+    ) {
+        if (_isValidatingKey.value) return
+        val trimmed = newKey.trim()
+        if (trimmed.isEmpty()) {
+            _replaceError.value = "Paste a new API key first."
+            return
+        }
+        if (trimmed.length < 8) {
+            _replaceError.value = "This key is invalid. Check it and try again."
+            return
+        }
+        val cleanBaseUrl = customBaseUrl?.trim().orEmpty().ifEmpty { keyManager.getOpenAiBaseUrl() }
+
+        _isValidatingKey.value = true
+        _replaceError.value = null
+
+        viewModelScope.launch {
+            try {
+                when (val outcome = aiProviderClient.validateCandidateKey(provider, trimmed, cleanBaseUrl)) {
+                    is AiProviderClient.KeyValidationOutcome.Valid -> {
+                        if (provider == Provider.OPENAI && !customBaseUrl.isNullOrBlank()) {
+                            keyManager.setOpenAiBaseUrl(cleanBaseUrl)
+                            _formState.value = _formState.value.copy(customBaseUrl = cleanBaseUrl)
+                        }
+                        if (trimmed != oldKey.trim()) {
+                            keyManager.removeKey(provider, oldKey)
+                            keyManager.addKey(provider, trimmed)
+                        }
+                        if (outcome.models.isNotEmpty()) {
+                            modelPreferences.updateFetchedModels(provider, outcome.models)
+                        }
+                        engineStateRepository?.recordKeyValidationResult(provider, true)
+                        engineStateRepository?.refresh()
+                        refreshKeyStatuses()
+                        _replaceError.value = null
+                        _toastMessage.value = "Key replaced"
+                        onSuccess()
+                    }
+                    is AiProviderClient.KeyValidationOutcome.InvalidKey -> {
+                        _replaceError.value = "This key is invalid. Check it and try again."
+                    }
+                    is AiProviderClient.KeyValidationOutcome.NoCredits -> {
+                        _replaceError.value = "This key is valid, but your account has no credits left."
+                    }
+                    is AiProviderClient.KeyValidationOutcome.NoConnection -> {
+                        _replaceError.value = "No connection. Check your internet and try again."
+                    }
+                    is AiProviderClient.KeyValidationOutcome.OtherError -> {
+                        _replaceError.value = outcome.message.ifBlank {
+                            "This key is invalid. Check it and try again."
+                        }
+                    }
+                }
+            } finally {
+                _isValidatingKey.value = false
+            }
+        }
     }
 
     fun removeKey(provider: Provider, apiKey: String) {
@@ -337,12 +460,15 @@ class KeyManagerViewModel(
     }
 
     /**
-     * Mask an API key showing ONLY the last 4 characters.
+     * Mask an API key for display (e.g. `AIza••••••••39Kf` or `gsk_••••••••82Lm`).
      */
     fun maskKey(key: String): String {
         val trimmed = key.trim()
         if (trimmed.length <= 4) return "••••"
-        return "•••••••• ${trimmed.takeLast(4)}"
+        if (trimmed.length >= 12) {
+            return "${trimmed.take(4)}••••••••${trimmed.takeLast(4)}"
+        }
+        return "••••••••${trimmed.takeLast(4)}"
     }
 
     fun providerKeyPortalUrl(provider: Provider): String = when (provider) {

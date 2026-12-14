@@ -121,14 +121,7 @@ class TextReplaceFlowStressTest {
 
     private fun loadFullProductionRegistry(): CommandRegistry {
         val builder = CommandRegistry.Builder()
-            .registerLocalTriggers("?undo", "/undo", "?redo", "/redo", "?cut", "/cut")
-            .register("?short", AiCommand.SHORTEN.instruction, isAi = true, isBuiltInAi = true)
-            .register("?op", AiCommand.OPT.instruction, isAi = true, isBuiltInAi = true)
-            .register("?hum", AiCommand.HUMAN.instruction, isAi = true, isBuiltInAi = true)
-
-        for (cmd in AiCommand.entries) {
-            builder.register(cmd.trigger, cmd.instruction, isAi = true, isBuiltInAi = true)
-        }
+            .registerLocalTriggers("?copy", "?cut", "?paste", "?undo", "?redo")
 
         val jsonFile = listOf(
             File("src/main/assets/Rephraz_commands.json"),
@@ -170,11 +163,11 @@ class TextReplaceFlowStressTest {
 
         val port = FakeTextFieldPort()
         val triggers = listOf(
-            "?fix", "?human", "?slang", "?imp", "?slgn",
-            "?formal", "?casual", "?shorten", "?short", "?rewrite",
-            "?opt", "?op", "?hum", "?red", "?friendly",
-            "?expand", "?simple", "?fluent", "?summary", "?explain",
-            "?grammar", "?bullet", "?confident", "?neutral", "?fix"
+            "?fix", "?human", "?slang", "?improve", "?ans",
+            "?formal", "?casual", "?short", "?rewrite", "?reply",
+            "?opt", "?cmt", "?frnd", "?grammar", "?summary",
+            "?expand", "?simple", "?en", "?bn", "?idea",
+            "?why", "?fact", "?key", "?play", "?fix"
         )
 
         triggers.forEachIndexed { i, trigger ->
@@ -253,7 +246,7 @@ class TextReplaceFlowStressTest {
 
         // 3. Different text immediately clears cooldown and succeeds!
         nowMs += 100L
-        port.type("second try ?imp ")
+        port.type("second try ?improve ")
         assertTrue(coordinator.onTextCandidates(listOf(port.text), port))
         advanceUntilIdle()
         assertEquals("Recovered #3: second try", port.text)
@@ -310,9 +303,9 @@ class TextReplaceFlowStressTest {
             AiResult.Success("AI$idx($text)")
         }
         val registry = CommandRegistry.Builder()
-            .registerLocalTriggers("?undo", "?redo", "?cut")
+            .registerLocalTriggers("?copy", "?cut", "?paste", "?undo", "?redo")
             .register("?fix", AiCommand.FIX.instruction, isAi = true, isBuiltInAi = true)
-            .register("?imp", AiCommand.IMP.instruction, isAi = true, isBuiltInAi = true)
+            .register("?improve", AiCommand.IMPROVE.instruction, isAi = true, isBuiltInAi = true)
             .register("?sig", "Best regards, Abir", isAi = false, fromDatabase = true)
             .build()
 
@@ -331,9 +324,9 @@ class TextReplaceFlowStressTest {
         advanceUntilIdle()
         assertEquals("AI1(hello wrld)", port.text)
 
-        // Step 2: ?imp
+        // Step 2: ?improve
         nowMs += 500L
-        port.type("${port.text} ?imp ")
+        port.type("${port.text} ?improve ")
         assertTrue(coordinator.onTextCandidates(listOf(port.text), port))
         advanceUntilIdle()
         assertEquals("AI2(AI1(hello wrld))", port.text)
@@ -508,10 +501,12 @@ class TextReplaceFlowStressTest {
         assertTrue("?slang must be in JSON", "?slang" in testedTriggers)
         assertTrue("?human must be in JSON", "?human" in testedTriggers)
         assertTrue("?fix must be in JSON", "?fix" in testedTriggers)
-        assertTrue("?bangla must be in JSON", "?bangla" in testedTriggers)
+        assertTrue("?bn must be in JSON", "?bn" in testedTriggers)
         assertTrue("?banglish must be in JSON", "?banglish" in testedTriggers)
-        assertTrue("?english must be in JSON", "?english" in testedTriggers)
+        assertTrue("?en must be in JSON", "?en" in testedTriggers)
         assertTrue("?translate must be in JSON", "?translate" in testedTriggers)
+        assertFalse("Old full form ?bangla must not be in bundled JSON", "?bangla" in testedTriggers)
+        assertFalse("Old full form ?english must not be in bundled JSON", "?english" in testedTriggers)
         assertFalse("Legacy abbreviated ?imp must not be in new bundled JSON", "?imp" in testedTriggers)
         assertFalse("Legacy abbreviated ?slgn must not be in new bundled JSON", "?slgn" in testedTriggers)
         assertEquals(arr.length(), client.callCount.get())
@@ -535,7 +530,7 @@ class TextReplaceFlowStressTest {
         val port = FakeTextFieldPort()
 
         // 1. AI replacement: 40-char sentence -> "Concise sentence."
-        port.type("this is a very long sentence with filler ?shorten ")
+        port.type("this is a very long sentence with filler ?short ")
         assertTrue(coordinator.onTextCandidates(listOf(port.text), port))
         advanceUntilIdle()
         assertEquals("Concise sentence.", port.text)
@@ -846,7 +841,7 @@ class TextReplaceFlowStressTest {
         runCurrent()
         assertTrue(coordinator.isReplacing)
 
-        port.type("second request ?imp ")
+        port.type("second request ?improve ")
         assertFalse(coordinator.onTextCandidates(listOf(port.text), port))
         assertEquals(1, port.toasts.count { it == UserMessages.STILL_PROCESSING })
         advanceUntilIdle()

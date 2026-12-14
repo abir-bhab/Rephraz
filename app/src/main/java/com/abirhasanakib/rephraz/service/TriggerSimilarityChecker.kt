@@ -21,8 +21,7 @@ import kotlin.math.abs
  */
 object TriggerSimilarityChecker {
 
-    val LOCAL_ENGINE_BODIES: List<String> = listOf("undo", "redo", "cut")
-    private val SHORT_BUILTIN_ALIASES: List<String> = listOf("short", "op", "hum")
+    val LOCAL_ENGINE_BODIES: List<String> = listOf("copy", "cut", "paste", "replace", "undo", "redo")
 
     enum class SimilarityReason {
         PARAMETER_BASE,
@@ -47,8 +46,8 @@ object TriggerSimilarityChecker {
     }
 
     /**
-     * Collect all active existing triggers (local engine commands `?undo`/`?redo`/`?cut`,
-     * built-in AI presets/commands, and all Room commands + snippets) formatted with [activePrefix].
+     * Collect all active existing triggers (local engine commands `?copy`/`?cut`/`?paste`/`?replace`/`?undo`/`?redo`,
+     * optional built-in AI commands, and all Room commands + snippets) formatted with [activePrefix].
      *
      * When editing an existing command/snippet, pass [excludeId] and [excludeOriginalTrigger]
      * so the command being edited never flags itself.
@@ -75,13 +74,14 @@ object TriggerSimilarityChecker {
             byBody.putIfAbsent(body, "$prefix$body")
         }
 
-        // 1. Local engine triggers (?undo, ?redo, ?cut)
+        // 1. Local engine triggers (?copy, ?cut, ?paste, ?replace, ?undo, ?redo)
         LOCAL_ENGINE_BODIES.forEach { addBody(it) }
 
-        // 2. Built-in AI commands & engine presets
+        // 2. Visible built-in AI commands (when requested)
         if (includeBuiltInPresets) {
-            SHORT_BUILTIN_ALIASES.forEach { addBody(it) }
-            AiCommand.entries.forEach { addBody(it.trigger) }
+            AiCommand.entries.forEach { cmd ->
+                addBody(cmd.trigger)
+            }
         }
 
         // 3. All Room commands and snippets (excluding the row being edited)

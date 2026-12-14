@@ -4,22 +4,20 @@ package com.abirhasanakib.rephraz.ui.screen
 import android.widget.Toast
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.Icon
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -29,21 +27,17 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.abirhasanakib.rephraz.ui.components.RephrazCard
-import com.abirhasanakib.rephraz.ui.components.RephrazDestructiveButton
-import com.abirhasanakib.rephraz.ui.components.RephrazPillChip
 import com.abirhasanakib.rephraz.ui.components.RephrazPrimaryButton
 import com.abirhasanakib.rephraz.ui.components.RephrazScreenHeader
-import com.abirhasanakib.rephraz.ui.components.RephrazTextField
 import com.abirhasanakib.rephraz.ui.theme.RephrazColors
+import com.abirhasanakib.rephraz.ui.theme.RephrazRadius
 import com.abirhasanakib.rephraz.ui.theme.RephrazSpacing
 import com.abirhasanakib.rephraz.ui.theme.RephrazTextStyles
 import com.abirhasanakib.rephraz.ui.viewmodel.CommandsViewModel
 
 /**
- * Full-screen contextual Add / Edit Snippet screen (no bottom navigation bar).
+ * Full-screen contextual Add / Edit Snippet screen matching final Screen 14 (no bottom bar).
  */
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun AddSnippetScreen(
     viewModel: CommandsViewModel,
@@ -77,26 +71,53 @@ fun AddSnippetScreen(
             .verticalScroll(rememberScrollState())
             .imePadding()
             .padding(horizontal = RephrazSpacing.PageMargin, vertical = RephrazSpacing.GutterXl),
-        verticalArrangement = Arrangement.spacedBy(RephrazSpacing.SectionGap)
+        verticalArrangement = Arrangement.spacedBy(28.dp)
     ) {
         RephrazScreenHeader(
             title = if (isEditingRoute) "Edit Snippet" else "Add Snippet",
             onBack = onNavigateBack
         )
 
-        RephrazCard(verticalSpacing = RephrazSpacing.GutterLg) {
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterLg)
+        ) {
+            // Trigger field (surface-card fill, mint monospace text matching Screen 14)
             Column(verticalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterXs)) {
-                RephrazTextField(
+                OutlinedTextField(
                     value = form.trigger,
                     onValueChange = viewModel::updateSnippetTrigger,
-                    label = "Code",
-                    placeholder = "${triggerPrefix}email",
-                    errorText = form.triggerError,
-                    monospace = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    enabled = !form.isSaving,
                     singleLine = true,
-                    enabled = !form.isSaving
+                    isError = form.triggerError != null,
+                    textStyle = RephrazTextStyles.MonoMd.copy(color = RephrazColors.Mint),
+                    placeholder = {
+                        Text(
+                            text = "${triggerPrefix}addr",
+                            style = RephrazTextStyles.MonoMd,
+                            color = RephrazColors.OnSurfaceMuted
+                        )
+                    },
+                    shape = RoundedCornerShape(RephrazRadius.Md),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedContainerColor = RephrazColors.SurfaceCard,
+                        unfocusedContainerColor = RephrazColors.SurfaceCard,
+                        errorContainerColor = RephrazColors.SurfaceCard,
+                        focusedBorderColor = RephrazColors.Mint,
+                        unfocusedBorderColor = RephrazColors.BorderSubtle,
+                        errorBorderColor = RephrazColors.Danger,
+                        cursorColor = RephrazColors.Mint
+                    )
                 )
-                if (form.triggerError == null && !form.triggerWarning.isNullOrBlank()) {
+
+                if (form.triggerError != null) {
+                    Text(
+                        text = form.triggerError!!,
+                        style = RephrazTextStyles.BodySm,
+                        color = RephrazColors.Danger
+                    )
+                } else if (!form.triggerWarning.isNullOrBlank()) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.Top,
@@ -119,44 +140,49 @@ fun AddSnippetScreen(
                 }
             }
 
-            RephrazTextField(
-                value = form.body,
-                onValueChange = viewModel::updateSnippetBody,
-                label = "Text it expands to",
-                placeholder = "hello@example.com",
-                errorText = form.bodyError,
-                singleLine = false,
-                minLines = 4,
-                maxLines = 8,
-                enabled = !form.isSaving
-            )
-
-            Column(verticalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterSm)) {
-                Text(
-                    text = "Category (optional)",
-                    style = RephrazTextStyles.LabelMd,
-                    color = RephrazColors.OnSurfaceMuted
-                )
-                FlowRow(
+            // Snippet expansion text field
+            Column(verticalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterXs)) {
+                OutlinedTextField(
+                    value = form.body,
+                    onValueChange = viewModel::updateSnippetBody,
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterSm),
-                    verticalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterSm)
-                ) {
-                    CommandsViewModel.SNIPPET_ASSIGNABLE_CATEGORIES.forEach { category ->
-                        RephrazPillChip(
-                            text = category,
-                            selected = form.category.equals(category, ignoreCase = true),
-                            onClick = { viewModel.updateSnippetCategory(category) },
-                            enabled = !form.isSaving
+                    enabled = !form.isSaving,
+                    singleLine = false,
+                    minLines = 4,
+                    maxLines = 8,
+                    isError = form.bodyError != null,
+                    textStyle = RephrazTextStyles.BodyMd.copy(color = RephrazColors.OnSurface),
+                    placeholder = {
+                        Text(
+                            text = "742 Maple Street, Austin, TX",
+                            style = RephrazTextStyles.BodyMd,
+                            color = RephrazColors.OnSurfaceMuted
                         )
-                    }
+                    },
+                    shape = RoundedCornerShape(RephrazRadius.Md),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedContainerColor = RephrazColors.SurfaceCard,
+                        unfocusedContainerColor = RephrazColors.SurfaceCard,
+                        errorContainerColor = RephrazColors.SurfaceCard,
+                        focusedBorderColor = RephrazColors.Mint,
+                        unfocusedBorderColor = RephrazColors.BorderSubtle,
+                        errorBorderColor = RephrazColors.Danger,
+                        cursorColor = RephrazColors.Mint
+                    )
+                )
+                if (form.bodyError != null) {
+                    Text(
+                        text = form.bodyError!!,
+                        style = RephrazTextStyles.BodySm,
+                        color = RephrazColors.Danger
+                    )
                 }
             }
 
             val saveLabel = when {
-                form.isSaving -> "Saving…"
+                form.isSaving -> "Saving..."
                 form.triggerError == null && !form.triggerWarning.isNullOrBlank() -> "Save anyway"
-                else -> "Save"
+                else -> "Save Snippet"
             }
             RephrazPrimaryButton(
                 text = saveLabel,
@@ -164,21 +190,6 @@ fun AddSnippetScreen(
                 enabled = !form.isSaving && form.triggerError == null,
                 modifier = Modifier.fillMaxWidth()
             )
-
-            if (form.isEditing) {
-                RephrazDestructiveButton(
-                    text = "Delete",
-                    onClick = { viewModel.deleteEditingSnippet(onDeleted = onNavigateBack) },
-                    enabled = !form.isSaving,
-                    modifier = Modifier.fillMaxWidth(),
-                    contentPadding = PaddingValues(
-                        horizontal = RephrazSpacing.GutterXl,
-                        vertical = RephrazSpacing.GutterMd
-                    )
-                )
-            }
         }
-
-        Spacer(modifier = Modifier.height(RephrazSpacing.GutterLg))
     }
 }
