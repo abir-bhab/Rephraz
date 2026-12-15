@@ -291,8 +291,8 @@ class SameIdUpgradeProofTest {
                 assertTrue("Built-in ?fix command must remain AI", builtInFix!!.isAi)
                 val totalRows = container.snippetRepository.count()
                 assertTrue(
-                    "Expected built-in (32) + custom (2) rows (>= 34) after upgrade, got $totalRows",
-                    totalRows >= 34
+                    "Expected built-in (33) + custom (2) rows (>= 35) after upgrade, got $totalRows",
+                    totalRows >= 35
                 )
 
                 Log.i(
@@ -342,14 +342,14 @@ class SameIdUpgradeProofTest {
                 // EncryptedSharedPreferences stores 2 Tink keysets + encrypted active_provider + gemini_keys
                 val stringEntryCount = Regex("<string\\s").findAll(content).count()
                 if (stringEntryCount >= 4 && content != secureContentBeforeAdd) {
-                    Thread.sleep(250L)
+                    settleUi()
                     return
                 }
             }
             if (fallbackFile.exists() && fallbackFile.length() > 0L) {
                 val content = runCatching { fallbackFile.readText() }.getOrDefault("")
                 if (content.contains(DUMMY_TEST_KEY)) {
-                    Thread.sleep(250L)
+                    settleUi()
                     return
                 }
             }

@@ -133,11 +133,14 @@ fun OnboardingScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(RephrazColors.Surface)
-            .statusBarsPadding()
-            .navigationBarsPadding()
-            .padding(horizontal = RephrazSpacing.PageMargin, vertical = RephrazSpacing.GutterLg)
+            .padding(
+                start = RephrazSpacing.PageMargin,
+                end = RephrazSpacing.PageMargin,
+                top = 4.dp,
+                bottom = RephrazSpacing.GutterMd
+            )
     ) {
-        // Pinned very top: Step dots + Skip for now
+        // Pinned very top safe area: Step dots + Skip for now (Item 6)
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -194,8 +197,8 @@ fun OnboardingScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .verticalScroll(rememberScrollState())
-                        .padding(vertical = RephrazSpacing.GutterMd),
-                    verticalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterLg)
+                        .padding(vertical = RephrazSpacing.GutterSm),
+                    verticalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterMd)
                 ) {
                     when (step) {
                         OnboardingViewModel.STEP_SEE_IT_WORK -> {
@@ -206,7 +209,7 @@ fun OnboardingScreen(
                             Step2TurnOnBody(
                                 setupState = setupState,
                                 triggerPrefix = triggerPrefix,
-                                hideRestrictedSettingsCard = escape,
+                                hideRestrictedSettingsCard = escape || !setupState.needsRestrictedSettingsStep,
                                 onOpenAppSettings = {
                                     viewModel.markRestrictedSettingsOpened()
                                     openSystemIntentSafely(
@@ -222,6 +225,9 @@ fun OnboardingScreen(
                                         context = context,
                                         intent = SettingsIntents.createAccessibilitySettingsIntent(context.packageName)
                                     )
+                                },
+                                onOpenBatterySettings = {
+                                    SettingsIntents.openBatteryOptimizationSettings(context)
                                 }
                             )
                         }
@@ -393,11 +399,16 @@ private fun Step2TurnOnBody(
     hideRestrictedSettingsCard: Boolean,
     onOpenAppSettings: () -> Unit,
     onTapEscape: () -> Unit,
-    onOpenAccessibilitySettings: () -> Unit
+    onOpenAccessibilitySettings: () -> Unit,
+    onOpenBatterySettings: () -> Unit
 ) {
     val restrictedStep = setupState.steps.find { it.id == SetupStepId.ALLOW_RESTRICTED_SETTINGS }
-    val step1Done = hideRestrictedSettingsCard || restrictedStep?.isCompleted == true
+    val accessibilityStep = setupState.steps.find { it.id == SetupStepId.ENABLE_ACCESSIBILITY }
+    val restrictedProvenCompleted = restrictedStep?.isCompleted == true
+    val accessibilityUnlocked = hideRestrictedSettingsCard || accessibilityStep?.isUnlocked == true
     val isRunning = setupState.isAccessibilityRunning
+    val isBatteryUnrestricted = setupState.isBatteryUnrestricted
+    val cardPadding = PaddingValues(horizontal = RephrazSpacing.GutterLg, vertical = 12.dp)
 
     Column(verticalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterXs)) {
         Text(
@@ -429,22 +440,22 @@ private fun Step2TurnOnBody(
         )
     }
 
-    Column(verticalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterMd)) {
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         if (!hideRestrictedSettingsCard) {
-            // Card 1: Allow restricted settings
+            // Card 1: Allow restricted settings (completed ONLY when truly proven allowed)
             RephrazCard(
-                contentPadding = PaddingValues(RephrazSpacing.GutterLg),
-                verticalSpacing = RephrazSpacing.GutterMd
+                contentPadding = cardPadding,
+                verticalSpacing = 10.dp
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.Top,
                     horizontalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterMd)
                 ) {
-                    OnboardingStepCircle(number = 1, isActive = true, isCompleted = step1Done)
+                    OnboardingStepCircle(number = 1, isActive = true, isCompleted = restrictedProvenCompleted)
                     Column(
                         modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterXs)
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
                     ) {
                         Text(
                             text = "Allow restricted settings",
@@ -461,7 +472,7 @@ private fun Step2TurnOnBody(
 
                 Column(
                     modifier = Modifier.fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterSm),
+                    verticalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterXs),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
                     Surface(
@@ -477,34 +488,36 @@ private fun Step2TurnOnBody(
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(vertical = 10.dp),
+                                .padding(vertical = 9.dp),
                             contentAlignment = Alignment.Center
                         ) {
                             Text(
-                                text = if (step1Done) "Done" else "Open App Settings",
+                                text = if (restrictedProvenCompleted) "Allowed" else "Open App Settings",
                                 style = RephrazTextStyles.LabelMd,
                                 color = RephrazColors.Mint
                             )
                         }
                     }
 
-                    Text(
-                        text = "This option isn't on my phone.",
-                        style = RephrazTextStyles.BodySm.copy(textDecoration = TextDecoration.Underline),
-                        color = RephrazColors.OnSurfaceMuted,
-                        textAlign = TextAlign.Center,
-                        modifier = Modifier
-                            .clickable(onClick = onTapEscape)
-                            .padding(vertical = 2.dp)
-                    )
+                    if (!restrictedProvenCompleted) {
+                        Text(
+                            text = "This option isn't on my phone.",
+                            style = RephrazTextStyles.BodySm.copy(textDecoration = TextDecoration.Underline),
+                            color = RephrazColors.OnSurfaceMuted,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier
+                                .clickable(onClick = onTapEscape)
+                                .padding(vertical = 2.dp)
+                        )
+                    }
                 }
             }
         }
 
-        // Card 2: Turn on Rephraz (remains intact when Allow restricted settings is removed)
+        // Card 2: Turn on accessibility
         RephrazCard(
-            contentPadding = PaddingValues(RephrazSpacing.GutterLg),
-            verticalSpacing = RephrazSpacing.GutterMd
+            contentPadding = cardPadding,
+            verticalSpacing = 10.dp
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -513,15 +526,15 @@ private fun Step2TurnOnBody(
             ) {
                 OnboardingStepCircle(
                     number = if (hideRestrictedSettingsCard) 1 else 2,
-                    isActive = step1Done || isRunning,
+                    isActive = accessibilityUnlocked || isRunning,
                     isCompleted = isRunning
                 )
                 Column(
                     modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterXs)
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
                 ) {
                     Text(
-                        text = "Turn on Rephraz",
+                        text = "Turn on accessibility",
                         style = RephrazTextStyles.TitleSm,
                         color = RephrazColors.OnSurface
                     )
@@ -536,9 +549,50 @@ private fun Step2TurnOnBody(
             RephrazSecondaryButton(
                 text = if (isRunning) "Enabled" else "Open Accessibility Settings",
                 onClick = onOpenAccessibilitySettings,
-                mintStyle = step1Done || isRunning,
+                mintStyle = accessibilityUnlocked || isRunning,
                 modifier = Modifier.fillMaxWidth(),
-                contentPadding = PaddingValues(vertical = 10.dp, horizontal = RephrazSpacing.GutterLg)
+                contentPadding = PaddingValues(vertical = 9.dp, horizontal = RephrazSpacing.GutterLg)
+            )
+        }
+
+        // Card 3: Battery No restrictions
+        RephrazCard(
+            contentPadding = cardPadding,
+            verticalSpacing = 10.dp
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.Top,
+                horizontalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterMd)
+            ) {
+                OnboardingStepCircle(
+                    number = if (hideRestrictedSettingsCard) 2 else 3,
+                    isActive = isRunning || isBatteryUnrestricted,
+                    isCompleted = isBatteryUnrestricted
+                )
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Text(
+                        text = "Battery No restrictions",
+                        style = RephrazTextStyles.TitleSm,
+                        color = RephrazColors.OnSurface
+                    )
+                    Text(
+                        text = "Keep Rephraz active in the background (App info › Power › No restrictions).",
+                        style = RephrazTextStyles.BodySm,
+                        color = RephrazColors.OnSurfaceMuted
+                    )
+                }
+            }
+
+            RephrazSecondaryButton(
+                text = if (isBatteryUnrestricted) "Unrestricted" else "Open Battery Settings",
+                onClick = onOpenBatterySettings,
+                mintStyle = isBatteryUnrestricted || isRunning,
+                modifier = Modifier.fillMaxWidth(),
+                contentPadding = PaddingValues(vertical = 9.dp, horizontal = RephrazSpacing.GutterLg)
             )
         }
     }

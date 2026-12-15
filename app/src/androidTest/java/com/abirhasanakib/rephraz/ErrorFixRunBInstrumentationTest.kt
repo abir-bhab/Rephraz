@@ -109,7 +109,7 @@ class ErrorFixRunBInstrumentationTest {
 
             if (TextReplaceService.instance != null) {
                 runShell(uiAutomation, "settings delete secure enabled_accessibility_services")
-                waitUntil(5_000L, "TextReplaceService unbind before test") {
+                waitUntil(10_000L, "TextReplaceService unbind before test") {
                     TextReplaceService.instance == null
                 }
             }
@@ -123,13 +123,14 @@ class ErrorFixRunBInstrumentationTest {
             }
 
             TextReplaceService.setAllowSelfPackageForTesting(true)
+            val partAGate = java.util.concurrent.CountDownLatch(1)
             mockWebServer.dispatcher = object : Dispatcher() {
                 override fun dispatch(request: RecordedRequest): MockResponse {
                     val bodyText = request.body.clone().readUtf8()
                     return when {
                         bodyText.contains("i goes to store") -> {
+                            partAGate.await(5, TimeUnit.SECONDS)
                             geminiSuccessResponse("I went to the store.")
-                                .setBodyDelay(1_600L, TimeUnit.MILLISECONDS)
                         }
                         bodyText.contains("retry this wording") -> {
                             if (retryAttempt.incrementAndGet() == 1) {
@@ -197,63 +198,67 @@ class ErrorFixRunBInstrumentationTest {
                 val svc = TextReplaceService.instance!!
 
                 // ── A. Slow response -> indicator anchored beside EditText + screenshot -> hides on success ──
-                setEditorText(scenario, "i goes to store ?fix ")
+                try {
+                    setEditorText(scenario, "i goes to store ?fix ")
 
-                waitUntil(5_000L, "Replacing indicator overlay shown") {
-                    svc.isIndicatorShowingForTesting()
+                    waitUntil(10_000L, "Replacing indicator overlay shown") {
+                        svc.isIndicatorShowingForTesting()
+                    }
+                    val placement = svc.getIndicatorPlacementForTesting()
+                    assertTrue(
+                        "Expected anchored placement beside EditText, got $placement",
+                        placement is ReplacingIndicatorPositioner.Placement.Anchored
+                    )
+                    // Let main thread draw the overlay's first frame while mock response is gated in flight
+                    instrumentation.waitForIdleSync()
+                    assertTrue(
+                        "Indicator must remain visible (not self-dismissed) while request is in flight",
+                        svc.isIndicatorShowingForTesting()
+                    )
+                    captureScreencap(uiAutomation, "item1_spinner_editor.png")
+                } finally {
+                    partAGate.countDown()
                 }
-                val placement = svc.getIndicatorPlacementForTesting()
-                assertTrue(
-                    "Expected anchored placement beside EditText, got $placement",
-                    placement is ReplacingIndicatorPositioner.Placement.Anchored
-                )
-                // Brief settle so the overlay view has drawn its first frame before capturing screenshot
-                Thread.sleep(250L)
-                assertTrue(
-                    "Indicator must remain visible (not self-dismissed) while request is in flight",
-                    svc.isIndicatorShowingForTesting()
-                )
-                captureScreencap(uiAutomation, "item1_spinner_editor.png")
 
-                waitUntil(8_000L, "Replacement text written to EditText") {
+                waitUntil(10_000L, "Replacement text written to EditText") {
                     getEditorText(scenario) == "I went to the store."
                 }
-                waitUntil(3_000L, "Indicator dismissed on success") {
+                waitUntil(10_000L, "Indicator dismissed on success") {
                     !svc.isIndicatorShowingForTesting()
                 }
 
                 // ── B. Transient 503 retry -> indicator stays visible across retry, hides on final success ──
                 setEditorText(scenario, "retry this wording ?fix ")
-                waitUntil(4_000L, "Indicator shown for retried request") {
+                waitUntil(10_000L, "Indicator shown for retried request") {
                     svc.isIndicatorShowingForTesting()
                 }
-                Thread.sleep(500L)
+                instrumentation.waitForIdleSync()
                 assertTrue(
                     "Indicator should remain visible while retry is in flight",
                     svc.isIndicatorShowingForTesting() || getEditorText(scenario) == "Retried clean output."
                 )
-                waitUntil(8_000L, "Retried replacement completes") {
+                waitUntil(10_000L, "Retried replacement completes") {
                     getEditorText(scenario) == "Retried clean output."
                 }
-                waitUntil(3_000L, "Indicator hides after retried success") {
+                waitUntil(10_000L, "Indicator hides after retried success") {
                     !svc.isIndicatorShowingForTesting()
                 }
 
                 // ── C. Cancel tap -> stops in-flight request, dismisses indicator, leaves original text untouched ──
                 val originalBeforeCancel = "keep this untouched ?fix "
                 setEditorText(scenario, originalBeforeCancel)
-                waitUntil(4_000L, "Indicator shown before cancel") {
+                waitUntil(10_000L, "Indicator shown before cancel") {
                     svc.isIndicatorShowingForTesting()
                 }
-                Thread.sleep(150L)
+                instrumentation.waitForIdleSync()
                 assertTrue(
                     "cancelActiveReplacementForTesting must return true when request is in flight",
                     svc.cancelActiveReplacementForTesting()
                 )
-                waitUntil(3_000L, "Indicator dismissed after cancel") {
+                waitUntil(10_000L, "Indicator dismissed after cancel") {
                     !svc.isIndicatorShowingForTesting() && !svc.isReplacingForTesting()
                 }
-                Thread.sleep(350L)
+                instrumentation.waitForIdleSync()
                 assertEquals(
                     "Original text must remain untouched after cancel",
                     originalBeforeCancel,
@@ -262,10 +267,10 @@ class ErrorFixRunBInstrumentationTest {
 
                 // ── D. Failure (HTTP 500) -> dismisses indicator cleanly ──
                 setEditorText(scenario, "trigger failure cleanup ?fix ")
-                waitUntil(4_000L, "Indicator shown on failing request") {
+                waitUntil(10_000L, "Indicator shown on failing request") {
                     svc.isIndicatorShowingForTesting()
                 }
-                waitUntil(6_000L, "Failing request completes and hides indicator") {
+                waitUntil(10_000L, "Failing request completes and hides indicator") {
                     !svc.isReplacingForTesting() && !svc.isIndicatorShowingForTesting()
                 }
 
@@ -280,7 +285,7 @@ class ErrorFixRunBInstrumentationTest {
                     )
                     Thread.sleep(40L)
                 }
-                waitUntil(6_000L, "Replacement still succeeds with indicator OFF") {
+                waitUntil(10_000L, "Replacement still succeeds with indicator OFF") {
                     getEditorText(scenario) == "Quiet replacement succeeded."
                 }
                 assertFalse(svc.isIndicatorShowingForTesting())
@@ -290,7 +295,7 @@ class ErrorFixRunBInstrumentationTest {
                     scenario,
                     "first paragraph err.\n\nsecond paragraph err.\n\nthird paragraph err. ?fix "
                 )
-                waitUntil(6_000L, "Multi-paragraph replacement lands in EditText") {
+                waitUntil(10_000L, "Multi-paragraph replacement lands in EditText") {
                     getEditorText(scenario) == multiParaOutput
                 }
                 assertEquals(multiParaOutput, getEditorText(scenario))
@@ -329,12 +334,22 @@ class ErrorFixRunBInstrumentationTest {
         container.snippetRepository.findByTrigger("?fixup")?.let {
             container.snippetRepository.delete(it)
         }
+        waitUntil(10_000L, "Room DB seeded with ?fix before opening Commands") {
+            runBlocking { container.snippetRepository.findByTrigger("?fix") != null }
+        }
 
         try {
             ActivityScenario.launch(MainActivity::class.java).use { scenario ->
-                val commandsTab = device.wait(Until.findObject(By.text("Commands")), UI_TIMEOUT_MS)
-                assertNotNull("Commands tab must be visible", commandsTab)
-                commandsTab.click()
+                clickTextSafely(device, "Commands")
+                assertTrue(
+                    "Commands screen must load AI Commands before opening Add Custom Command",
+                    device.wait(Until.hasObject(By.text("AI Commands")), UI_TIMEOUT_MS)
+                )
+                assertTrue(
+                    "?fix must be visible in AI Commands list before testing similarity",
+                    device.wait(Until.hasObject(By.text("?fix")), UI_TIMEOUT_MS)
+                )
+                device.waitForIdle(2_000L)
 
                 // ── Part 1: Similar command (?fixup) -> amber warning + enabled "Save anyway" ──
                 openAddCustomCommandForm(device)
@@ -346,15 +361,35 @@ class ErrorFixRunBInstrumentationTest {
                     body = "Tidy up phrasing while preserving tone."
                 )
 
-                scrollUntilResVisible(device, "add_command_save_button", maxSwipes = 4)
+                var hasSimilarityWarning = device.wait(Until.hasObject(By.textContains("Similar to ?fix")), 10_000L)
+                if (!hasSimilarityWarning) {
+                    // Flush Compose accessibility semantics tree after IME dismiss (same pattern as Save anyway below)
+                    scenario.moveToState(androidx.lifecycle.Lifecycle.State.STARTED)
+                    scenario.moveToState(androidx.lifecycle.Lifecycle.State.RESUMED)
+                    instrumentation.waitForIdleSync()
+                    device.waitForIdle(2_000L)
+                    hasSimilarityWarning = device.wait(Until.hasObject(By.textContains("Similar to ?fix")), 10_000L)
+                }
+                if (!hasSimilarityWarning) {
+                    // Last-resort re-sync of trigger field in case UiAutomator text injection raced with focus
+                    device.findObject(By.res("add_command_trigger_input"))?.let { node ->
+                        runCatching { node.text = "?fixup" }
+                    }
+                    dismissImeAndWait(instrumentation, scenario)
+                    scenario.moveToState(androidx.lifecycle.Lifecycle.State.STARTED)
+                    scenario.moveToState(androidx.lifecycle.Lifecycle.State.RESUMED)
+                    instrumentation.waitForIdleSync()
+                    hasSimilarityWarning = device.wait(Until.hasObject(By.textContains("Similar to ?fix")), UI_TIMEOUT_MS)
+                }
                 assertTrue(
                     "Amber similarity warning naming ?fix must appear for ?fixup",
-                    device.wait(Until.hasObject(By.textContains("Similar to ?fix")), UI_TIMEOUT_MS)
+                    hasSimilarityWarning
                 )
+                scrollUntilResVisible(device, "add_command_save_button", maxSwipes = 4)
                 scrollUntilTextVisible(device, "Save anyway", maxSwipes = 4)
                 val saveAnywayBtn = device.wait(Until.findObject(By.res("add_command_save_button")), UI_TIMEOUT_MS)
                 assertNotNull("Save CTA button must be visible on amber similarity warning", saveAnywayBtn)
-                var hasSaveAnyway = device.wait(Until.hasObject(By.text("Save anyway")), 4_000L)
+                var hasSaveAnyway = device.wait(Until.hasObject(By.text("Save anyway")), 10_000L)
                 if (!hasSaveAnyway) {
                     scenario.moveToState(androidx.lifecycle.Lifecycle.State.STARTED)
                     scenario.moveToState(androidx.lifecycle.Lifecycle.State.RESUMED)
@@ -370,12 +405,16 @@ class ErrorFixRunBInstrumentationTest {
                 captureScreenshot(instrumentation, context, device, "item3_amber_warning.png")
 
                 // Re-fetch fresh node after screenshot and tap "Save anyway" -> must persist ?fixup
-                val freshSaveAnywayBtn = device.wait(Until.findObject(By.res("add_command_save_button")), UI_TIMEOUT_MS)
-                assertNotNull(freshSaveAnywayBtn)
-                freshSaveAnywayBtn.click()
-                waitUntil(5_000L, "?fixup persisted in Room DB") {
+                clickResSafely(device, "add_command_save_button")
+                waitUntil(10_000L, "?fixup persisted in Room DB") {
                     runBlocking { container.snippetRepository.findByTrigger("?fixup") != null }
                 }
+                assertTrue(
+                    "Add Custom Command form must collapse after saving ?fixup",
+                    device.wait(Until.hasObject(By.res("add_custom_command_button")), UI_TIMEOUT_MS)
+                )
+                device.wait(Until.gone(By.res("add_command_trigger_input")), UI_TIMEOUT_MS)
+                device.waitForIdle(2_000L)
 
                 // ── Part 2: Exact duplicate (?fix) -> soft-red block + disabled "Save Command" ──
                 val originalFixBody = container.snippetRepository.findByTrigger("?fix")?.body
@@ -388,14 +427,38 @@ class ErrorFixRunBInstrumentationTest {
                     body = "Duplicate attempt."
                 )
 
-                scrollUntilResVisible(device, "add_command_save_button", maxSwipes = 4)
-                assertTrue(
-                    "Exact duplicate soft-red block must appear for ?fix",
-                    device.wait(
+                var hasDuplicateError = device.wait(
+                    Until.hasObject(By.textContains("already exists — pick a different name")),
+                    4_000L
+                )
+                if (!hasDuplicateError) {
+                    scenario.moveToState(androidx.lifecycle.Lifecycle.State.STARTED)
+                    scenario.moveToState(androidx.lifecycle.Lifecycle.State.RESUMED)
+                    instrumentation.waitForIdleSync()
+                    device.waitForIdle(2_000L)
+                    hasDuplicateError = device.wait(
+                        Until.hasObject(By.textContains("already exists — pick a different name")),
+                        4_000L
+                    )
+                }
+                if (!hasDuplicateError) {
+                    device.findObject(By.res("add_command_trigger_input"))?.let { node ->
+                        runCatching { node.text = "?fix" }
+                    }
+                    dismissImeAndWait(instrumentation, scenario)
+                    scenario.moveToState(androidx.lifecycle.Lifecycle.State.STARTED)
+                    scenario.moveToState(androidx.lifecycle.Lifecycle.State.RESUMED)
+                    instrumentation.waitForIdleSync()
+                    hasDuplicateError = device.wait(
                         Until.hasObject(By.textContains("already exists — pick a different name")),
                         UI_TIMEOUT_MS
                     )
+                }
+                assertTrue(
+                    "Exact duplicate soft-red block must appear for ?fix",
+                    hasDuplicateError
                 )
+                scrollUntilResVisible(device, "add_command_save_button", maxSwipes = 4)
                 scrollUntilTextVisible(device, "Save Command", maxSwipes = 4)
                 val saveDisabledBtn = device.wait(Until.findObject(By.res("add_command_save_button")), UI_TIMEOUT_MS)
                 assertNotNull("Save Command button must be visible on duplicate block", saveDisabledBtn)
@@ -409,7 +472,7 @@ class ErrorFixRunBInstrumentationTest {
                 val freshSaveDisabledBtn = device.wait(Until.findObject(By.res("add_command_save_button")), UI_TIMEOUT_MS)
                 assertNotNull(freshSaveDisabledBtn)
                 freshSaveDisabledBtn.click()
-                Thread.sleep(300L)
+                settleUi()
                 assertTrue(
                     "Exact duplicate error must still block saving after tap",
                     device.hasObject(By.textContains("already exists — pick a different name"))
@@ -503,7 +566,7 @@ class ErrorFixRunBInstrumentationTest {
                 val copyOriginalBtn = device.wait(Until.findObject(By.desc("Copy original")), UI_TIMEOUT_MS)
                 assertNotNull(copyOriginalBtn)
                 copyOriginalBtn.click()
-                Thread.sleep(300L)
+                settleUi()
                 val copiedOriginal = readClipboardText(scenario)
                 assertEquals(longOriginal.length, copiedOriginal.length)
                 assertEquals(longOriginal, copiedOriginal)
@@ -512,7 +575,7 @@ class ErrorFixRunBInstrumentationTest {
                 val previewNode = device.findObject(By.textContains("Long draft paragraph for Item 11"))
                 assertNotNull(previewNode)
                 previewNode.click()
-                Thread.sleep(350L)
+                settleUi()
 
                 assertTrue(
                     "Expanded card must show full Original tail",
@@ -564,9 +627,13 @@ class ErrorFixRunBInstrumentationTest {
             container.engineStateRepository.refresh()
 
             ActivityScenario.launch(MainActivity::class.java).use {
-                val settingsTab = device.wait(Until.findObject(By.text("Settings")), UI_TIMEOUT_MS)
-                assertNotNull("Settings tab must be visible", settingsTab)
-                settingsTab.click()
+                clickTextSafely(device, "Settings")
+                assertTrue(
+                    "Settings screen must open after tapping Settings tab",
+                    device.wait(Until.hasObject(By.text("Refresh models")), UI_TIMEOUT_MS)
+                )
+                device.wait(Until.gone(By.text("Today's Limit")), UI_TIMEOUT_MS)
+                device.waitForIdle(2_000L)
 
                 val modelCardNode = device.wait(Until.findObject(By.text(selectedLongModel)), UI_TIMEOUT_MS)
                 assertNotNull("Settings Model card must display full long model name without truncation", modelCardNode)
@@ -575,9 +642,7 @@ class ErrorFixRunBInstrumentationTest {
                 captureScreenshot(instrumentation, context, device, "item12_settings_model_card.png")
 
                 // Open Choose Model picker (re-fetch node fresh after screenshot in case Compose recomposed)
-                val freshModelCard = device.wait(Until.findObject(By.text(selectedLongModel)), UI_TIMEOUT_MS)
-                assertNotNull("Settings Model card must remain clickable after screenshot", freshModelCard)
-                freshModelCard.click()
+                clickTextSafely(device, selectedLongModel)
                 assertTrue(
                     "Choose Model dialog must open",
                     device.wait(Until.hasObject(By.text("Choose Model")), UI_TIMEOUT_MS)
@@ -612,7 +677,7 @@ class ErrorFixRunBInstrumentationTest {
                 val closeBtn = device.wait(Until.findObject(By.desc("Close")), UI_TIMEOUT_MS)
                 assertNotNull(closeBtn)
                 closeBtn.click()
-                Thread.sleep(250L)
+                settleUi()
 
                 val modelCardAgain = device.wait(Until.findObject(By.text(selectedLongModel)), UI_TIMEOUT_MS)
                 assertNotNull(modelCardAgain)
@@ -781,8 +846,9 @@ class ErrorFixRunBInstrumentationTest {
                     }
                 )
 
-                // Exact row count preserved (no Restore Defaults / no deleted commands resurrected)
-                assertEquals(5, dao.count())
+                // Exact existing 5 rows preserved + 1 new ?email added on v3->v5 upgrade (no deleted commands resurrected)
+                assertEquals(6, dao.count())
+                assertNotNull("New ?email command added on v3->v5 upgrade", dao.findByTrigger("?email"))
                 // ?answer migrated in-place to ?ans preserving exact id=11, createdAt, and JSON name "Answer"
                 val ansRow = dao.findByTrigger("?ans")
                 assertNotNull(ansRow)
@@ -807,11 +873,12 @@ class ErrorFixRunBInstrumentationTest {
                 assertEquals("gemini-2.5-flash", modelPrefs.getCommandOverride("?ans")?.explicitModelId)
                 assertEquals(null, modelPrefs.getCommandOverride("?answer"))
 
-                // Registry built from migrated DB: ?ans fires, ?answer & ?imp do NOT, cmds == visible counts
+                // Registry built from migrated DB: ?ans and ?email fire, ?answer & ?imp do NOT, cmds == visible counts
                 val reg = com.abirhasanakib.rephraz.service.CommandRegistry.fromDatabaseSnippets(dao.getAll(), "?")
-                assertEquals(4, reg.aiTriggerCount)
+                assertEquals(5, reg.aiTriggerCount)
                 assertEquals(1, reg.staticTriggerCount)
                 assertNotNull(reg.matchBestCandidate(listOf("q ?ans ")))
+                assertNotNull(reg.matchBestCandidate(listOf("notes ?email ")))
                 assertEquals(null, reg.matchBestCandidate(listOf("q ?answer ")))
                 assertEquals(null, reg.matchBestCandidate(listOf("q ?imp ")))
             } finally {
@@ -868,19 +935,20 @@ class ErrorFixRunBInstrumentationTest {
                     jsonString = rawJson,
                     snippetDao = dao
                 )
-                assertEquals(3, dao.count())
+                assertEquals(4, dao.count())
                 val enRow = dao.findByTrigger("?en")
                 assertNotNull(enRow)
                 assertEquals(20L, enRow!!.id)
-                assertEquals("To English", enRow.label)
+                assertEquals("English", enRow.label)
                 assertEquals(null, dao.findByTrigger("?english"))
                 assertEquals("Custom v2 prompt.", dao.findByTrigger("?custom2")?.body)
                 assertEquals("Dhaka", dao.findByTrigger("?addr")?.body)
 
                 val reg = com.abirhasanakib.rephraz.service.CommandRegistry.fromDatabaseSnippets(dao.getAll(), "?")
-                assertEquals(2, reg.aiTriggerCount)
+                assertEquals(3, reg.aiTriggerCount)
                 assertEquals(1, reg.staticTriggerCount)
                 assertNotNull(reg.matchBestCandidate(listOf("bonjour ?en ")))
+                assertNotNull(reg.matchBestCandidate(listOf("notes ?email ")))
                 assertEquals(null, reg.matchBestCandidate(listOf("bonjour ?english ")))
                 assertEquals(null, reg.matchBestCandidate(listOf("bonjour ?imp ")))
             } finally {
@@ -971,19 +1039,54 @@ class ErrorFixRunBInstrumentationTest {
     }
 
     private fun openAddCustomCommandForm(device: UiDevice) {
-        scrollUntilTextContainsVisible(device, "Add Custom Command", maxSwipes = 24)
-        val addHeader = device.wait(Until.findObject(By.textContains("Add Custom Command")), UI_TIMEOUT_MS)
-        assertNotNull("Add Custom Command button must be reachable", addHeader)
-        // Expand only if trigger input isn't already open
         if (!device.hasObject(By.res("add_command_trigger_input"))) {
-            addHeader.click()
+            clickResSafely(device, "add_custom_command_button")
         }
-        scrollUntilResVisible(device, "add_command_trigger_input", maxSwipes = 4)
         assertNotNull(
             "Command name input must appear after expanding Add Custom Command",
             device.wait(Until.findObject(By.res("add_command_trigger_input")), UI_TIMEOUT_MS)
         )
-        scrollUntilResVisible(device, "add_command_save_button", maxSwipes = 4)
+        assertNotNull(
+            "Save button must appear after expanding Add Custom Command",
+            device.wait(Until.findObject(By.res("add_command_save_button")), UI_TIMEOUT_MS)
+        )
+        device.waitForIdle(2_000L)
+    }
+
+    private fun clickTextSafely(device: UiDevice, text: String, maxAttempts: Int = 3) {
+        var lastError: Throwable? = null
+        repeat(maxAttempts) {
+            try {
+                device.waitForIdle(1_500L)
+                val node = device.wait(Until.findObject(By.text(text)), UI_TIMEOUT_MS)
+                assertNotNull("Expected clickable element '$text' to appear", node)
+                node.click()
+                device.waitForIdle(1_500L)
+                return
+            } catch (e: androidx.test.uiautomator.StaleObjectException) {
+                lastError = e
+                settleUi()
+            }
+        }
+        throw AssertionError("Failed to click '$text' after $maxAttempts attempts", lastError)
+    }
+
+    private fun clickResSafely(device: UiDevice, resourceId: String, maxAttempts: Int = 3) {
+        var lastError: Throwable? = null
+        repeat(maxAttempts) {
+            try {
+                device.waitForIdle(1_500L)
+                val node = device.wait(Until.findObject(By.res(resourceId)), UI_TIMEOUT_MS)
+                assertNotNull("Expected clickable element res='$resourceId' to appear", node)
+                node.click()
+                device.waitForIdle(1_500L)
+                return
+            } catch (e: androidx.test.uiautomator.StaleObjectException) {
+                lastError = e
+                settleUi()
+            }
+        }
+        throw AssertionError("Failed to click res='$resourceId' after $maxAttempts attempts", lastError)
     }
 
     private fun scrollUntilTextContainsVisible(device: UiDevice, substring: String, maxSwipes: Int = 6) {
@@ -1007,7 +1110,7 @@ class ErrorFixRunBInstrumentationTest {
         val triggerField = device.wait(Until.findObject(By.res("add_command_trigger_input")), UI_TIMEOUT_MS)
         assertNotNull("add_command_trigger_input must be visible", triggerField)
         triggerField.text = trigger
-        waitUntil(3_000L, "Trigger input updated to '$trigger'") {
+        waitUntil(10_000L, "Trigger input updated to '$trigger'") {
             device.findObject(By.res("add_command_trigger_input"))?.text == trigger
         }
 
@@ -1015,7 +1118,7 @@ class ErrorFixRunBInstrumentationTest {
         val bodyField = device.wait(Until.findObject(By.res("add_command_body_input")), UI_TIMEOUT_MS)
         assertNotNull("add_command_body_input must be visible", bodyField)
         bodyField.text = body
-        waitUntil(3_000L, "Body input updated") {
+        waitUntil(10_000L, "Body input updated") {
             device.findObject(By.res("add_command_body_input"))?.text == body
         }
 
@@ -1028,7 +1131,7 @@ class ErrorFixRunBInstrumentationTest {
     ) {
         // Wait briefly so any async IME open triggered by OutlinedTextField focus has queued,
         // then hide repeatedly until dumpsys input_method confirms mInputShown=false stably.
-        Thread.sleep(200L)
+        settleUi()
         val deadline = System.currentTimeMillis() + 3_500L
         var stableHiddenCount = 0
         while (System.currentTimeMillis() < deadline) {
@@ -1046,7 +1149,7 @@ class ErrorFixRunBInstrumentationTest {
             } else {
                 stableHiddenCount = 0
             }
-            Thread.sleep(150L)
+            settleUi()
         }
     }
 

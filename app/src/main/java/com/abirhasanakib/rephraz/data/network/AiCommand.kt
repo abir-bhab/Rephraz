@@ -26,9 +26,9 @@ enum class AiCommand(
         trigger = "?grammar",
         instruction = "Correct grammar only. Do not rewrite unless necessary. Output ONLY the final text. Do not include explanations, notes, introductions, markdown, quotation marks, or code fences unless explicitly requested."
     ),
-    REWRITE(
-        trigger = "?rewrite",
-        instruction = "Rewrite the text for better readability, keeping the same meaning, tone, and key details. Improve sentence flow and word choice where the original is awkward, but do not add, remove, or restructure ideas. Output ONLY the final text. Do not include explanations, notes, introductions, markdown, quotation marks, or code fences unless explicitly requested."
+    REPHRAZ(
+        trigger = "?rephraz",
+        instruction = "Rephrase the text using different words while keeping the exact same meaning, tone, and language. Do not add or remove any points. Keep all names, numbers, and facts completely unchanged. Keep about the same length. If the text is already clear and natural, return it unchanged. Output ONLY the rephrased text without quotes, introductions, or explanations."
     ),
     REPLY(
         trigger = "?reply",
@@ -141,6 +141,10 @@ enum class AiCommand(
     DEBUG(
         trigger = "?debug",
         instruction = "Identify the bugs in the code, briefly explain what causes each one, and provide a corrected version. Fix only what is broken — do not restructure working code or change its intended behaviour. Output ONLY the final text. Do not include explanations, notes, introductions, markdown, quotation marks, or code fences unless explicitly requested."
+    ),
+    EMAIL(
+        trigger = "?email",
+        instruction = "Turn the rough notes into a proper, ready-to-send email with a polite greeting, a clear body using only the information in the notes, and a suitable closing. Do not invent any facts, names, dates, or reasons. Output ONLY the email without quotes, introductions, or explanations."
     );
 
     companion object {

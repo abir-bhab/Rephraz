@@ -1,5 +1,6 @@
 // app/src/androidTest/java/com/abirhasanakib/rephraz/service/RephrazEmulatorStressTest.kt
 package com.abirhasanakib.rephraz.service
+import com.abirhasanakib.rephraz.settleUi
 
 import android.app.UiAutomation
 import android.content.ClipboardManager
@@ -201,13 +202,13 @@ class RephrazEmulatorStressTest {
 
             // ── 1. Verify NO premature firing before Space (?hum must not hijack ?human!) ──
             setEditorText(scenario, "hello wrld ?human")
-            Thread.sleep(400L)
+            settleUi()
             assertEquals("hello wrld ?human", getEditorText(scenario))
             assertEquals("Must not call API before Space is pressed", 0, mockWebServer.requestCount)
 
             // ── 1b. Verify Item 2: ?fixation + Space NEVER fires, while no-space `I am happy?fix ` replaces cleanly ──
             setEditorText(scenario, "I am happy?fixation ")
-            Thread.sleep(300L)
+            settleUi()
             assertEquals("I am happy?fixation ", getEditorText(scenario))
             assertEquals("?fixation must never call API", 0, mockWebServer.requestCount)
 
@@ -217,16 +218,16 @@ class RephrazEmulatorStressTest {
 
             // ── 1c. Verify hidden triggers (?imp, ?slgn) AND old full forms (?shorten, ?answer) NEVER fire ──
             setEditorText(scenario, "make this better ?imp ")
-            Thread.sleep(350L)
+            settleUi()
             assertEquals("Hidden trigger ?imp must NOT fire", "make this better ?imp ", getEditorText(scenario))
             setEditorText(scenario, "that is really cool ?slgn ")
-            Thread.sleep(350L)
+            settleUi()
             assertEquals("Hidden trigger ?slgn must NOT fire", "that is really cool ?slgn ", getEditorText(scenario))
             setEditorText(scenario, "make this shorter ?shorten ")
-            Thread.sleep(350L)
+            settleUi()
             assertEquals("Old full form ?shorten must NOT fire", "make this shorter ?shorten ", getEditorText(scenario))
             setEditorText(scenario, "what is two plus two ?answer ")
-            Thread.sleep(350L)
+            settleUi()
             assertEquals("Old full form ?answer must NOT fire", "what is two plus two ?answer ", getEditorText(scenario))
             assertEquals("Blocked triggers must not call API", 1, mockWebServer.requestCount)
 
@@ -252,7 +253,7 @@ class RephrazEmulatorStressTest {
 
             // Typing ?red without space must NOT fire ?red while typing ?redo
             appendEditorText(scenario, " ?red")
-            Thread.sleep(300L)
+            settleUi()
             assertTrue(getEditorText(scenario).endsWith("?red"))
             appendEditorText(scenario, "o ")
             awaitReplacement(scenario, "Concise sentence.", "Cycle 7 ?redo")
@@ -300,7 +301,7 @@ class RephrazEmulatorStressTest {
             // ── 7. Cycles 13..22: 10 MORE consecutive AI replacements after timeout (both full triggers & visible short aliases!) ──
             val postRecoveryTriggers = listOf(
                 "?fix", "?improve", "?human", "?slang", "?ans",
-                "?formal", "?casual", "?rewrite", "?opt", "?short"
+                "?formal", "?casual", "?rephraz", "?opt", "?short"
             )
             postRecoveryTriggers.forEachIndexed { idx, trigger ->
                 val cycleNum = 13 + idx
@@ -371,10 +372,12 @@ class RephrazEmulatorStressTest {
             "Accessibility settings intent must resolve on API 34",
             a11yIntent.resolveActivity(targetContext.packageManager)
         )
+        runShell("dumpsys deviceidle whitelist +$targetPackage")
         val setupManager = SetupManager(targetContext)
         val setupSnap = setupManager.currentState()
-        assertTrue("Setup must auto-detect completion when TextReplaceService is connected", setupSnap.isSetupComplete)
+        assertTrue("Setup must auto-detect completion when TextReplaceService is connected and battery unrestricted", setupSnap.isSetupComplete)
         assertTrue(setupSnap.isAccessibilityRunning)
+        assertTrue(setupSnap.isBatteryUnrestricted)
 
         ActivityScenario.launch(TestEditorActivity::class.java).use { scenario ->
             var lastNudgeMs = System.currentTimeMillis()
