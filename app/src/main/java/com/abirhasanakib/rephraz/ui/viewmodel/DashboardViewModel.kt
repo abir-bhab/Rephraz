@@ -12,6 +12,7 @@ import androidx.lifecycle.viewModelScope
 import com.abirhasanakib.rephraz.data.secure.KeyManager
 import com.abirhasanakib.rephraz.di.AppContainer
 import com.abirhasanakib.rephraz.engine.EngineStateSnapshot
+import com.abirhasanakib.rephraz.engine.KeyStatus
 import com.abirhasanakib.rephraz.engine.ModelQuotaInfo
 import com.abirhasanakib.rephraz.engine.RestrictedSettingsResolution
 import com.abirhasanakib.rephraz.engine.SetupState
@@ -24,6 +25,27 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 
 /**
+ * Real problems detected on Home AFTER setup is complete (Item 16).
+ * Missing API key ("No key added") is intentionally NOT a problem banner —
+ * the existing amber Add Key line inside the Active panel already covers that.
+ */
+enum class HomeProblemKind {
+    ACCESSIBILITY_OFF,
+    SERVICE_DISCONNECTED,
+    BATTERY_RESTRICTED,
+    INVALID_API_KEY
+}
+
+/**
+ * User-facing description of a detected problem on Home (Item 16).
+ */
+data class HomeProblem(
+    val kind: HomeProblemKind,
+    val title: String,
+    val detail: String
+)
+
+/**
  * ViewModel for the Home (Dashboard) and Setup & Permissions screens.
  *
  * Bridges [AppContainer.setupManager], [AppContainer.engineStateRepository],
@@ -33,6 +55,95 @@ class DashboardViewModel(private val container: AppContainer) : ViewModel() {
 
     companion object {
         private const val TAG = "DashboardViewModel"
+
+        /**
+         * Item 15: Setup is proven complete ONLY when all three steps are proven:
+         * 1. Allow restricted settings (proven when accessibility service is enabled/running, or N/A)
+         * 2. Turn on accessibility (service connected)
+         * 3. Battery No restrictions (PowerManager.isIgnoringBatteryOptimizations == true)
+         */
+        internal fun isAllThreeSetupStepsProven(
+            isServiceConnected: Boolean,
+            isBatteryOptimizationIgnored: Boolean
+        ): Boolean = isServiceConnected && isBatteryOptimizationIgnored
+
+        /**
+         * Item 15: The Home setup card stays visible until ALL THREE steps (including battery
+         * No restrictions) are proven complete. Once setup has ever completed, later breaks
+         * surface via the Home problem banner (Item 16) rather than regressing to the setup card.
+         */
+        internal fun computeIsSetupIncomplete(
+            isServiceConnected: Boolean,
+            isBatteryOptimizationIgnored: Boolean,
+            setupEverCompleted: Boolean,
+            skippedOnboardingIncomplete: Boolean,
+            totalKeyCount: Int
+        ): Boolean {
+            val allThreeComplete = isAllThreeSetupStepsProven(
+                isServiceConnected = isServiceConnected,
+                isBatteryOptimizationIgnored = isBatteryOptimizationIgnored
+            )
+            return !allThreeComplete && !setupEverCompleted && (skippedOnboardingIncomplete || totalKeyCount == 0)
+        }
+
+        /**
+         * Item 16: Detect real problems after setup is complete.
+         * - While the setup card is showing ([isSetupIncomplete] == true), returns empty so no
+         *   duplicate battery or problem banner renders alongside the setup card.
+         * - Missing API key ([totalKeyCount] == 0 / [KeyStatus.NONE]) is NOT a problem banner.
+         * - Healthy Home returns empty (no Troubleshoot text at all).
+         */
+        internal fun detectHomeProblems(
+            isSetupIncomplete: Boolean,
+            isAccessibilityEnabled: Boolean,
+            isServiceConnected: Boolean,
+            isBatteryOptimizationIgnored: Boolean,
+            totalKeyCount: Int,
+            keyStatus: KeyStatus
+        ): List<HomeProblem> {
+            if (isSetupIncomplete) return emptyList()
+
+            val problems = mutableListOf<HomeProblem>()
+            when {
+                !isServiceConnected && !isAccessibilityEnabled -> {
+                    problems.add(
+                        HomeProblem(
+                            kind = HomeProblemKind.ACCESSIBILITY_OFF,
+                            title = "Accessibility is off",
+                            detail = "Turn on accessibility so Rephraz can work in other apps."
+                        )
+                    )
+                }
+                !isServiceConnected && isAccessibilityEnabled -> {
+                    problems.add(
+                        HomeProblem(
+                            kind = HomeProblemKind.SERVICE_DISCONNECTED,
+                            title = "Service disconnected",
+                            detail = "Android stopped Rephraz in the background."
+                        )
+                    )
+                }
+            }
+            if (!isBatteryOptimizationIgnored) {
+                problems.add(
+                    HomeProblem(
+                        kind = HomeProblemKind.BATTERY_RESTRICTED,
+                        title = "Battery may stop Rephraz",
+                        detail = "Battery is restricted again. Set it to No restrictions."
+                    )
+                )
+            }
+            if (totalKeyCount > 0 && keyStatus == KeyStatus.INVALID) {
+                problems.add(
+                    HomeProblem(
+                        kind = HomeProblemKind.INVALID_API_KEY,
+                        title = "Saved API key is invalid",
+                        detail = "Replace or re-check your saved key so AI commands can run."
+                    )
+                )
+            }
+            return problems
+        }
     }
 
     private val appContext: Context = container.appContext
@@ -44,6 +155,7 @@ class DashboardViewModel(private val container: AppContainer) : ViewModel() {
         val activeProviderKeyCount: Int = 0,
         val totalKeyCount: Int = 0,
         val isSetupIncomplete: Boolean = false,
+        val detectedProblems: List<HomeProblem> = emptyList(),
         val effectiveModelQuota: ModelQuotaInfo? = null,
         val nextQuotaResetLabel: String = "",
         val setupState: SetupState = SetupState(
@@ -72,6 +184,11 @@ class DashboardViewModel(private val container: AppContainer) : ViewModel() {
                 publishState(snap)
             }
         }
+        viewModelScope.launch {
+            container.keyManager.keysState.collect {
+                publishState(container.engineStateRepository.state.value)
+            }
+        }
     }
 
     /**
@@ -88,7 +205,7 @@ class DashboardViewModel(private val container: AppContainer) : ViewModel() {
         val isEnabled = serviceConnected || checkAccessibilityServiceEnabled()
         val batteryExempt = checkBatteryOptimizationIgnored()
 
-        if (serviceConnected) {
+        if (isAllThreeSetupStepsProven(serviceConnected, batteryExempt)) {
             OnboardingViewModel.markSetupEverCompleted(appContext)
         }
 
@@ -120,11 +237,11 @@ class DashboardViewModel(private val container: AppContainer) : ViewModel() {
     ) {
         val liveConnected = runCatching { TextReplaceService.isServiceConnected() }.getOrDefault(false)
         val isConnected = (isConnectedOverride ?: engineSnap.isServiceRunning) || liveConnected
-        val isEnabled = (isEnabledOverride ?: engineSnap.systemsCheck.isAccessibilityEnabled) || isConnected
-        val batteryExempt = batteryExemptOverride ?: engineSnap.systemsCheck.isBatteryOptimizationExempt
+        val isEnabled = (isEnabledOverride ?: checkAccessibilityServiceEnabled()) || isConnected
+        val batteryExempt = batteryExemptOverride ?: checkBatteryOptimizationIgnored()
         val healthSummary = runCatching { ServiceDiagnostics.healthSnapshot().formatOneLine() }.getOrDefault("")
 
-        if (isConnected) {
+        if (isAllThreeSetupStepsProven(isConnected, batteryExempt)) {
             OnboardingViewModel.markSetupEverCompleted(appContext)
         }
 
@@ -137,7 +254,21 @@ class DashboardViewModel(private val container: AppContainer) : ViewModel() {
 
         val setupEverCompleted = OnboardingViewModel.isSetupEverCompleted(appContext)
         val skippedIncomplete = OnboardingViewModel.isSkippedOnboardingIncomplete(appContext)
-        val isSetupIncomplete = !isConnected && !setupEverCompleted && (skippedIncomplete || totalKeys == 0)
+        val isSetupIncomplete = computeIsSetupIncomplete(
+            isServiceConnected = isConnected,
+            isBatteryOptimizationIgnored = batteryExempt,
+            setupEverCompleted = setupEverCompleted,
+            skippedOnboardingIncomplete = skippedIncomplete,
+            totalKeyCount = totalKeys
+        )
+        val detectedProblems = detectHomeProblems(
+            isSetupIncomplete = isSetupIncomplete,
+            isAccessibilityEnabled = isEnabled,
+            isServiceConnected = isConnected,
+            isBatteryOptimizationIgnored = batteryExempt,
+            totalKeyCount = totalKeys,
+            keyStatus = engineSnap.keyStatus
+        )
 
         // Today's Limit reflects the active provider's selected model
         val activeModelId = engineSnap.effectiveModel
@@ -170,6 +301,7 @@ class DashboardViewModel(private val container: AppContainer) : ViewModel() {
             activeProviderKeyCount = activeKeys,
             totalKeyCount = totalKeys,
             isSetupIncomplete = isSetupIncomplete,
+            detectedProblems = detectedProblems,
             effectiveModelQuota = effectiveQuota,
             nextQuotaResetLabel = resetLabel,
             setupState = engineSnap.setupState,

@@ -371,7 +371,7 @@ class TimingBatteryAndBanglaContractTest {
             ),
             BanglaCase(
                 label = "mixed_bangla_english",
-                command = AiCommand.REWRITE,
+                command = AiCommand.REPHRAZ,
                 input = "আজকের meeting ৩টা ৩০ মিনিটে Dhaka office-এ হবে, দয়া করে final report টা পাঠিয়ে দিন।",
                 expectedOutput = "আজকের মিটিং বিকেল ৩টা ৩০ মিনিটে Dhaka office-এ অনুষ্ঠিত হবে। অনুগ্রহ করে final report-টি পাঠিয়ে দিন।"
             ),
@@ -463,7 +463,7 @@ class TimingBatteryAndBanglaContractTest {
         assertFalse("Duplicate root Rephraz_commands.json must not exist", File("../Rephraz_commands.json").exists())
         assertFalse("Duplicate root FixPop_commands.json must not exist", File("../FixPop_commands.json").exists())
         val jsonArr = JSONArray(assetsFile.readText())
-        assertEquals("Expected exactly 32 seeded commands in Rephraz_commands.json", 32, jsonArr.length())
+        assertEquals("Expected exactly 33 seeded commands in Rephraz_commands.json", 33, jsonArr.length())
         val byTrigger = (0 until jsonArr.length()).associate { i ->
             val obj = jsonArr.getJSONObject(i)
             obj.getString("trigger") to obj.getString("prompt")

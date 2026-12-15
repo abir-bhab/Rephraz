@@ -71,8 +71,11 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.testTagsAsResourceId
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.abirhasanakib.rephraz.data.local.CommandsTransferCodec
@@ -385,16 +388,16 @@ private fun CommandsTabContent(
             .fillMaxSize()
             .semantics { testTagsAsResourceId = true }
     ) {
-        // Scrollable region: slim Search bar + Built-in (7) + AI Commands (32)
+        // Scrollable region: slim Search bar + Built-in (7) + AI Commands (33), consistent 16dp section gaps
         Column(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
                 .verticalScroll(scrollState)
-                .padding(bottom = RephrazSpacing.GutterMd),
-            verticalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterMd)
+                .padding(bottom = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            // 1. Slim Search Field (Item 22) + Calm Inline Import Error / Collision Warning
+            // 1. Slim Search Field (stays under the tabs) + Calm Inline Import Error / Collision Warning
             Column(verticalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterSm)) {
                 RephrazSearchField(
                     value = searchQuery,
@@ -494,7 +497,7 @@ private fun CommandsTabContent(
                     )
                 }
             } else {
-                // 2. Built-in Section (all 7 real built-ins, plain non-mint triggers, compact rows, Item 10)
+                // 2. Built-in Section (all 7 real built-ins, plain non-mint triggers, compact rows)
                 if (builtInCommands.isNotEmpty()) {
                     Column(verticalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterSm)) {
                         Row(
@@ -503,7 +506,7 @@ private fun CommandsTabContent(
                         ) {
                             Text(
                                 text = "Built-in",
-                                style = RephrazTextStyles.TitleSm,
+                                style = CommandsScreenStyles.SectionHeading,
                                 color = RephrazColors.OnSurface
                             )
                             CountPillBadge(count = builtInCommands.size)
@@ -520,7 +523,7 @@ private fun CommandsTabContent(
                     }
                 }
 
-                // 3. AI Commands Section (ONE panel, compact ONE-LINE rows, short trigger chip + full name, Item 8)
+                // 3. AI Commands Section (ONE panel, compact rows, calm typography hierarchy, Item 12)
                 Column(verticalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterSm)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -533,7 +536,7 @@ private fun CommandsTabContent(
                         ) {
                             Text(
                                 text = "AI Commands",
-                                style = RephrazTextStyles.TitleSm,
+                                style = CommandsScreenStyles.SectionHeading,
                                 color = RephrazColors.OnSurface
                             )
                             CountPillBadge(count = aiCommands.size)
@@ -613,7 +616,7 @@ private fun CommandsTabContent(
             }
         }
 
-        // Fixed bottom footer pinned above bottom tab bar (never scrolls when collapsed, Item 6)
+        // Fixed bottom footer pinned above bottom tab bar (slightly less tall primary button, Item 12)
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -625,7 +628,7 @@ private fun CommandsTabContent(
                     }
                 )
                 .background(RephrazColors.Surface)
-                .padding(top = RephrazSpacing.GutterSm, bottom = RephrazSpacing.GutterMd),
+                .padding(top = RephrazSpacing.GutterSm, bottom = 10.dp),
             verticalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterSm)
         ) {
             AnimatedVisibility(
@@ -655,8 +658,13 @@ private fun CommandsTabContent(
                 RephrazPrimaryButton(
                     text = "+ Add Custom Command",
                     onClick = viewModel::toggleAddCommandExpanded,
+                    contentPadding = PaddingValues(
+                        horizontal = RephrazSpacing.GutterXl,
+                        vertical = 9.dp
+                    ),
                     modifier = Modifier
                         .fillMaxWidth()
+                        .height(42.dp)
                         .testTag("add_custom_command_button")
                 )
             }
@@ -677,6 +685,56 @@ private fun CommandsTabContent(
     }
 }
 
+/**
+ * Calm Commands screen typography hierarchy (Item 12):
+ * Screen title (28sp SemiBold) > Section headings (15sp Medium) > Command name (14sp SemiBold)
+ * > Trigger chip mono (12sp Medium) > Built-in description (12sp Regular muted) / Used count (11sp muted).
+ */
+internal object CommandsScreenStyles {
+    val SectionHeading: TextStyle
+        get() = RephrazTextStyles.BodyMd.copy(
+            fontSize = 15.sp,
+            lineHeight = 20.sp,
+            fontWeight = FontWeight.Medium
+        )
+
+    val CommandName: TextStyle
+        get() = RephrazTextStyles.BodyMd.copy(
+            fontSize = 14.sp,
+            lineHeight = 19.sp,
+            fontWeight = FontWeight.SemiBold
+        )
+
+    val TriggerChipMono: TextStyle
+        get() = RephrazTextStyles.MonoSm.copy(
+            fontSize = 12.sp,
+            lineHeight = 16.sp
+        )
+
+    val BuiltInDescription: TextStyle
+        get() = RephrazTextStyles.BodySm.copy(
+            fontSize = 12.sp,
+            lineHeight = 16.sp,
+            fontWeight = FontWeight.Normal
+        )
+
+    val UsedCount: TextStyle
+        get() = RephrazTextStyles.LabelSm.copy(
+            fontSize = 11.sp,
+            lineHeight = 14.sp,
+            fontWeight = FontWeight.Normal,
+            fontFeatureSettings = "tnum"
+        )
+
+    val CountBadge: TextStyle
+        get() = RephrazTextStyles.LabelSm.copy(
+            fontSize = 11.sp,
+            lineHeight = 14.sp,
+            fontWeight = FontWeight.Medium,
+            fontFeatureSettings = "tnum"
+        )
+}
+
 @Composable
 private fun CountPillBadge(count: Int) {
     Surface(
@@ -687,9 +745,9 @@ private fun CountPillBadge(count: Int) {
     ) {
         Text(
             text = count.toString(),
-            style = RephrazTextStyles.LabelSm.copy(fontFeatureSettings = "tnum"),
+            style = CommandsScreenStyles.CountBadge,
             color = RephrazColors.OnSurfaceMuted,
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+            modifier = Modifier.padding(horizontal = 7.dp, vertical = 1.dp)
         )
     }
 }
@@ -699,20 +757,20 @@ private fun BuiltInCommandRow(command: BuiltInCommandInfo) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = RephrazSpacing.GutterLg, vertical = 8.dp),
+            .padding(horizontal = RephrazSpacing.GutterLg, vertical = 7.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterMd)
     ) {
         Text(
             text = command.trigger,
-            style = RephrazTextStyles.MonoSm,
+            style = CommandsScreenStyles.TriggerChipMono,
             color = RephrazColors.OnSurface,
             maxLines = 1,
-            modifier = Modifier.width(112.dp)
+            modifier = Modifier.width(106.dp)
         )
         Text(
             text = command.description,
-            style = RephrazTextStyles.BodySm,
+            style = CommandsScreenStyles.BuiltInDescription,
             color = RephrazColors.OnSurfaceMuted,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
@@ -737,7 +795,7 @@ private fun AiCommandRow(
             .clickable(onClick = onToggleExpand)
             .padding(
                 horizontal = RephrazSpacing.GutterLg,
-                vertical = if (isExpanded) RephrazSpacing.GutterMd else 10.dp
+                vertical = if (isExpanded) 10.dp else 7.dp
             ),
         verticalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterXs)
     ) {
@@ -759,15 +817,15 @@ private fun AiCommandRow(
                 ) {
                     Text(
                         text = command.trigger,
-                        style = RephrazTextStyles.MonoSm,
+                        style = CommandsScreenStyles.TriggerChipMono,
                         color = RephrazColors.OnMintContainer,
                         maxLines = 1,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 2.dp)
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
                     )
                 }
                 Text(
                     text = displayName,
-                    style = RephrazTextStyles.TitleSm,
+                    style = CommandsScreenStyles.CommandName,
                     color = RephrazColors.OnSurface,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -776,7 +834,7 @@ private fun AiCommandRow(
                 if (usedCount > 0) {
                     Text(
                         text = "$usedCount used",
-                        style = RephrazTextStyles.LabelSm.copy(fontFeatureSettings = "tnum"),
+                        style = CommandsScreenStyles.UsedCount,
                         color = RephrazColors.OnSurfaceMuted,
                         maxLines = 1
                     )
@@ -791,7 +849,7 @@ private fun AiCommandRow(
             ) {
                 Surface(
                     onClick = onEdit,
-                    modifier = Modifier.size(28.dp),
+                    modifier = Modifier.size(24.dp),
                     shape = CircleShape,
                     color = RephrazColors.SurfaceElevated,
                     contentColor = RephrazColors.OnSurfaceMuted,
@@ -802,13 +860,13 @@ private fun AiCommandRow(
                         Icon(
                             imageVector = Icons.Rounded.Edit,
                             contentDescription = "Edit $displayName",
-                            modifier = Modifier.size(15.dp)
+                            modifier = Modifier.size(13.dp)
                         )
                     }
                 }
                 Surface(
                     onClick = onDelete,
-                    modifier = Modifier.size(28.dp),
+                    modifier = Modifier.size(24.dp),
                     shape = CircleShape,
                     color = RephrazColors.SurfaceElevated,
                     contentColor = RephrazColors.Danger,
@@ -819,7 +877,7 @@ private fun AiCommandRow(
                         Icon(
                             imageVector = Icons.Rounded.Delete,
                             contentDescription = "Delete $displayName",
-                            modifier = Modifier.size(15.dp)
+                            modifier = Modifier.size(13.dp)
                         )
                     }
                 }

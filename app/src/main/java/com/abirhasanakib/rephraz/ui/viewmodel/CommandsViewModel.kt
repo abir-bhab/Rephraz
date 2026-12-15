@@ -789,6 +789,43 @@ class CommandsViewModel(private val container: AppContainer) : ViewModel() {
             }
         }
         viewModelScope.launch {
+            allItems.collect { items ->
+                val activePrefix = container.modelPreferences.getTriggerPrefix()
+                val cmdForm = _commandForm.value
+                if (cmdForm.trigger.isNotBlank() && !cmdForm.isSaving) {
+                    val (dupError, warning) = evaluateTriggerFlags(
+                        rawInput = cmdForm.trigger,
+                        activePrefix = activePrefix,
+                        roomItems = items,
+                        editingId = cmdForm.editingId,
+                        editingOriginalTrigger = cmdForm.editingOriginalTrigger
+                    )
+                    if (dupError != cmdForm.triggerError || warning != cmdForm.triggerWarning) {
+                        _commandForm.value = cmdForm.copy(
+                            triggerError = dupError,
+                            triggerWarning = warning
+                        )
+                    }
+                }
+                val snpForm = _snippetForm.value
+                if (snpForm.trigger.isNotBlank() && !snpForm.isSaving) {
+                    val (dupError, warning) = evaluateTriggerFlags(
+                        rawInput = snpForm.trigger,
+                        activePrefix = activePrefix,
+                        roomItems = items,
+                        editingId = snpForm.editingId,
+                        editingOriginalTrigger = snpForm.editingOriginalTrigger
+                    )
+                    if (dupError != snpForm.triggerError || warning != snpForm.triggerWarning) {
+                        _snippetForm.value = snpForm.copy(
+                            triggerError = dupError,
+                            triggerWarning = warning
+                        )
+                    }
+                }
+            }
+        }
+        viewModelScope.launch {
             var previousPrefix = container.modelPreferences.getTriggerPrefix()
             triggerPrefix.collect { newPrefix ->
                 if (newPrefix != previousPrefix) {

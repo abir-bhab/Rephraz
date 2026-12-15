@@ -164,7 +164,7 @@ class TextReplaceFlowStressTest {
         val port = FakeTextFieldPort()
         val triggers = listOf(
             "?fix", "?human", "?slang", "?improve", "?ans",
-            "?formal", "?casual", "?short", "?rewrite", "?reply",
+            "?formal", "?casual", "?short", "?rephraz", "?reply",
             "?opt", "?cmt", "?frnd", "?grammar", "?summary",
             "?expand", "?simple", "?en", "?bn", "?idea",
             "?why", "?fact", "?key", "?play", "?fix"
@@ -452,7 +452,7 @@ class TextReplaceFlowStressTest {
         }
 
         val arr = JSONArray(jsonFile.readText())
-        assertEquals("Expected exactly 32 commands in Rephraz_commands.json", 32, arr.length())
+        assertEquals("Expected exactly 33 commands in Rephraz_commands.json", 33, arr.length())
 
         for (removed in listOf("?tldr", "?clarify", "?polish", "?proofread", "?emoji")) {
             assertFalse(

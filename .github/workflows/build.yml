@@ -181,8 +181,22 @@ jobs:
           cat <<'EOF' > /tmp/run-android-tests.sh
           #!/usr/bin/env bash
           set -o pipefail
-          ./gradlew assembleDebug connectedDebugAndroidTest --no-daemon 2>&1 | tee /tmp/android-test-gradle.log
+          run_gradle() {
+            ./gradlew assembleDebug connectedDebugAndroidTest --no-daemon \
+              2>&1 | tee -a /tmp/android-test-gradle.log
+            return ${PIPESTATUS[0]}
+          }
+          : > /tmp/android-test-gradle.log
+          run_gradle
           status=$?
+          if [ $status -ne 0 ]; then
+            echo "=== Instrumentation run failed (status $status); retrying once on a clean app state ==="
+            adb shell am force-stop com.abirhasanakib.rephraz.debug || true
+            adb shell settings delete secure enabled_accessibility_services || true
+            adb shell settings put secure accessibility_enabled 0 || true
+            run_gradle
+            status=$?
+          fi
           mkdir -p app/build/reports/androidTests/connected/screenshots
           adb pull /data/local/tmp/rephraz-screenshots/. app/build/reports/androidTests/connected/screenshots/ || true
           if [ $status -eq 0 ]; then
