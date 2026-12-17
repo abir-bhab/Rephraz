@@ -11,7 +11,9 @@ import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.uiautomator.By
+import androidx.test.uiautomator.StaleObjectException
 import androidx.test.uiautomator.UiDevice
+import androidx.test.uiautomator.UiObject2
 import androidx.test.uiautomator.Until
 import com.abirhasanakib.rephraz.data.local.AppDatabase
 import com.abirhasanakib.rephraz.data.local.DatabaseSeeder
@@ -196,9 +198,9 @@ class Items7And9And10UiInstrumentationTest {
             )
 
             ActivityScenario.launch(MainActivity::class.java).use { scenario ->
-                val historyRow = device.wait(Until.findObject(By.text("History")), UI_TIMEOUT_MS)
-                assertNotNull("History navigation row must appear on Home", historyRow)
-                historyRow.click()
+                clickSafely("History navigation row must appear on Home") {
+                    device.wait(Until.findObject(By.text("History")), UI_TIMEOUT_MS)
+                }
 
                 assertTrue(
                     "History screen must show newest (3rd) transformation first",
@@ -228,9 +230,9 @@ class Items7And9And10UiInstrumentationTest {
                 )
 
                 // Copy Original from the FIRST entry while COLLAPSED — must copy FULL text
-                val copyOriginalButtons = device.findObjects(By.desc("Copy original"))
-                assertTrue("Expected Copy original button for first entry", copyOriginalButtons.isNotEmpty())
-                copyOriginalButtons.last().click()
+                clickSafely("Expected Copy original button for first entry") {
+                    device.findObjects(By.desc("Copy original")).lastOrNull()
+                }
                 settleUi()
                 assertEquals(
                     "Copy original while collapsed must yield the exact full first original text",
@@ -239,9 +241,9 @@ class Items7And9And10UiInstrumentationTest {
                 )
 
                 // Copy Result from the FIRST entry while COLLAPSED — must copy FULL text
-                val copyResultButtons = device.findObjects(By.desc("Copy result"))
-                assertTrue("Expected Copy result button for first entry", copyResultButtons.isNotEmpty())
-                copyResultButtons.last().click()
+                clickSafely("Expected Copy result button for first entry") {
+                    device.findObjects(By.desc("Copy result")).lastOrNull()
+                }
                 settleUi()
                 assertEquals(
                     "Copy result while collapsed must yield the exact full first result text",
@@ -255,19 +257,20 @@ class Items7And9And10UiInstrumentationTest {
                 val h = device.displayHeight
                 device.drag(w / 2, (h * 0.65).toInt(), w / 2, (h * 0.30).toInt(), 20)
                 settleUi()
-                val tapTarget = device.wait(Until.findObject(By.textContains(firstOriginalStart)), UI_TIMEOUT_MS)
-                    ?: device.wait(Until.findObject(By.textContains(firstResultStart)), UI_TIMEOUT_MS)
-                assertNotNull("Expected collapsed preview node to tap", tapTarget)
-                tapTarget.click()
+                clickSafely("Expected collapsed preview node to tap") {
+                    device.wait(Until.findObject(By.textContains(firstOriginalStart)), UI_TIMEOUT_MS)
+                        ?: device.wait(Until.findObject(By.textContains(firstResultStart)), UI_TIMEOUT_MS)
+                }
                 settleUi()
                 val originalTail = "completely recoverable after two newer edits."
                 scrollUntilTextContainsVisible(device, originalTail, maxSwipes = 4)
                 var expanded = device.wait(Until.hasObject(By.textContains(originalTail)), UI_TIMEOUT_MS)
                 if (!expanded) {
                     // Retry expand tap once in case the first tap collided with a recomposition or overlay.
-                    val retryTarget = device.findObject(By.textContains(firstOriginalStart))
-                        ?: device.findObject(By.textContains(firstResultStart))
-                    retryTarget?.click()
+                    clickSafely("Expected collapsed preview node on retry") {
+                        device.findObject(By.textContains(firstOriginalStart))
+                            ?: device.findObject(By.textContains(firstResultStart))
+                    }
                     settleUi()
                     scrollUntilTextContainsVisible(device, originalTail, maxSwipes = 4)
                     expanded = device.wait(Until.hasObject(By.textContains(originalTail)), UI_TIMEOUT_MS)
@@ -484,6 +487,22 @@ class Items7And9And10UiInstrumentationTest {
             }
             container.engineStateRepository.refresh()
         }
+    }
+
+    private fun clickSafely(message: String, maxAttempts: Int = 3, find: () -> UiObject2?) {
+        var lastError: Throwable? = null
+        repeat(maxAttempts) {
+            try {
+                val node = find()
+                assertNotNull(message, node)
+                node!!.click()
+                return
+            } catch (e: StaleObjectException) {
+                lastError = e
+                settleUi()
+            }
+        }
+        throw AssertionError("$message (stale after $maxAttempts attempts)", lastError)
     }
 
     private fun scrollUntilTextVisible(device: UiDevice, text: String, maxSwipes: Int = 5) {
