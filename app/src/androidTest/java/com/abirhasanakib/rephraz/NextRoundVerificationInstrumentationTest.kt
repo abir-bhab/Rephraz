@@ -4,13 +4,17 @@ package com.abirhasanakib.rephraz
 import android.app.Instrumentation
 import android.app.UiAutomation
 import android.content.Context
+import android.graphics.Rect
 import android.os.Environment
 import android.os.ParcelFileDescriptor
+import android.os.SystemClock
 import android.provider.Settings
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.uiautomator.By
+import androidx.test.uiautomator.Configurator
+import androidx.test.uiautomator.StaleObjectException
 import androidx.test.uiautomator.UiDevice
 import androidx.test.uiautomator.Until
 import com.abirhasanakib.rephraz.data.secure.KeyManager
@@ -428,22 +432,33 @@ class NextRoundVerificationInstrumentationTest {
                 // Scroll all the way to Rephraz 1.0 (below Diagnostics) so Copy is well clear of the bottom nav bar
                 gentleScrollUntilText(device, "Rephraz 1.0", maxDrags = 6)
                 device.waitForIdle(2_000L)
-                // Do NOT waitForIdle after clicking Copy: the Android 14 clipboard preview animation can hold
-                // waitForIdle past the 2.2s localFeedback toast duration. Poll immediately for the toast!
+                // Do NOT let UiAutomator's default 10s waitForIdleTimeout (or 1s Until.findObject poll interval)
+                // block after clicking Copy: Android 14's clipboard preview overlay can keep accessibility busy
+                // past the 3s localFeedback toast duration. Poll on app window updates with zero idle timeout.
                 clickTextSafely(device, "Copy", waitForIdleAfterClick = false)
 
-                var toastObj = device.wait(Until.findObject(By.text("Diagnostics copied")), 10_000L)
-                if (toastObj == null) {
+                var toastBounds = waitForToastBounds(
+                    device = device,
+                    packageName = targetPackage,
+                    text = "Diagnostics copied",
+                    timeoutMs = 5_000L
+                )
+                if (toastBounds == null) {
                     val label = if (device.hasObject(By.text("Copy"))) "Copy" else "Copied"
                     if (device.hasObject(By.text(label))) {
                         clickTextSafely(device, label, waitForIdleAfterClick = false)
-                        toastObj = device.wait(Until.findObject(By.text("Diagnostics copied")), 10_000L)
+                        toastBounds = waitForToastBounds(
+                            device = device,
+                            packageName = targetPackage,
+                            text = "Diagnostics copied",
+                            timeoutMs = 5_000L
+                        )
                     }
                 }
-                assertNotNull("Settings feedback toast must appear", toastObj)
+                assertNotNull("Settings feedback toast must appear", toastBounds)
                 assertTrue(
-                    "Settings toast must be anchored in the bottom half of the screen (top=${toastObj.visibleBounds.top}, h=${device.displayHeight})",
-                    toastObj.visibleBounds.top > (device.displayHeight * 0.65f).toInt()
+                    "Settings toast must be anchored in the bottom half of the screen (top=${toastBounds!!.top}, h=${device.displayHeight})",
+                    toastBounds.top > (device.displayHeight * 0.65f).toInt()
                 )
                 captureScreenshot(instrumentation, context, device, "next_round_settings_toast_bottom.png")
             }
@@ -495,6 +510,35 @@ class NextRoundVerificationInstrumentationTest {
             unrestricted,
             SettingsIntents.isBatteryOptimizationIgnored(context)
         )
+    }
+
+    private fun waitForToastBounds(
+        device: UiDevice,
+        packageName: String,
+        text: String,
+        timeoutMs: Long
+    ): Rect? {
+        val configurator = Configurator.getInstance()
+        val prevIdleTimeout = configurator.waitForIdleTimeout
+        val prevSelectorTimeout = configurator.waitForSelectorTimeout
+        configurator.waitForIdleTimeout = 0L
+        configurator.waitForSelectorTimeout = 0L
+        try {
+            val deadline = SystemClock.uptimeMillis() + timeoutMs
+            while (SystemClock.uptimeMillis() < deadline) {
+                val bounds = try {
+                    device.findObject(By.text(text))?.visibleBounds
+                } catch (_: StaleObjectException) {
+                    null
+                }
+                if (bounds != null) return bounds
+                device.waitForWindowUpdate(packageName, 150L)
+            }
+            return null
+        } finally {
+            configurator.waitForIdleTimeout = prevIdleTimeout
+            configurator.waitForSelectorTimeout = prevSelectorTimeout
+        }
     }
 
     private fun clickTextSafely(
