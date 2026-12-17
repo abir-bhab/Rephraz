@@ -257,7 +257,7 @@ class Items7And9And10UiInstrumentationTest {
                 val h = device.displayHeight
                 device.drag(w / 2, (h * 0.65).toInt(), w / 2, (h * 0.30).toInt(), 20)
                 settleUi()
-                clickSafely("Expected collapsed preview node to tap") {
+                tapCenterSafely(device, "Expected collapsed preview node to tap") {
                     device.wait(Until.findObject(By.textContains(firstOriginalStart)), UI_TIMEOUT_MS)
                         ?: device.wait(Until.findObject(By.textContains(firstResultStart)), UI_TIMEOUT_MS)
                 }
@@ -267,9 +267,17 @@ class Items7And9And10UiInstrumentationTest {
                 var expanded = device.wait(Until.hasObject(By.textContains(originalTail)), UI_TIMEOUT_MS)
                 if (!expanded) {
                     // Retry expand tap once in case the first tap collided with a recomposition or overlay.
-                    clickSafely("Expected collapsed preview node on retry") {
-                        device.findObject(By.textContains(firstOriginalStart))
-                            ?: device.findObject(By.textContains(firstResultStart))
+                    // scrollUntilTextContainsVisible may have scrolled the collapsed card out of view, so
+                    // scroll back up and tap coordinates (visibleCenter) rather than UiObject2.click().
+                    if (!device.hasObject(By.textContains(firstOriginalStart)) &&
+                        !device.hasObject(By.textContains(firstResultStart))
+                    ) {
+                        scrollUpUntilTextContainsVisible(device, firstOriginalStart, maxSwipes = 6)
+                    }
+                    settleUi()
+                    tapCenterSafely(device, "Expected collapsed preview node on retry") {
+                        device.wait(Until.findObject(By.textContains(firstOriginalStart)), UI_TIMEOUT_MS)
+                            ?: device.wait(Until.findObject(By.textContains(firstResultStart)), UI_TIMEOUT_MS)
                     }
                     settleUi()
                     scrollUntilTextContainsVisible(device, originalTail, maxSwipes = 4)
@@ -505,6 +513,28 @@ class Items7And9And10UiInstrumentationTest {
         throw AssertionError("$message (stale after $maxAttempts attempts)", lastError)
     }
 
+    private fun tapCenterSafely(
+        device: UiDevice,
+        message: String,
+        maxAttempts: Int = 5,
+        find: () -> UiObject2?
+    ) {
+        var lastError: Throwable? = null
+        repeat(maxAttempts) {
+            try {
+                val node = find()
+                assertNotNull(message, node)
+                val center = node!!.visibleCenter
+                device.click(center.x, center.y)
+                return
+            } catch (e: StaleObjectException) {
+                lastError = e
+                settleUi()
+            }
+        }
+        throw AssertionError("$message (stale after $maxAttempts attempts)", lastError)
+    }
+
     private fun scrollUntilTextVisible(device: UiDevice, text: String, maxSwipes: Int = 5) {
         if (device.hasObject(By.text(text))) return
         val w = device.displayWidth
@@ -521,6 +551,16 @@ class Items7And9And10UiInstrumentationTest {
         val h = device.displayHeight
         repeat(maxSwipes) {
             device.swipe(w / 2, (h * 0.78).toInt(), w / 2, (h * 0.25).toInt(), 18)
+            if (device.wait(Until.hasObject(By.textContains(substring)), 800L)) return
+        }
+    }
+
+    private fun scrollUpUntilTextContainsVisible(device: UiDevice, substring: String, maxSwipes: Int = 6) {
+        if (device.hasObject(By.textContains(substring))) return
+        val w = device.displayWidth
+        val h = device.displayHeight
+        repeat(maxSwipes) {
+            device.swipe(w / 2, (h * 0.30).toInt(), w / 2, (h * 0.75).toInt(), 18)
             if (device.wait(Until.hasObject(By.textContains(substring)), 800L)) return
         }
     }
