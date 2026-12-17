@@ -409,11 +409,25 @@ class ErrorFixRunBInstrumentationTest {
                 waitUntil(10_000L, "?fixup persisted in Room DB") {
                     runBlocking { container.snippetRepository.findByTrigger("?fixup") != null }
                 }
+                dismissImeAndWait(instrumentation, scenario)
+                val triggerGone = device.wait(Until.gone(By.res("add_command_trigger_input")), UI_TIMEOUT_MS)
+                scrollUpUntilResVisible(device, "add_custom_command_button", maxSwipes = 6)
+                var hasAddButton = device.wait(Until.hasObject(By.res("add_custom_command_button")), UI_TIMEOUT_MS)
+                if (!hasAddButton) {
+                    scenario.moveToState(androidx.lifecycle.Lifecycle.State.STARTED)
+                    scenario.moveToState(androidx.lifecycle.Lifecycle.State.RESUMED)
+                    instrumentation.waitForIdleSync()
+                    scrollUntilResVisible(device, "add_custom_command_button", maxSwipes = 6)
+                    hasAddButton = device.wait(Until.hasObject(By.res("add_custom_command_button")), UI_TIMEOUT_MS)
+                }
                 assertTrue(
-                    "Add Custom Command form must collapse after saving ?fixup",
-                    device.wait(Until.hasObject(By.res("add_custom_command_button")), UI_TIMEOUT_MS)
+                    "Add Custom Command form must collapse after saving ?fixup (triggerGone=$triggerGone)",
+                    hasAddButton
                 )
-                device.wait(Until.gone(By.res("add_command_trigger_input")), UI_TIMEOUT_MS)
+                assertTrue(
+                    "Add Custom Command trigger input must be gone after saving ?fixup",
+                    triggerGone || device.wait(Until.gone(By.res("add_command_trigger_input")), UI_TIMEOUT_MS)
+                )
                 device.waitForIdle(2_000L)
 
                 // ── Part 2: Exact duplicate (?fix) -> soft-red block + disabled "Save Command" ──
@@ -1160,6 +1174,16 @@ class ErrorFixRunBInstrumentationTest {
         repeat(maxSwipes) {
             // Swipe strictly in the upper-middle band so an IME can never intercept gestures
             device.swipe(w / 2, (h * 0.52).toInt(), w / 2, (h * 0.16).toInt(), 10)
+            if (device.wait(Until.hasObject(By.res(resourceId)), 600L)) return
+        }
+    }
+
+    private fun scrollUpUntilResVisible(device: UiDevice, resourceId: String, maxSwipes: Int = 6) {
+        if (device.hasObject(By.res(resourceId))) return
+        val w = device.displayWidth
+        val h = device.displayHeight
+        repeat(maxSwipes) {
+            device.swipe(w / 2, (h * 0.28).toInt(), w / 2, (h * 0.72).toInt(), 10)
             if (device.wait(Until.hasObject(By.res(resourceId)), 600L)) return
         }
     }
