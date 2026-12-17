@@ -16,3 +16,16 @@ local.properties
 *.ap_
 *.dex
 PROJECT_MASTER_REPORT.md
+
+# Keystores, signing configs, and secrets
+*.jks
+*.keystore
+*.p12
+*.pfx
+.env*
+secrets.*
+keystore.properties
+signing.properties
+*.pem
+*.key
+google-services.json
