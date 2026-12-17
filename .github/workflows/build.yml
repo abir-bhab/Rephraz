@@ -2,6 +2,8 @@ name: Build Rephraz APK
 
 on:
   push:
+    branches:
+      - main
   pull_request:
   workflow_dispatch:
 
@@ -163,6 +165,29 @@ jobs:
             ~/.android/adb*
           key: avd-34-default-x86_64
 
+      - name: Pre-install Android SDK packages with retries
+        run: |
+          SDK_DIR="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$(command -v sdkmanager || ls "${SDK_DIR}"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | head -n 1 || true)"
+          if [ -z "${SDKMANAGER}" ]; then
+            echo "sdkmanager not found under ${SDK_DIR}; letting android-emulator-runner install SDK packages." >&2
+            exit 0
+          fi
+          for attempt in 1 2 3; do
+            { yes || true; } | "${SDKMANAGER}" --licenses > /dev/null
+            if "${SDKMANAGER}" --install "platform-tools" "platforms;android-34" "emulator" "system-images;android-34;default;x86_64" --channel=0 > /dev/null; then
+              exit 0
+            fi
+            echo "sdkmanager attempt ${attempt} failed; clearing partial downloads..." >&2
+            rm -rf "${SDK_DIR}/.temp" "${SDK_DIR}/.downloadIntermediates" 2>/dev/null || \
+              sudo rm -rf "${SDK_DIR}/.temp" "${SDK_DIR}/.downloadIntermediates" || true
+            if [ "${attempt}" -lt 3 ]; then
+              sleep 10
+            fi
+          done
+          echo "Failed to install Android SDK packages after 3 attempts" >&2
+          exit 1
+
       - name: Create AVD and generate snapshot for caching
         if: steps.avd-cache.outputs.cache-hit != 'true'
         uses: reactivecircus/android-emulator-runner@v2
@@ -172,8 +197,9 @@ jobs:
           arch: x86_64
           profile: pixel_6
           force-avd-creation: false
-          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
-          disable-animations: false
+          emulator-boot-timeout: 600
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -no-metrics
+          disable-animations: true
           script: echo "Generated AVD snapshot for caching."
 
       - name: Prepare Android Instrumentation Test Runner Script
@@ -181,16 +207,37 @@ jobs:
           cat <<'EOF' > /tmp/run-android-tests.sh
           #!/usr/bin/env bash
           set -o pipefail
+          wait_for_emulator_ready() {
+            adb wait-for-device
+            local deadline=$((SECONDS + 180))
+            while [ $SECONDS -lt $deadline ]; do
+              local boot_completed bootanim
+              boot_completed=$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')
+              bootanim=$(adb shell getprop init.svc.bootanim 2>/dev/null | tr -d '\r')
+              if [ "$boot_completed" = "1" ] && [ "$bootanim" != "running" ] && adb shell pm path android >/dev/null 2>&1; then
+                adb shell wm dismiss-keyguard >/dev/null 2>&1 || true
+                adb shell settings put global window_animation_scale 0.0 || true
+                adb shell settings put global transition_animation_scale 0.0 || true
+                adb shell settings put global animator_duration_scale 0.0 || true
+                return 0
+              fi
+              sleep 2
+            done
+            echo "ERROR: Emulator did not finish booting or PackageManager was not ready within 180s" >&2
+            return 1
+          }
           run_gradle() {
             ./gradlew assembleDebug connectedDebugAndroidTest --no-daemon \
               2>&1 | tee -a /tmp/android-test-gradle.log
             return ${PIPESTATUS[0]}
           }
+          wait_for_emulator_ready || exit 1
           : > /tmp/android-test-gradle.log
           run_gradle
           status=$?
           if [ $status -ne 0 ]; then
             echo "=== Instrumentation run failed (status $status); retrying once on a clean app state ==="
+            wait_for_emulator_ready || exit 1
             adb shell am force-stop com.abirhasanakib.rephraz.debug || true
             adb shell settings delete secure enabled_accessibility_services || true
             adb shell settings put secure accessibility_enabled 0 || true
@@ -248,7 +295,8 @@ jobs:
           arch: x86_64
           profile: pixel_6
           force-avd-creation: false
-          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          emulator-boot-timeout: 600
+          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -no-metrics
           disable-animations: true
           script: /tmp/run-android-tests.sh
 
