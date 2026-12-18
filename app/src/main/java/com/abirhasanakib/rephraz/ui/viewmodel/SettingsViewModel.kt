@@ -38,7 +38,7 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
         const val APP_NAME = "Rephraz"
         const val VERSION_LABEL = "Rephraz 1.0"
         const val LEGAL_ATTRIBUTION = "Made to rephrase your words • by Abir Hasan Akib"
-        const val GITHUB_REPO_URL = "https://github.com/abir-bhab/TextFix"
+        const val GITHUB_REPO_URL = "https://github.com/abir-bhab/Rephraz"
         const val GITHUB_RELEASES_URL = "$GITHUB_REPO_URL/releases"
         const val SHARE_CHOOSER_TITLE = "Share Rephraz"
         const val SHARE_TEXT = "Check out Rephraz — rewrite and fix text in any Android app with quick triggers: $GITHUB_REPO_URL"
