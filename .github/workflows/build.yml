@@ -132,7 +132,25 @@ jobs:
           PY
           gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/comments" -F body=@/tmp/ci-summary.md || echo "Warning: could not post commit comment"
 
+      - name: Decode Release Keystore
+        id: decode-keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            KEYSTORE_FILE="$RUNNER_TEMP/rephraz-release.jks"
+            printf '%s' "$KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > "$KEYSTORE_FILE"
+            echo "keystore_path=$KEYSTORE_FILE" >> "$GITHUB_OUTPUT"
+            echo "Release keystore decoded."
+          else
+            echo "KEYSTORE_BASE64 not set; release build will use fallback signing."
+          fi
+
       - name: Build Release APK
+        env:
+          KEYSTORE_PATH: ${{ steps.decode-keystore.outputs.keystore_path }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
         run: ./gradlew assembleRelease --no-daemon
 
       - name: Upload Release APK
