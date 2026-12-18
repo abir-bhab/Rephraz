@@ -424,43 +424,36 @@ class NextRoundVerificationInstrumentationTest {
                 settleUi()
                 captureScreenshot(instrumentation, context, device, "next_round_commands_full_list.png")
 
-                // ── 5. Settings toast anchored at bottom above bottom nav ──
+                // ── 5. Settings toast anchored at bottom above bottom nav + Share replaces Diagnostics ──
+                val prevSpeedMode = container.modelPreferences.getSpeedMode()
                 clickTextSafely(device, "Settings")
                 assertTrue(device.wait(Until.hasObject(By.text("Refresh models")), UI_TIMEOUT_MS))
                 device.waitForIdle(2_000L)
 
-                // Scroll all the way to Rephraz 1.0 (below Diagnostics) so Copy is well clear of the bottom nav bar
+                try {
+                    clickTextSafely(device, "Fast", waitForIdleAfterClick = false)
+                    val toastBounds = waitForToastBounds(
+                        device = device,
+                        packageName = targetPackage,
+                        text = "Speed set to Fast",
+                        timeoutMs = 5_000L
+                    )
+                    assertNotNull("Settings feedback toast must appear", toastBounds)
+                    assertTrue(
+                        "Settings toast must be anchored in the bottom half of the screen (top=${toastBounds!!.top}, h=${device.displayHeight})",
+                        toastBounds.top > (device.displayHeight * 0.65f).toInt()
+                    )
+                    captureScreenshot(instrumentation, context, device, "next_round_settings_toast_bottom.png")
+                } finally {
+                    container.modelPreferences.setSpeedMode(prevSpeedMode)
+                }
+
+                // Scroll to About footer and confirm Share replaced Diagnostics while Setup & Permissions remains
                 gentleScrollUntilText(device, "Rephraz 1.0", maxDrags = 6)
                 device.waitForIdle(2_000L)
-                // Do NOT let UiAutomator's default 10s waitForIdleTimeout (or 1s Until.findObject poll interval)
-                // block after clicking Copy: Android 14's clipboard preview overlay can keep accessibility busy
-                // past the 3s localFeedback toast duration. Poll on app window updates with zero idle timeout.
-                clickTextSafely(device, "Copy", waitForIdleAfterClick = false)
-
-                var toastBounds = waitForToastBounds(
-                    device = device,
-                    packageName = targetPackage,
-                    text = "Diagnostics copied",
-                    timeoutMs = 5_000L
-                )
-                if (toastBounds == null) {
-                    val label = if (device.hasObject(By.text("Copy"))) "Copy" else "Copied"
-                    if (device.hasObject(By.text(label))) {
-                        clickTextSafely(device, label, waitForIdleAfterClick = false)
-                        toastBounds = waitForToastBounds(
-                            device = device,
-                            packageName = targetPackage,
-                            text = "Diagnostics copied",
-                            timeoutMs = 5_000L
-                        )
-                    }
-                }
-                assertNotNull("Settings feedback toast must appear", toastBounds)
-                assertTrue(
-                    "Settings toast must be anchored in the bottom half of the screen (top=${toastBounds!!.top}, h=${device.displayHeight})",
-                    toastBounds.top > (device.displayHeight * 0.65f).toInt()
-                )
-                captureScreenshot(instrumentation, context, device, "next_round_settings_toast_bottom.png")
+                assertTrue("Setup & Permissions must remain visible", device.hasObject(By.text("Setup & Permissions")))
+                assertTrue("Share row must be visible", device.hasObject(By.text("Share")))
+                assertFalse("Diagnostics row must be removed", device.hasObject(By.text("Diagnostics")))
             }
 
             // ── 6. Battery Fix proof: opens Rephraz Battery dialog / App Info directly, NEVER generic app list ──
