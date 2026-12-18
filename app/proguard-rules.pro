@@ -1,6 +1,12 @@
 # proguard-rules.pro
 
-# Keep Room entities and DAOs
+# Keep AccessibilityService explicitly for R8 safety
+-keep class com.abirhasanakib.rephraz.service.TextReplaceService { *; }
+
+# Keep Room database, generated *_Impl, entities, and DAOs
+-keep class * extends androidx.room.RoomDatabase
+-keep @androidx.room.Database class * { *; }
+-keep class com.abirhasanakib.rephraz.data.local.AppDatabase_Impl { *; }
 -keep class com.abirhasanakib.rephraz.data.local.entity.** { *; }
 -keep class com.abirhasanakib.rephraz.data.local.dao.** { *; }
 
@@ -52,6 +58,9 @@
 # Keep security crypto classes (EncryptedSharedPreferences / Tink)
 -keep class androidx.security.crypto.** { *; }
 -keep class com.google.crypto.tink.** { *; }
+-dontwarn com.google.api.client.http.**
+-dontwarn com.google.errorprone.annotations.**
+-dontwarn org.joda.time.**
 
 # Keep Kotlin metadata for reflection used by Room
 -keep class kotlin.Metadata { *; }

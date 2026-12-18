@@ -87,7 +87,7 @@ object UserMessages {
         ModelFailureKind.SERVER_UNREACHABLE -> "Can't reach the server"
         ModelFailureKind.RATE_LIMITED -> "Too many requests — wait a moment"
         ModelFailureKind.AUTH_ERROR -> "API key rejected"
-        ModelFailureKind.OTHER, null -> "Request failed — check diagnostics"
+        ModelFailureKind.OTHER, null -> "Request failed — try again"
     }
 
     fun formatApproxResetTime(

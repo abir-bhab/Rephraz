@@ -166,10 +166,7 @@ class DashboardViewModel(private val container: AppContainer) : ViewModel() {
             isSetupComplete = false,
             needsRestrictedSettingsStep = false
         ),
-        val engineState: EngineStateSnapshot = EngineStateSnapshot(),
-        val diagnosticsHealthSummary: String = "",
-        val diagnosticLogs: List<String> = emptyList(),
-        val recentTraces: List<String> = emptyList()
+        val engineState: EngineStateSnapshot = EngineStateSnapshot()
     )
 
     private val _state = MutableStateFlow(DashboardState())
@@ -239,7 +236,6 @@ class DashboardViewModel(private val container: AppContainer) : ViewModel() {
         val isConnected = (isConnectedOverride ?: engineSnap.isServiceRunning) || liveConnected
         val isEnabled = (isEnabledOverride ?: checkAccessibilityServiceEnabled()) || isConnected
         val batteryExempt = batteryExemptOverride ?: checkBatteryOptimizationIgnored()
-        val healthSummary = runCatching { ServiceDiagnostics.healthSnapshot().formatOneLine() }.getOrDefault("")
 
         if (isAllThreeSetupStepsProven(isConnected, batteryExempt)) {
             OnboardingViewModel.markSetupEverCompleted(appContext)
@@ -305,10 +301,7 @@ class DashboardViewModel(private val container: AppContainer) : ViewModel() {
             effectiveModelQuota = effectiveQuota,
             nextQuotaResetLabel = resetLabel,
             setupState = engineSnap.setupState,
-            engineState = engineSnap,
-            diagnosticsHealthSummary = healthSummary,
-            diagnosticLogs = runCatching { ServiceDiagnostics.snapshot() }.getOrDefault(emptyList()),
-            recentTraces = runCatching { ServiceDiagnostics.traceSnapshot() }.getOrDefault(emptyList())
+            engineState = engineSnap
         )
     }
 
@@ -327,13 +320,6 @@ class DashboardViewModel(private val container: AppContainer) : ViewModel() {
         container.setupManager.markRestrictedSettingsNotOnPhone()
         refreshState()
     }
-
-    fun clearDiagnostics() {
-        ServiceDiagnostics.clear()
-        refreshState()
-    }
-
-    fun exportDiagnosticsReport(): String = ServiceDiagnostics.exportReport()
 
     private fun checkAccessibilityServiceEnabled(): Boolean = runCatching {
         val am = appContext.getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager

@@ -12,7 +12,6 @@ import com.abirhasanakib.rephraz.engine.ModelPickerOrderer
 import com.abirhasanakib.rephraz.engine.ModelPreferences
 import com.abirhasanakib.rephraz.engine.ModelQuotaInfo
 import com.abirhasanakib.rephraz.engine.SpeedMode
-import com.abirhasanakib.rephraz.service.ServiceDiagnostics
 import com.abirhasanakib.rephraz.service.TextReplaceService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -31,7 +30,7 @@ import kotlinx.coroutines.withContext
  * - Model: Provider, optional OpenAI/Ollama Base URL, Model picker (name-only rows ordered best-first), Refresh models
  * - Writing: Speed (Fast / Balanced / Quality), Trigger Symbol (?, !, /, Custom), Show fixing indicator toggle
  * - Privacy: Save History toggle (default ON) + Clear History — NO Excluded Apps
- * - About: Rephraz, Version 1.0, credit, Guided Setup, Check for updates, Copy & Reset Diagnostics
+ * - About: Rephraz, Version 1.0, credit, Guided Setup, Check for updates, Share
  */
 class SettingsViewModel(private val container: AppContainer) : ViewModel() {
 
@@ -39,7 +38,10 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
         const val APP_NAME = "Rephraz"
         const val VERSION_LABEL = "Rephraz 1.0"
         const val LEGAL_ATTRIBUTION = "Made to rephrase your words • by Abir Hasan Akib"
-        const val GITHUB_RELEASES_URL = "https://github.com/abir-bhab/TextFix/releases"
+        const val GITHUB_REPO_URL = "https://github.com/abir-bhab/TextFix"
+        const val GITHUB_RELEASES_URL = "$GITHUB_REPO_URL/releases"
+        const val SHARE_CHOOSER_TITLE = "Share Rephraz"
+        const val SHARE_TEXT = "Check out Rephraz — rewrite and fix text in any Android app with quick triggers: $GITHUB_REPO_URL"
     }
 
     val engineState: StateFlow<EngineStateSnapshot> = container.engineStateRepository.state
@@ -301,13 +303,4 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
         container.engineStateRepository.clearHistoryAndUsage()
         _toastMessage.value = "History and usage cleared"
     }
-
-    // ── Diagnostics (Item 5) ──
-
-    fun resetDiagnostics() {
-        ServiceDiagnostics.clear()
-        _toastMessage.value = "Diagnostics reset"
-    }
-
-    fun exportDiagnosticsReport(): String = ServiceDiagnostics.exportReport()
 }

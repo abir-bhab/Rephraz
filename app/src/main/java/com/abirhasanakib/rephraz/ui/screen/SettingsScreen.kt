@@ -1,8 +1,6 @@
 // app/src/main/java/com/abirhasanakib/rephraz/ui/screen/SettingsScreen.kt
 package com.abirhasanakib.rephraz.ui.screen
 
-import android.content.ClipData
-import android.content.ClipboardManager
 import android.content.Intent
 import android.net.Uri
 import androidx.compose.animation.AnimatedVisibility
@@ -37,6 +35,7 @@ import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -104,7 +103,7 @@ private val SETTINGS_CARD_PADDING = PaddingValues(horizontal = 14.dp, vertical =
  * 2. Writing: 3-part Speed pill bar (dark mint fill + mint outline, same as Trigger chips),
  *    4 equal-width Trigger Symbol chips (? ! # Custom), and live Example line.
  * 3. Privacy: Normal-size Save History switch + Clear History & Usage with confirmation dialog.
- * 4. About: Setup & Permissions, Check for updates, Diagnostics (Copy / Reset), Rephraz 1.0 credit.
+ * 4. About: Setup & Permissions, Check for updates, Share, Rephraz 1.0 credit.
  * Toast appears cleanly at top so it never overlaps "Clear History & Usage".
  */
 @Composable
@@ -133,7 +132,6 @@ fun SettingsScreen(
     var showModelPickerDialog by remember { mutableStateOf(false) }
     var showClearHistoryDialog by remember { mutableStateOf(false) }
     var showCustomTriggerDialog by remember { mutableStateOf(false) }
-    var diagnosticsCopied by remember { mutableStateOf(false) }
     var localFeedback by remember { mutableStateOf<String?>(null) }
 
     val effectiveModel = remember(activeProvider, pinnedModels, availableModels, openAiBaseUrl, engineState) {
@@ -162,13 +160,6 @@ fun SettingsScreen(
         if (toastMessage != null) {
             delay(2_400L)
             viewModel.clearToast()
-        }
-    }
-
-    LaunchedEffect(diagnosticsCopied) {
-        if (diagnosticsCopied) {
-            delay(2_000L)
-            diagnosticsCopied = false
         }
     }
 
@@ -586,48 +577,42 @@ fun SettingsScreen(
 
                     RephrazDivider()
 
-                    // Diagnostics (Copy / Reset)
+                    // Share
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 14.dp, vertical = 11.dp),
+                            .clickable {
+                                runCatching {
+                                    val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                                        type = "text/plain"
+                                        putExtra(Intent.EXTRA_SUBJECT, SettingsViewModel.APP_NAME)
+                                        putExtra(Intent.EXTRA_TEXT, SettingsViewModel.SHARE_TEXT)
+                                    }
+                                    val chooser = Intent.createChooser(
+                                        sendIntent,
+                                        SettingsViewModel.SHARE_CHOOSER_TITLE
+                                    ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                    context.startActivity(chooser)
+                                }.onFailure {
+                                    localFeedback = "Couldn't open share sheet"
+                                }
+                            }
+                            .padding(horizontal = 14.dp, vertical = 11.dp)
+                            .testTag("settings_share_row"),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Text(
-                            text = "Diagnostics",
+                            text = "Share",
                             style = RephrazTextStyles.BodyMd,
                             color = RephrazColors.OnSurface
                         )
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(RephrazSpacing.GutterMd)
-                        ) {
-                            Text(
-                                text = if (diagnosticsCopied) "Copied" else "Copy",
-                                style = RephrazTextStyles.LabelMd,
-                                color = RephrazColors.Mint,
-                                modifier = Modifier
-                                    .clickable {
-                                        val report = viewModel.exportDiagnosticsReport()
-                                        val clipboard = context.getSystemService(ClipboardManager::class.java)
-                                        clipboard?.setPrimaryClip(
-                                            ClipData.newPlainText("Rephraz Diagnostics", report)
-                                        )
-                                        diagnosticsCopied = true
-                                        localFeedback = "Diagnostics copied"
-                                    }
-                                    .padding(vertical = 2.dp)
-                            )
-                            Text(
-                                text = "Reset",
-                                style = RephrazTextStyles.LabelMd,
-                                color = RephrazColors.OnSurfaceMuted,
-                                modifier = Modifier
-                                    .clickable { viewModel.resetDiagnostics() }
-                                    .padding(vertical = 2.dp)
-                            )
-                        }
+                        Icon(
+                            imageVector = Icons.Rounded.Share,
+                            contentDescription = "Share Rephraz",
+                            tint = RephrazColors.OnSurfaceMuted,
+                            modifier = Modifier.size(18.dp)
+                        )
                     }
 
                     RephrazDivider()
