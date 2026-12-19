@@ -37,7 +37,7 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
     companion object {
         const val APP_NAME = "Rephraz"
         const val VERSION_LABEL = "Rephraz 1.0"
-        const val LEGAL_ATTRIBUTION = "Made to rephrase your words • by Abir Hasan Akib"
+        const val LEGAL_ATTRIBUTION = "Made to rephrase your words • by Abir Hasan"
         const val GITHUB_REPO_URL = "https://github.com/abir-bhab/Rephraz"
         const val GITHUB_RELEASES_URL = "$GITHUB_REPO_URL/releases"
         const val SHARE_CHOOSER_TITLE = "Share Rephraz"
