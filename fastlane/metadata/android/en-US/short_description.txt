@@ -1,0 +1,1 @@
+Fix text in any app with AI triggers like ?fix, using your own API key

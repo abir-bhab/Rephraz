@@ -1,0 +1,1 @@
+First release. 33 AI writing triggers that rewrite text in place in any app, using your own API key. No account, no tracking, no server.

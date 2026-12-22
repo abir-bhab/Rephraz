@@ -1,0 +1,17 @@
+Rephraz fixes your text right where you type it. End a message with a trigger like ?fix, press space, and the text is rewritten in place — no copy-pasting, no switching apps, no new keyboard.
+
+Examples:
+• i has a plan?fix → i have a plan
+• send me the file?formal → Please send me the file at your earliest convenience
+• that was awesome?slang → that was sick fr
+
+33 commands cover fixing grammar, formal and casual tones, translation (including Bangla to English and back), shortening, explaining, and more.
+
+How it works:
+• An accessibility service watches the text box you are typing in, detects the trigger, and replaces the text in place.
+• The AI request goes directly from your phone to the provider you choose — Gemini, Groq, OpenAI, or Ollama — using your own API key.
+• There is no Rephraz server. No account, no tracking, no database. Your text and keys stay on your device, apart from the request you send to your chosen provider.
+
+You need your own API key from one of the supported providers. Free tiers exist; usage is limited by your provider's quota, not by Rephraz.
+
+Note: some phones (especially Xiaomi/MIUI/HyperOS) stop background services. If Rephraz turns off, set battery to "No restrictions", allow autostart, and lock the app in recents.
