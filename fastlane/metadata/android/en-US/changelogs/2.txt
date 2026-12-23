@@ -1,0 +1,1 @@
+Store listing metadata added, and release build cleanup for F-Droid packaging. No changes to commands or behaviour.
