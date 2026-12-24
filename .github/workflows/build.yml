@@ -35,7 +35,7 @@ jobs:
 
       - name: Upload Unit Test Report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: Unit-Test-Report
           path: app/build/reports/tests/testDebugUnitTest/
@@ -154,7 +154,7 @@ jobs:
         run: ./gradlew assembleRelease --no-daemon
 
       - name: Upload Release APK
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: Rephraz-Release-APK
           path: app/build/outputs/apk/release/app-release.apk
@@ -329,7 +329,7 @@ jobs:
 
       - name: Upload Instrumentation Test Report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: Instrumentation-Test-Report
           path: app/build/reports/androidTests/connected/
@@ -442,7 +442,7 @@ jobs:
           gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/comments" -F body=@/tmp/ci-summary.md || echo "Warning: could not post commit comment"
 
       - name: Upload Final Debug APK
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: Rephraz-Debug-APK
           path: app/build/outputs/apk/debug/app-debug.apk
